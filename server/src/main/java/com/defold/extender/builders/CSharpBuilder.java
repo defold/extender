@@ -308,9 +308,10 @@ public class CSharpBuilder {
         linkFlags.add(String.format(exportsPattern, exportsFile.getAbsolutePath()));
     }
 
-    // The SDKs link Android and Linux with lld and --gc-sections, which drops the __modules section
-    // the NativeAOT bootstrapper finds through __start___modules/__stop___modules. NativeAOT keeps
-    // it with this script itself when it links with lld (Microsoft.NETCore.Native.targets).
+    // The SDKs link Android and Linux with lld, and since 1.13 (Linux: 1.14.2) with --gc-sections,
+    // which drops the __modules section the NativeAOT bootstrapper finds through
+    // __start___modules/__stop___modules. NativeAOT keeps it with this script itself when it links
+    // with lld (Microsoft.NETCore.Native.targets).
     private static void getSectionsFlags(File buildDir, List<String> linkFlags) throws IOException {
         File sectionsFile = new File(buildDir, "defold_cs_sections.ld");
         buildDir.mkdirs();
@@ -370,6 +371,10 @@ public class CSharpBuilder {
             paths.add(getLibName(platform, "System.Native"));
 
             CSharpBuilder.getExportsFlags(platform, buildDir, linkFlags);
+        }
+        else if (platform.endsWith("-linux"))
+        {
+            paths.add(getLibName(platform, "System.Native"));
         }
 
         if (ExtenderUtil.isAndroidTarget(platform) || platform.endsWith("-linux"))
