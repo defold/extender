@@ -21,6 +21,9 @@ public class SpmPrefetchFailureTest {
         assertEquals(0, SwiftPackageManagerService.httpStatus(curlOutput("", "000")));
         assertEquals(-1, SwiftPackageManagerService.httpStatus("curl: (6) Could not resolve host: example.invalid"));
         assertEquals(-1, SwiftPackageManagerService.httpStatus(null));
+        assertEquals(-1, SwiftPackageManagerService.httpStatus(SwiftPackageManagerService.HTTP_STATUS_PREFIX + "4"));
+        assertEquals(-1, SwiftPackageManagerService.httpStatus(SwiftPackageManagerService.HTTP_STATUS_PREFIX + "4x4"));
+        assertEquals(-1, SwiftPackageManagerService.httpStatus(SwiftPackageManagerService.HTTP_STATUS_PREFIX + "٤٠٤"));
     }
 
     @Test

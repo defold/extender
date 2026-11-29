@@ -961,12 +961,20 @@ public class SwiftPackageManagerService {
         if (at < 0) {
             return -1;
         }
+        // %{http_code} is always three digits
         int start = at + HTTP_STATUS_PREFIX.length();
-        int end = start;
-        while (end < output.length() && Character.isDigit(output.charAt(end))) {
-            end++;
+        if (output.length() < start + 3) {
+            return -1;
         }
-        return end > start ? Integer.parseInt(output.substring(start, end)) : -1;
+        int status = 0;
+        for (int i = start; i < start + 3; i++) {
+            char c = output.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            status = status * 10 + (c - '0');
+        }
+        return status;
     }
 
     static String withoutHttpStatus(String output) {
