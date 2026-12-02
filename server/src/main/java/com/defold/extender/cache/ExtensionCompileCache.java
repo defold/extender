@@ -127,8 +127,9 @@ public class ExtensionCompileCache {
                 }
                 return true;
             }
-            build.run();
-            store(family, directKey, artifactKey, output);
+            if (build.run()) {
+                store(family, directKey, artifactKey, output);
+            }
             return false;
         } finally {
             if (locked) {
@@ -140,7 +141,8 @@ public class ExtensionCompileCache {
 
     @FunctionalInterface
     public interface BuildAction {
-        void run() throws IOException, InterruptedException, ExtenderException;
+        /** Build the requested output and report whether it can be shared with later jobs. */
+        boolean run() throws IOException, InterruptedException, ExtenderException;
     }
 
     private static final class BuildLock {

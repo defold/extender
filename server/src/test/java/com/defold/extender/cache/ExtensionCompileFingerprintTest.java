@@ -83,6 +83,25 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
+    public void compilerDependenciesMustBeCoveredBeforePublishingDirectHits() throws IOException {
+        Path job = job("job");
+        ExtensionCompileFingerprint fingerprint = fingerprint(job);
+        ExtensionCompileFingerprint.Keys keys = keys(fingerprint, job, 0, "-DVALUE=1");
+        Path deps = job.resolve("build/main.d");
+        String rule = "extender: upload/A/src/main.cpp \\\n ";
+        Files.writeString(deps, rule + "upload/A/include/value.h\n");
+        assertTrue(fingerprint.coversDependencies(keys, deps));
+
+        Path external = Files.writeString(directory.resolve("external.h"), "#define VALUE 1\n");
+        Files.writeString(deps, rule + external.toString().replace('\\', '/') + "\n");
+        assertFalse(fingerprint.coversDependencies(keys, deps));
+        Files.writeString(external, "#define VALUE 2\n");
+        assertFalse(fingerprint.coversDependencies(keys, deps));
+        Files.writeString(deps, "");
+        assertFalse(fingerprint.coversDependencies(keys, deps));
+    }
+
+    @Test
     public void unsupportedAndTimeDependentInputsBypassCache() throws IOException {
         Path job = job("job");
         assertNull(keys(job, 0, "-fmodules"));

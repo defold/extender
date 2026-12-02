@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.env.MockEnvironment;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -54,7 +55,7 @@ public class ExtensionCompileCacheTest {
         Path first = temporary.resolve("job-a/libExtension.a");
         Files.createDirectories(first.getParent());
         assertFalse(cache.buildOrRestore(FAMILY, DIRECT, null, first,
-                () -> Files.writeString(first, "compiled archive")));
+                () -> writeArchive(first, "compiled archive")));
 
         ExtensionCompileCache restarted = cache(1024);
         Path second = temporary.resolve("job-b/libExtension_123.a");
@@ -67,7 +68,7 @@ public class ExtensionCompileCacheTest {
     public void remembersAnotherEnvironmentWithTheSameEffectiveInput() throws Exception {
         ExtensionCompileCache cache = cache(1024);
         Path first = temporary.resolve("first.a");
-        cache.buildOrRestore(FAMILY, DIRECT, EFFECTIVE, first, () -> Files.writeString(first, "archive"));
+        cache.buildOrRestore(FAMILY, DIRECT, EFFECTIVE, first, () -> writeArchive(first, "archive"));
         String anotherDirect = "4".repeat(64);
         Path second = temporary.resolve("second.a");
         assertTrue(cache.buildOrRestore(FAMILY, anotherDirect, EFFECTIVE, second,
@@ -88,12 +89,12 @@ public class ExtensionCompileCacheTest {
                 compilations.incrementAndGet();
                 compiling.countDown();
                 assertTrue(finish.await(5, TimeUnit.SECONDS));
-                Files.writeString(first, "archive");
+                return writeArchive(first, "archive");
             }));
             assertTrue(compiling.await(5, TimeUnit.SECONDS));
             Path second = temporary.resolve("second.a");
             Future<Boolean> secondJob = executor.submit(() -> cache.buildOrRestore(FAMILY, DIRECT, EFFECTIVE, second,
-                    () -> { compilations.incrementAndGet(); Files.writeString(second, "unexpected archive"); }));
+                    () -> { compilations.incrementAndGet(); return writeArchive(second, "unexpected archive"); }));
             finish.countDown();
             assertFalse(firstJob.get(5, TimeUnit.SECONDS));
             assertTrue(secondJob.get(5, TimeUnit.SECONDS));
@@ -111,7 +112,7 @@ public class ExtensionCompileCacheTest {
         assertThrows(ExtenderException.class, () -> cache.buildOrRestore(FAMILY, DIRECT, null, output,
                 () -> { throw new ExtenderException("compiler error"); }));
         assertFalse(cache.restore(FAMILY, DIRECT, output));
-        assertFalse(cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> Files.writeString(output, "archive")));
+        assertFalse(cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive")));
         assertTrue(cache.restore(FAMILY, DIRECT, temporary.resolve("restored.a")));
     }
 
@@ -119,11 +120,11 @@ public class ExtensionCompileCacheTest {
     public void evictsTheLeastRecentlyUsedArchive() throws Exception {
         ExtensionCompileCache cache = cache(12);
         Path first = temporary.resolve("first.a");
-        cache.buildOrRestore(FAMILY, DIRECT, null, first, () -> Files.writeString(first, "12345678"));
+        cache.buildOrRestore(FAMILY, DIRECT, null, first, () -> writeArchive(first, "12345678"));
         Path cachedFirst = temporary.resolve("cache/native-archives-v1").resolve(FAMILY).resolve(DIRECT + ".a");
         Files.setLastModifiedTime(cachedFirst, FileTime.fromMillis(1));
         Path second = temporary.resolve("second.a");
-        cache.buildOrRestore(FAMILY, EFFECTIVE, null, second, () -> Files.writeString(second, "abcdefgh"));
+        cache.buildOrRestore(FAMILY, EFFECTIVE, null, second, () -> writeArchive(second, "abcdefgh"));
         assertFalse(cache.restore(FAMILY, DIRECT, temporary.resolve("old.a")));
         assertTrue(cache.restore(FAMILY, EFFECTIVE, temporary.resolve("new.a")));
     }
@@ -134,11 +135,28 @@ public class ExtensionCompileCacheTest {
         ExtensionCompileCache disabled = new ExtensionCompileCache("", "toolchain", 1024, 1000, environment);
         assertFalse(disabled.enabledForPlatform("arm64-android"));
         Path output = temporary.resolve("disabled.a");
-        assertFalse(disabled.buildOrRestore(FAMILY, DIRECT, null, output, () -> Files.writeString(output, "archive")));
+        assertFalse(disabled.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive")));
         assertEquals("archive", Files.readString(output));
         ExtensionCompileCache small = cache(1);
-        assertFalse(small.buildOrRestore(FAMILY, DIRECT, null, output, () -> Files.writeString(output, "archive")));
+        assertFalse(small.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive")));
         assertFalse(small.restore(FAMILY, DIRECT, temporary.resolve("oversized-hit.a")));
+    }
+
+    @Test
+    public void untrackedDependenciesKeepTheBuildButSkipPublication() throws Exception {
+        ExtensionCompileCache cache = cache(1024);
+        Path output = temporary.resolve("local-only.a");
+        assertFalse(cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> {
+            Files.writeString(output, "archive");
+            return false;
+        }));
+        assertEquals("archive", Files.readString(output));
+        assertFalse(cache.restore(FAMILY, DIRECT, temporary.resolve("stale.a")));
+    }
+
+    private static boolean writeArchive(Path output, String contents) throws IOException {
+        Files.writeString(output, contents);
+        return true;
     }
 
     private ExtensionCompileCache cache(long size) {
