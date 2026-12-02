@@ -24,7 +24,7 @@ import java.util.stream.Stream;
 
 /** Fingerprints compilation inputs once per job. Unknown actions use the normal compiler. */
 public final class ExtensionCompileFingerprint {
-    public record Keys(String family, String direct, List<List<String>> probes) {}
+    public record Keys(String family, String direct, List<List<String>> probes, List<Path> dependencyRoots) {}
 
     private record FileDigest(String hash, boolean unsafe) {}
 
@@ -109,7 +109,7 @@ public final class ExtensionCompileFingerprint {
             return null;
         }
         MessageDigest family = digest();
-        add(family, "extension-compile-v1");
+        add(family, "extension-compile-v2");
         add(family, Version.gitVersion);
         add(family, extension);
         add(family, sdkVersion);
@@ -271,7 +271,51 @@ public final class ExtensionCompileFingerprint {
         }
         String familyKey = hex(family);
         add(search, familyKey);
-        return new Keys(familyKey, hex(search), List.copyOf(probes));
+        // The SDK SHA and the builder's toolchain ID cover the installed platform headers.
+        searchDirectories.add(sdk);
+        List<String> toolchainRoots = isWebPlatform(platform)
+                ? List.of("EMSCRIPTEN_SDK", "EMSDK") : List.of("ANDROID_NDK_PATH");
+        for (String name : toolchainRoots) {
+            String value = System.getenv(name);
+            if (value != null && !value.isBlank() && Path.of(value).isAbsolute()) {
+                searchDirectories.add(Path.of(value).normalize());
+            }
+        }
+        if (isWebPlatform(platform) && System.getenv("EMSCRIPTEN_CACHE") != null) {
+            Path cache = Path.of(System.getenv("EMSCRIPTEN_CACHE"));
+            if (cache.isAbsolute()) {
+                searchDirectories.add(cache.resolve("sysroot").normalize());
+            }
+        }
+        return new Keys(familyKey, hex(search), List.copyOf(probes), searchDirectories.stream().distinct().toList());
+    }
+
+    public boolean coversDependencies(Keys keys, Path depfile) {
+        // A compiler-generated Make rule with a fixed target. Decline unfamiliar Make
+        // escaping instead of guessing which file the compiler actually opened.
+        int limit = 4 * 1024 * 1024;
+        try (InputStream input = Files.newInputStream(depfile, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] bytes = input.readNBytes(limit + 1);
+            String rule = new String(bytes, StandardCharsets.UTF_8)
+                    .replace("\\\r\n", " ").replace("\\\n", " ").strip();
+            if (bytes.length > limit || !rule.startsWith("extender: ") || rule.indexOf('\n') >= 0
+                    || rule.indexOf('\\') >= 0 || rule.indexOf('$') >= 0 || rule.indexOf('#') >= 0) {
+                return false;
+            }
+            for (String name : rule.substring("extender: ".length()).strip().split("\\s+")) {
+                Path path = job.resolve(name);
+                Path normalized = path.normalize();
+                if (keys.dependencyRoots().stream().noneMatch(normalized::startsWith)
+                        || normalized.equals(upload.resolve(DataCacheService.FILE_CACHE_INFO_FILE))
+                        || normalized.equals(upload.resolve(ExtenderConst.SOURCE_CODE_ARCHIVE_MAGIC_NAME))
+                        || !path.toRealPath().equals(normalized)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException | IllegalArgumentException e) {
+            return false;
+        }
     }
 
     public String effective(Keys keys, List<Path> preprocessedOutputs) throws IOException {

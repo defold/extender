@@ -1390,12 +1390,13 @@ class Extender {
                     sources.stream().map(File::toPath).toList(), archiveArgs.getFirst() + " rcs");
         } catch (IOException e) {
             LOGGER.debug("Could not fingerprint native extension {}", extensionName, e);
-            keys = null;
+            return false;
         }
         if (keys == null) {
             return false;
         }
         if (extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath())) {
+            reportRestoredSources(extensionName, commands.size());
             logExtensionCache(extensionName, "direct hit", start);
             return true;
         }
@@ -1409,16 +1410,20 @@ class Extender {
         }
 
         // Large Web extensions can exceed the probe budget. Their normal compile can still
-        // seed an exact-input hit, provided no compiler header expands a time-dependent macro.
-        List<String> compileCommands = directOnly
-                ? commands.stream().map(command -> command + " -Werror=date-time").toList()
-                : commands;
+        // seed an exact-input hit if the compiler confirms all dependencies are covered.
         try {
             boolean restored = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(), effectiveKey,
                     archive.toPath(), () -> {
-                        compileExtensionSourceFiles(extensionName, compileCommands);
+                        if (directOnly) {
+                            return compileWithDependencyCheck(extensionName, commands, keys, archiveContext);
+                        }
+                        compileExtensionSourceFiles(extensionName, commands);
                         executeCommand(platformConfig.libCmd, archiveContext);
+                        return true;
                     });
+            if (restored) {
+                reportRestoredSources(extensionName, commands.size());
+            }
             logExtensionCache(extensionName, restored ? (directOnly ? "direct hit" : "effective hit") : "compiled", start);
             return true;
         } catch (IOException e) {
@@ -1427,6 +1432,33 @@ class Extender {
                 return false;
             }
             throw e;
+        }
+    }
+
+    private void reportRestoredSources(String extensionName, int count) {
+        progressReporter.compileBatchBegin(extensionName, count);
+        for (int i = 0; i < count; i++) {
+            progressReporter.fileCompiled(extensionName);
+        }
+    }
+
+    private boolean compileWithDependencyCheck(String extensionName, List<String> commands,
+            ExtensionCompileFingerprint.Keys keys, Map<String, Object> archiveContext)
+            throws IOException, InterruptedException, ExtenderException {
+        List<Path> dependencies = new ArrayList<>();
+        try {
+            List<String> checkedCommands = new ArrayList<>();
+            for (String command : commands) {
+                Path depfile = Files.createTempFile(buildState.buildDir.toPath(), "extension-deps-", ".d");
+                dependencies.add(depfile);
+                checkedCommands.add(command + " -Werror=date-time -MD -MT extender -MF "
+                        + CommandLineTokenizer.escapeWhitespace(depfile.toAbsolutePath().toString()));
+            }
+            compileExtensionSourceFiles(extensionName, checkedCommands);
+            executeCommand(platformConfig.libCmd, archiveContext);
+            return dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path));
+        } finally {
+            dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
         }
     }
 
@@ -1449,11 +1481,14 @@ class Extender {
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         List<Path> outputs = new ArrayList<>();
+        List<Path> dependencies = new ArrayList<>();
         try {
             List<Callable<Void>> probes = new ArrayList<>();
             for (List<String> probe : keys.probes()) {
                 Path output = Files.createTempFile(buildState.buildDir.toPath(), "extension-preprocess-", ".i");
                 outputs.add(output);
+                Path depfile = Files.createTempFile(buildState.buildDir.toPath(), "extension-deps-", ".d");
+                dependencies.add(depfile);
                 probes.add(() -> {
                     long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
                     if (remaining <= 0) {
@@ -1465,6 +1500,7 @@ class Extender {
                     executor.setPolicy(processExecutor.getPolicy());
                     executor.setCommandTimeout(remaining);
                     List<String> args = new ArrayList<>(probe);
+                    args.addAll(List.of("-MD", "-MT", "extender", "-MF", depfile.toAbsolutePath().toString()));
                     args.add("-Werror=date-time");
                     args.add("-o");
                     args.add(output.toAbsolutePath().toString());
@@ -1481,6 +1517,9 @@ class Extender {
             if (System.nanoTime() >= deadline) {
                 return new ExtensionProbe(null, true);
             }
+            if (!dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path))) {
+                return new ExtensionProbe(null, false);
+            }
             return new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs), false);
         } catch (ExecutionException e) {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
@@ -1490,6 +1529,7 @@ class Extender {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
             return new ExtensionProbe(null, false);
         } finally {
+            dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
             for (Path output : outputs) {
                 FileUtils.deleteQuietly(output.toFile());
             }
