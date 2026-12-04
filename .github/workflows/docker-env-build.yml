@@ -41,23 +41,12 @@ jobs:
           PRIVATE_REGISTRY_XBOX="${{ env.PRIVATE_REGISTRY_XBOX }}"
 
           SHORT_SHA="$(echo ${GITHUB_SHA} | cut -c1-8)"
-          TAG_NAME="$GITHUB_REF_NAME"
+          TAG_NAME=${{ github.ref_name }}
           DOCKERFILE="${TAG_NAME%%-*}"
           PLATFORM="${DOCKERFILE%%.*}"
           PLATFORM_VERSION=$(if [[ "$DOCKERFILE" == *"."* ]]; then echo "${DOCKERFILE#*.}"; else echo ""; fi)
           IMAGE_VERSION="${TAG_NAME#*-}"
           IMAGE_NAME=$(if [[ "$PLATFORM_VERSION" != "" ]]; then echo "$PLATFORM-$PLATFORM_VERSION"; else echo "$PLATFORM"; fi)
-
-          . ./server/scripts/android-sdk-image.sh
-          if android_sdk_image_settings "$IMAGE_NAME"; then
-            DOCKERFILE=android.sdk
-            {
-              echo "build_target=$android_sdk_stage"
-              echo "build_args<<EOF"
-              printf '%s\n' "$android_sdk_build_args"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          fi
 
           if [[ $PRIVATE_PLATFORM_LIST == *$PLATFORM* ]]; then
             case $PLATFORM in
@@ -144,8 +133,6 @@ jobs:
           file: ${{ github.workspace }}/server/docker/Dockerfile.${{ steps.name_postprocess.outputs.dockerfile }}-env
           pull: true
           push: true
-          target: ${{ steps.name_postprocess.outputs.build_target }}
-          build-args: ${{ steps.name_postprocess.outputs.build_args }}
           platforms: |
             ${{ steps.name_postprocess.outputs.build_platforms }}
           secret-envs: |

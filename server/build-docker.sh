@@ -2,7 +2,6 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${0}")"; pwd)"
-. "$SCRIPT_DIR/scripts/android-sdk-image.sh"
 
 REGISTRY_REGION=europe-west1-docker.pkg.dev
 GCP_PROJECT=extender-426409
@@ -24,18 +23,6 @@ docker buildx build --network host --load --platform $MULTI_ARCH -t $DOCKER_REGI
 # base images
 echo "Base image with archs: $MULTI_ARCH"
 docker buildx build --network host --load --platform $MULTI_ARCH -t $DOCKER_REGISTRY/extender-base-env:1.10.0 -t $DOCKER_REGISTRY/extender-base-env:latest -f $SCRIPT_DIR/docker/Dockerfile.base-env $SCRIPT_DIR/docker
-
-build_android_ndk() {
-    image_name=$1
-    android_sdk_image_settings "$image_name"
-    set -- --target "$android_sdk_stage"
-    for arg in $android_sdk_build_args; do
-        set -- "$@" --build-arg "$arg"
-    done
-    docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 \
-        "$@" -t "$DOCKER_REGISTRY/extender-${image_name}-env:latest" \
-        -f "$SCRIPT_DIR/docker/Dockerfile.android.sdk-env" "$SCRIPT_DIR/docker"
-}
 
 REQUESTED="$@"
 [ -z "$REQUESTED" ] && REQUESTED="android windows web ps4 ps5 nintendo xbox linux"
@@ -97,10 +84,7 @@ for request in $REQUESTED; do
         winsdk-2026_145136231)
             DM_PACKAGES_URL=$DM_PACKAGES_URL docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:1.5.0 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:latest -f $SCRIPT_DIR/docker/Dockerfile.winsdk.2026_145136231-env $SCRIPT_DIR/docker
             ;;
-        android-ndk25_sdk36|android-ndk30_sdk37_2)
-            build_android_ndk "$install"
-            ;;
-        winsdk-*|emsdk-*)
+        android-ndk*|winsdk-*|emsdk-*)
             DM_PACKAGES_URL=$DM_PACKAGES_URL docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 -t $DOCKER_REGISTRY/extender-${install}-env:latest -f $SCRIPT_DIR/docker/Dockerfile.$(echo $install | sed 's,-,.,')-env $SCRIPT_DIR/docker
             ;;
         linux)
