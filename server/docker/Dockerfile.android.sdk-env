@@ -4,8 +4,8 @@
 ARG ANDROID_BUILD_TOOLS_VERSION=36.1.0
 ARG ANDROID_SDK_VERSION=36
 ARG ANDROID_NDK_VERSION=25b
-ARG ANDROID_NDK_API_VERSION=19
-ARG ANDROID_64_NDK_API_VERSION=21
+# Fallback for older engine SDKs that select their native API from the worker environment.
+ARG ANDROID_NDK_API_VERSION=21
 ARG PLATFORMSDK_DIR=/opt/platformsdk
 ARG ANDROID_ROOT=${PLATFORMSDK_DIR}/android
 ARG ANDROID_HOME=${ANDROID_ROOT}/android-sdk-linux
@@ -31,7 +31,6 @@ ARG ANDROID_NDK_BIN_PATH
 ARG ANDROID_SDK_BUILD_TOOLS_PATH
 ARG ANDROID_NDK_VERSION
 ARG ANDROID_NDK_API_VERSION
-ARG ANDROID_64_NDK_API_VERSION
 ARG ANDROID_NDK_FILENAME=android-ndk-r${ANDROID_NDK_VERSION}-linux.tar.gz
 ARG R8_VERSION
 
@@ -56,8 +55,8 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   chmod -R a+rX "${ANDROID_ROOT}" && \
   chmod -R 755 "${ANDROID_ROOT}/android-ndk-r${ANDROID_NDK_VERSION}" && \
   which "${ANDROID_NDK_BIN_PATH}/armv7a-linux-androideabi${ANDROID_NDK_API_VERSION}-clang++" && \
-  which "${ANDROID_NDK_BIN_PATH}/aarch64-linux-android${ANDROID_64_NDK_API_VERSION}-clang++" && \
-  which "${ANDROID_NDK_BIN_PATH}/x86_64-linux-android${ANDROID_64_NDK_API_VERSION}-clang++" && \
+  which "${ANDROID_NDK_BIN_PATH}/aarch64-linux-android${ANDROID_NDK_API_VERSION}-clang++" && \
+  which "${ANDROID_NDK_BIN_PATH}/x86_64-linux-android${ANDROID_NDK_API_VERSION}-clang++" && \
   test -s "${ANDROID_HOME}/platforms/android-${ANDROID_SDK_VERSION}/android.jar" && \
   # check that aapt installed correctly
   "${ANDROID_SDK_BUILD_TOOLS_PATH}/aapt2" version && \
@@ -67,7 +66,7 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   # R8 contains all classes of D8.
   wget -q -O "${ANDROID_SDK_BUILD_TOOLS_PATH}/lib/d8.jar" "https://storage.googleapis.com/r8-releases/raw/${R8_VERSION}/r8.jar"
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-env:1.10.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-env:1.10.0 AS android-sdk
 
 ARG ANDROID_BUILD_TOOLS_VERSION
 ARG ANDROID_SDK_VERSION
@@ -79,7 +78,6 @@ ARG ANDROID_NDK_BIN_PATH
 ARG ANDROID_SDK_BUILD_TOOLS_PATH
 ARG ANDROID_NDK_VERSION
 ARG ANDROID_NDK_API_VERSION
-ARG ANDROID_64_NDK_API_VERSION
 ARG R8_VERSION
 
 ENV ANDROID_ROOT=${ANDROID_ROOT} \
@@ -98,7 +96,8 @@ ENV ANDROID_ROOT=${ANDROID_ROOT} \
   ANDROID_SDK_VERSION=${ANDROID_SDK_VERSION} \
   ANDROID_NDK_VERSION=${ANDROID_NDK_VERSION} \
   ANDROID_NDK_API_VERSION=${ANDROID_NDK_API_VERSION} \
-  ANDROID_64_NDK_API_VERSION=${ANDROID_64_NDK_API_VERSION} \
+  # Older SDK templates read this name for 64-bit targets.
+  ANDROID_64_NDK_API_VERSION=${ANDROID_NDK_API_VERSION} \
   # These paths are the same for both the 32 and 64 bit toolchains
   ANDROID_NDK_PATH=${ANDROID_NDK_PATH} \
   ANDROID_NDK_BIN_PATH=${ANDROID_NDK_BIN_PATH} \
@@ -132,3 +131,8 @@ RUN echo '#!/usr/bin/env bash' > /usr/bin/ar && \
 # application.yml). armv7-android is left out: linux-bionic-arm32 is not a runtime
 # identifier the .NET 9 SDK recognises.
 ENV EXTENDER_CSHARP_WARMRUNTIMEIDENTIFIERS=linux-bionic-arm64,linux-bionic-x64
+
+# Published r25 SDKs use API 19 for ARMv7 and the inherited API 21 for 64-bit targets.
+FROM android-sdk AS ndk25
+ENV ANDROID_NDK_API_VERSION=19
+RUN test -x "${ANDROID_NDK_BIN_PATH}/armv7a-linux-androideabi${ANDROID_NDK_API_VERSION}-clang++"

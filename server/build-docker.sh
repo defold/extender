@@ -93,10 +93,10 @@ for request in $REQUESTED; do
             DM_PACKAGES_URL=$DM_PACKAGES_URL docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:1.4.0 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:latest -f $SCRIPT_DIR/docker/Dockerfile.winsdk.2026_145136231-env $SCRIPT_DIR/docker
             ;;
         android-ndk25_sdk36)
-            build_android_ndk "$install"
+            build_android_ndk "$install" --target ndk25
             ;;
         android-ndk30_sdk37_2)
-            build_android_ndk "$install" --build-arg ANDROID_NDK_VERSION=30 --build-arg ANDROID_NDK_API_VERSION=21 \
+            build_android_ndk "$install" --target android-sdk --build-arg ANDROID_NDK_VERSION=30 \
                 --build-arg ANDROID_SDK_VERSION=37.2 --build-arg ANDROID_BUILD_TOOLS_VERSION=37.0.0
             ;;
         winsdk-*|emsdk-*)
