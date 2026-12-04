@@ -53,11 +53,12 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   rm -rf "${ANDROID_HOME}/tools" && \
   rm -rf "${ANDROID_NDK_PATH}"/toolchains/llvm/prebuilt/linux-x86_64/python3/lib/python3.9/site-packages/{pip,pip-*,setuptools,setuptools-*,pkg_resources,_distutils_hack} && \
   # fix permissions
-  chmod +r -R "${ANDROID_ROOT}" && \
+  chmod -R a+rX "${ANDROID_ROOT}" && \
   chmod -R 755 "${ANDROID_ROOT}/android-ndk-r${ANDROID_NDK_VERSION}" && \
   which "${ANDROID_NDK_BIN_PATH}/armv7a-linux-androideabi${ANDROID_NDK_API_VERSION}-clang++" && \
   which "${ANDROID_NDK_BIN_PATH}/aarch64-linux-android${ANDROID_64_NDK_API_VERSION}-clang++" && \
   which "${ANDROID_NDK_BIN_PATH}/x86_64-linux-android${ANDROID_64_NDK_API_VERSION}-clang++" && \
+  test -s "${ANDROID_HOME}/platforms/android-${ANDROID_SDK_VERSION}/android.jar" && \
   # check that aapt installed correctly
   "${ANDROID_SDK_BUILD_TOOLS_PATH}/aapt2" version && \
   # download and install R8 utility separatly. It's done in that way because
@@ -113,6 +114,10 @@ ENV EXTENDER_SANDBOX_IMAGEREADWRITEPATHS=${ANDROID_SDK_HOME}
 RUN install -d -m 700 -o extender -g extender "${ANDROID_SDK_HOME}"
 
 COPY --from=build ${ANDROID_ROOT} ${ANDROID_ROOT}
+
+USER extender
+RUN "${ANDROID_SDK_BUILD_TOOLS_PATH}/aapt2" version && "${ANDROID_SDK_BUILD_TOOLS_PATH}/d8" --version
+USER root
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Since dotnet cannot really cross compile, we need to create a "ar" shim for "llvm-ar"

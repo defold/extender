@@ -14,7 +14,7 @@ DOCKER_NINTENDO_PRIVATE_REGISTRY=$REGISTRY_PREFIX/extender-nintendo-private-regi
 DOCKER_XBOX_PRIVATE_REGISTRY=$REGISTRY_PREFIX/extender-xbox-private-registry
 
 MULTI_ARCH="linux/amd64"
-[[ -z "$NO_ARM64" ]] && MULTI_ARCH+=",linux/arm64"
+[ -n "$NO_ARM64" ] || MULTI_ARCH="$MULTI_ARCH,linux/arm64"
 
 # build env image (shared across Dockerfiles)
 echo "Build env image with archs: $MULTI_ARCH"
@@ -23,6 +23,14 @@ docker buildx build --network host --load --platform $MULTI_ARCH -t $DOCKER_REGI
 # base images
 echo "Base image with archs: $MULTI_ARCH"
 docker buildx build --network host --load --platform $MULTI_ARCH -t $DOCKER_REGISTRY/extender-base-env:1.9.0 -t $DOCKER_REGISTRY/extender-base-env:latest -f $SCRIPT_DIR/docker/Dockerfile.base-env $SCRIPT_DIR/docker
+
+build_android_ndk() {
+    image_name=$1
+    shift
+    docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 \
+        "$@" -t "$DOCKER_REGISTRY/extender-${image_name}-env:latest" \
+        -f "$SCRIPT_DIR/docker/Dockerfile.android.sdk-env" "$SCRIPT_DIR/docker"
+}
 
 REQUESTED="$@"
 [ -z "$REQUESTED" ] && REQUESTED="android windows web ps4 ps5 nintendo xbox linux"
@@ -42,9 +50,9 @@ for request in $REQUESTED; do
             INSTALL="wine nssdk-2143"
             ;;
         android)
-            INSTALL="android android-ndk25_sdk36"
+            INSTALL="android android-ndk25_sdk36 android-ndk30_sdk37_2"
             ;;
-        android-ndk-*)
+        android-ndk*)
             INSTALL="android $request"
             ;;
         windows)
@@ -84,7 +92,14 @@ for request in $REQUESTED; do
         winsdk-2026_145136231)
             DM_PACKAGES_URL=$DM_PACKAGES_URL docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:1.4.0 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:latest -f $SCRIPT_DIR/docker/Dockerfile.winsdk.2026_145136231-env $SCRIPT_DIR/docker
             ;;
-        android-ndk*|winsdk-*|emsdk-*)
+        android-ndk25_sdk36)
+            build_android_ndk "$install"
+            ;;
+        android-ndk30_sdk37_2)
+            build_android_ndk "$install" --build-arg ANDROID_NDK_VERSION=30 --build-arg ANDROID_NDK_API_VERSION=21 \
+                --build-arg ANDROID_SDK_VERSION=37.2 --build-arg ANDROID_BUILD_TOOLS_VERSION=37.0.0
+            ;;
+        winsdk-*|emsdk-*)
             DM_PACKAGES_URL=$DM_PACKAGES_URL docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 -t $DOCKER_REGISTRY/extender-${install}-env:latest -f $SCRIPT_DIR/docker/Dockerfile.$(echo $install | sed 's,-,.,')-env $SCRIPT_DIR/docker
             ;;
         linux)
