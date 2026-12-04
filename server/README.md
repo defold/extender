@@ -255,23 +255,29 @@ toolchain stack) only run on tagged releases.
 For more details see [snapshot workflow](../.github/workflows/snapshot-release.yml).
 
 ## How to change and release new version of Docker image
-
-Image release tags use `<platform>[.<sdk_version>]-<version>`. The Android SDK workers share `server/docker/Dockerfile.android.sdk-env`. Local builds and tagged releases select the Docker stage and toolchain versions from [the Android image settings](scripts/android-sdk-image.sh).
-
-1. Build the image locally with `DM_PACKAGES_URL` set to the SDK package endpoint. From the repository root, run the command for the r30 worker.
-
+As an example here is how to change Android NDK r30 Docker image.
+1. Make changes in `server/docker/Dockerfile.android.ndk30_sdk37_2-env` file and save it.
+2. Test locally that everything build correctly. Run
    ```sh
    ./server/build-docker.sh android-ndk30_sdk37_2
    ```
-
-2. Tag the tested commit with the image version you intend to publish. This example publishes version `1.0.0` of the r30 worker.
-
+   or single docker build command
    ```sh
-   git tag -a android.ndk30_sdk37_2-1.0.0 -m "Android NDK r30 and SDK 37.2 worker"
+   DM_PACKAGES_URL=<URL_TO_PACKAGES> docker buildx build --secret id=DM_PACKAGES_URL --platform linux/amd64 -t europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-ndk30_sdk37_2-env:latest -f ./server/docker/Dockerfile.android.ndk30_sdk37_2-env ./server/docker
+   ```
+3. Create new git tag according to the following naming convention:
+   `<platform>[.<sdk_version>]-<version>`
+   For example, `android.ndk30_sdk37_2-1.0.0`. Base part of the tag name should be the same as the middle part of Dockerfile name, e.g. if Dockerfile has name `Dockerfile.XXXX-env` than tag should have name `XXXX-<version>`.
+   ```sh
+   git tag -a android.ndk30_sdk37_2-1.0.0 -m "Initial Android NDK r30 Docker image."
+   ```
+4. Push tag to repository
+   ```sh
    git push origin android.ndk30_sdk37_2-1.0.0
    ```
+Tag push triggers GitHub workflow that build and push the new Docker image to the Docker registry. For more details, see [docker workflow](../.github/workflows/docker-env-build.yml).
 
-Pushing the tag publishes the versioned image to the registry. When releasing a base image, update its version in `server/build-docker.sh` and in Dockerfiles that reference it. [Image release workflow](../.github/workflows/docker-env-build.yml)
+In case if new version of base image will be released do not forget to update tag version in `server/build-docker.sh`.
 
 # Deployment notes
 
