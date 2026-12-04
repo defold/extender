@@ -92,6 +92,7 @@ public class RealGradleService implements GradleServiceInterface {
         Map<String, Object> context = new HashMap<>(env);
         context.putIfAbsent("env.ANDROID_SDK_ROOT", System.getenv("ANDROID_SDK_ROOT"));
         context.putIfAbsent("env.ANDROID_SDK_VERSION", System.getenv("ANDROID_SDK_VERSION"));
+        context.putIfAbsent("env.ANDROID_BUILD_TOOLS_VERSION", System.getenv("ANDROID_BUILD_TOOLS_VERSION"));
         return context;
     }
 
@@ -216,6 +217,7 @@ public class RealGradleService implements GradleServiceInterface {
         envContext.put("user-dependencies", userDependencies);
         envContext.put("user-repositories", userRepositories);
         envContext.put("compile-sdk-version", jobEnvContext.get("env.ANDROID_SDK_VERSION"));
+        envContext.put("build-tools-version", jobEnvContext.get("env.ANDROID_BUILD_TOOLS_VERSION"));
         envContext.put("gradle-plugin-version", GRADLE_PLUGIN_VERSION);
         String contents = templateExecutor.execute(buildGradleTemplateContents, envContext);
         JobFiles.write(mainGradleFile.getParentFile(), mainGradleFile, contents.getBytes());

@@ -255,29 +255,29 @@ toolchain stack) only run on tagged releases.
 For more details see [snapshot workflow](../.github/workflows/snapshot-release.yml).
 
 ## How to change and release new version of Docker image
-As an example here is how to change Android NDK25 Docker image.
-1. Make changes in `server/docker/Dockerfile.android.ndk25-env` file and save it.
+As an example here is how to change Android NDK r30 Docker image.
+1. Make changes in `server/docker/Dockerfile.android.ndk30_sdk37_2-env` file and save it.
 2. Test locally that everything build correctly. Run
    ```sh
-   ./server/build-docker.sh
+   ./server/build-docker.sh android-ndk30_sdk37_2
    ```
-   or single docker build command 
+   or single docker build command
    ```sh
-   DM_PACKAGES_URL=<URL_TO_PACKAGES> docker buildx build --secret id=DM_PACKAGES_URL --platform linux/amd64 -t europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-env:latest -f ./server/docker/Dockerfile.android-env ./server/docker
+   DM_PACKAGES_URL=<URL_TO_PACKAGES> docker buildx build --secret id=DM_PACKAGES_URL --platform linux/amd64 -t europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-ndk30_sdk37_2-env:latest -f ./server/docker/Dockerfile.android.ndk30_sdk37_2-env ./server/docker
    ```
 3. Create new git tag according to the following naming convention:
    `<platform>[.<sdk_version>]-<version>`
-   For example, `android.ndk25-1.0.0`. Base part of the tag name should be the same as the middle part of Dockerfile name, e.g. if Dockerfile has name `Dockerfile.XXXX-env` than tag should have name `XXXX-<version>`.
+   For example, `android.ndk30_sdk37_2-1.0.0`. Base part of the tag name should be the same as the middle part of Dockerfile name, e.g. if Dockerfile has name `Dockerfile.XXXX-env` than tag should have name `XXXX-<version>`.
    ```sh
-   git tag -a android.ndk25-1.0.0 -m "Initial Android NDK25 Docker image."
+   git tag -a android.ndk30_sdk37_2-1.0.0 -m "Initial Android NDK r30 Docker image."
    ```
 4. Push tag to repository
    ```sh
-   git push origin android.ndk25-1.0.0
+   git push origin android.ndk30_sdk37_2-1.0.0
    ```
 Tag push triggers GitHub workflow that build and push the new Docker image to the Docker registry. For more details, see [docker workflow](../.github/workflows/docker-env-build.yml).
 
-In case if new version of base image will be released do not forget to update tag version in `.server/build-socker.sh`.
+In case if new version of base image will be released do not forget to update tag version in `server/build-docker.sh`.
 
 # Deployment notes
 
