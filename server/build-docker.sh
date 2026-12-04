@@ -2,6 +2,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${0}")"; pwd)"
+. "$SCRIPT_DIR/scripts/android-sdk-image.sh"
 
 REGISTRY_REGION=europe-west1-docker.pkg.dev
 GCP_PROJECT=extender-426409
@@ -26,7 +27,11 @@ docker buildx build --network host --load --platform $MULTI_ARCH -t $DOCKER_REGI
 
 build_android_ndk() {
     image_name=$1
-    shift
+    android_sdk_image_settings "$image_name"
+    set -- --target "$android_sdk_stage"
+    for arg in $android_sdk_build_args; do
+        set -- "$@" --build-arg "$arg"
+    done
     docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 \
         "$@" -t "$DOCKER_REGISTRY/extender-${image_name}-env:latest" \
         -f "$SCRIPT_DIR/docker/Dockerfile.android.sdk-env" "$SCRIPT_DIR/docker"
@@ -92,12 +97,8 @@ for request in $REQUESTED; do
         winsdk-2026_145136231)
             DM_PACKAGES_URL=$DM_PACKAGES_URL docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:1.5.0 -t $DOCKER_REGISTRY/extender-winsdk-2026_145136231-env:latest -f $SCRIPT_DIR/docker/Dockerfile.winsdk.2026_145136231-env $SCRIPT_DIR/docker
             ;;
-        android-ndk25_sdk36)
-            build_android_ndk "$install" --target ndk25
-            ;;
-        android-ndk30_sdk37_2)
-            build_android_ndk "$install" --target android-sdk --build-arg ANDROID_NDK_VERSION=30 \
-                --build-arg ANDROID_SDK_VERSION=37.2 --build-arg ANDROID_BUILD_TOOLS_VERSION=37.0.0
+        android-ndk25_sdk36|android-ndk30_sdk37_2)
+            build_android_ndk "$install"
             ;;
         winsdk-*|emsdk-*)
             DM_PACKAGES_URL=$DM_PACKAGES_URL docker buildx build --network host --load --secret id=DM_PACKAGES_URL --platform linux/amd64 -t $DOCKER_REGISTRY/extender-${install}-env:latest -f $SCRIPT_DIR/docker/Dockerfile.$(echo $install | sed 's,-,.,')-env $SCRIPT_DIR/docker
