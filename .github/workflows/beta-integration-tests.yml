@@ -28,7 +28,7 @@ env:
 
 jobs:
   integration-tests:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
     # the 'test' compose profile pulls 8 builder images; the default runner disk is not enough

@@ -8,7 +8,7 @@ ARG DOTNET_ROOT=/opt/dotnet
 ARG DOTNET_VERSION_FILE=${DOTNET_ROOT}/dotnet_version
 ARG NUGET_PACKAGES=/tmp/.nuget
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:1.3.0 AS build
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:1.4.0 AS build
 
 ARG PLATFORMSDK_DIR
 ARG TARGETARCH
@@ -30,7 +30,7 @@ RUN \
   apt-get update && \
   apt-get install -y --no-install-recommends \
   locales \
-  libicu70 \
+  libicu74 \
   gcc \
   libc6-dev
 
@@ -74,8 +74,8 @@ RUN \
   gcc -O2 -Wall -Wextra -static -o /extender-sandbox /tmp/sandbox/extender-sandbox.c && \
   /extender-sandbox --probe
 
-# ubuntu:22.04
-FROM ubuntu@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6
+# ubuntu:24.04
+FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ARG PLATFORMSDK_DIR
 ARG TARGETARCH
@@ -111,11 +111,11 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN \
   apt-get update && \
-  # The pinned digest lags behind jammy-security (e.g. glibc), so pick up pending fixes here
+  # The pinned digest lags behind noble-security (e.g. glibc), so pick up pending fixes here
   apt-get upgrade -y && \
   apt-get install -y --no-install-recommends \
   locales \
-  libicu70 \
+  libicu74 \
   ca-certificates && \
   locale-gen en_US.UTF-8 && \
   apt-get autoremove -y && \

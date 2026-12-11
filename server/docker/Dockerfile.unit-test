@@ -4,7 +4,7 @@
 # touch the -env build environment fleet, and this image is not part of it.
 #
 # Nothing in the untagged suite shells out or needs native tooling, so a bare JDK is enough.
-FROM eclipse-temurin:25-jdk
+FROM eclipse-temurin:25-jdk-noble
 
 # Must match gradle/wrapper/gradle-wrapper.properties. The wrapper itself cannot be used here:
 # gradlew is checked out with CRLF line endings on Windows and will not execute on Linux.

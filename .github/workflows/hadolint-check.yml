@@ -10,7 +10,7 @@ on:
 
 jobs:
   discover:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       dockerfiles: ${{ steps.list.outputs.dockerfiles }}
     steps:
@@ -43,7 +43,7 @@ jobs:
   hadolint:
     needs: discover
     if: needs.discover.outputs.dockerfiles != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       security-events: write
       contents: read

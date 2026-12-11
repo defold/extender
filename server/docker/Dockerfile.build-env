@@ -1,5 +1,5 @@
-# ubuntu:22.04
-FROM ubuntu@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6
+# ubuntu:24.04
+FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 RUN \
   apt-get update && \

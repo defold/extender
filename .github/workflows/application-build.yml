@@ -15,7 +15,7 @@ env:
 jobs:
   client:
     if: ${{ startsWith(github.ref_name, 'client-') }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
     - name: Checkout repo
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,7 +73,7 @@ jobs:
 
   manifestmerger:
     if: ${{ startsWith(github.ref_name, 'manifestmergetool-') }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
     - name: Checkout repo
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,7 +131,7 @@ jobs:
 
   extender:
     if: ${{ startsWith(github.ref_name, 'extender-') }}
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
     # cleanup disk space because we use lots of disk space for Docker image during extender tests
     - name: Free Disk Space (Ubuntu)
