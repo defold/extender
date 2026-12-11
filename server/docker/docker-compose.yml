@@ -110,7 +110,7 @@ services:
                 aliases:
                     - nssdk-2143
     ps4_12508091-cross-gen-1400-dev:
-        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps4-private-registry/extender-ps4-12508091_cross_gen_1400-env:1.0.0
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps4-private-registry/extender-ps4-12508091_cross_gen_1400-env:latest
         extends:
             file: common-services.yml
             service: remote_builder
