@@ -36,7 +36,7 @@ for request in $REQUESTED; do
             INSTALL="wine ps4-12508091_cross_gen_1400"
             ;;
         ps5)
-            INSTALL="wine ps5-12000"
+            INSTALL="wine ps5-14000"
             ;;
         nintendo)
             INSTALL="wine nssdk-2143"

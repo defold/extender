@@ -124,13 +124,13 @@ services:
             default:
                 aliases:
                     - ps4-12508091-cross-gen-1400
-    ps5_12000-dev:
-        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps5-private-registry/extender-ps5-12000-env:latest
+    ps5_14000-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps5-private-registry/extender-ps5-14000-env:latest
         extends:
             file: common-services.yml
             service: remote_builder
         environment:
-            - INSTANCE_ID=ps5-12000-local
+            - INSTANCE_ID=ps5-14000-local
         profiles:
             - all
             - consoles
@@ -138,7 +138,7 @@ services:
         networks:
             default:
                 aliases:
-                    - ps5-12000
+                    - ps5-14000
     win_2022_144435207-dev:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-winsdk-2022_144435207-env:latest
         extends:

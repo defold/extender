@@ -32,9 +32,9 @@ extender:
             ps4-12508091-cross-gen-1400:
                 url: http://ps4-12508091-cross-gen-1400:9000
                 instanceId: ps4-12508091-cross-gen-1400
-            ps5-12000:
-                url: http://ps5-12000:9000
-                instanceId: ps5-12000
+            ps5-14000:
+                url: http://ps5-14000:9000
+                instanceId: ps5-14000
             winsdk-2022_144435207:
                 url: http://winsdk-2022_144435207:9000
                 instanceId: winsdk-2022_144435207
