@@ -33,7 +33,7 @@ for request in $REQUESTED; do
             INSTALL="emsdk-406"
             ;;
         ps4)
-            INSTALL="wine ps4-12500"
+            INSTALL="wine ps4-12508091_cross_gen_1400"
             ;;
         ps5)
             INSTALL="wine ps5-12000"

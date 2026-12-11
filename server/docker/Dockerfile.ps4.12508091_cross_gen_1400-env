@@ -1,25 +1,28 @@
 ARG PLATFORMSDK_DIR=/opt/platformsdk
-ARG PS4_SDK_VERSION=12.500
-ARG PS4_SDK=${PLATFORMSDK_DIR}/ps4-sdk-${PS4_SDK_VERSION}
+ARG PS4_SDK_VERSION=12.508.091
+ARG PS4_CROSS_GEN_VERSION=14.00
+ARG PS4_SDK_PACKAGE=ps4-sdk-${PS4_SDK_VERSION}-cross-gen-${PS4_CROSS_GEN_VERSION}
+ARG PS4_SDK=${PLATFORMSDK_DIR}/${PS4_SDK_PACKAGE}
 
 FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:1.3.0 AS build
 
-ARG PS4_SDK_VERSION
 ARG PS4_SDK
-ARG PS4_SDK_FILENAME=ps4-sdk-${PS4_SDK_VERSION}.tar.gz
+ARG PS4_SDK_PACKAGE
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   mkdir -p "${PS4_SDK}" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/${PS4_SDK_FILENAME}" | tar xz -C "${PS4_SDK}" --strip-components=1
+  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/${PS4_SDK_PACKAGE}.tar.gz" | tar xz -C "${PS4_SDK}" --strip-components=1
 
 FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:1.12.0
 
 ARG PS4_SDK_VERSION
+ARG PS4_CROSS_GEN_VERSION
 ARG PS4_SDK
 
 ENV PS4_SDK_VERSION=${PS4_SDK_VERSION}
+ENV PS4_CROSS_GEN_VERSION=${PS4_CROSS_GEN_VERSION}
 ENV PS4_SDK=${PS4_SDK}
 
 COPY --from=build ${PS4_SDK} ${PS4_SDK}

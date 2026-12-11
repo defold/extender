@@ -19,9 +19,9 @@ extender:
             nssdk-2143:
                 url: http://nssdk-2143:9000
                 instanceId: nssdk-2143
-            ps4-12500:
-                url: http://ps4-12500:9000
-                instanceId: ps4-12500
+            ps4-12508091-cross-gen-1400:
+                url: http://ps4-12508091-cross-gen-1400:9000
+                instanceId: ps4-12508091-cross-gen-1400
             ps5-12000:
                 url: http://ps5-12000:9000
                 instanceId: ps5-12000
