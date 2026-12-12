@@ -39,7 +39,7 @@ for request in $REQUESTED; do
             INSTALL="wine ps5-14000"
             ;;
         nintendo)
-            INSTALL="wine nssdk-2143"
+            INSTALL="wine nssdk-2143 nssdk-2332"
             ;;
         android)
             INSTALL="android android-ndk25_sdk36"

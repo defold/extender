@@ -109,6 +109,21 @@ services:
             default:
                 aliases:
                     - nssdk-2143
+    nssdk_2332-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-nintendo-private-registry/extender-nssdk-2332-env:latest
+        extends:
+            file: common-services.yml
+            service: remote_builder
+        environment:
+            - INSTANCE_ID=nssdk-2332-local
+        profiles:
+            - all
+            - consoles
+            - nintendo
+        networks:
+            default:
+                aliases:
+                    - nssdk-2332
     ps4_12508091_cross_gen_1400-dev:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-ps4-private-registry/extender-ps4-12508091_cross_gen_1400-env:latest
         extends:
