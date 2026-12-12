@@ -1,6 +1,7 @@
 package com.defold.extender;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -260,6 +261,49 @@ public class ExtenderSwiftTest {
         assertTrue(arguments.contains("-Xcc -fmodule-map-file=/maps/A.modulemap -Xcc -fmodule-map-file=/maps/B.modulemap "), arguments);
         assertTrue(arguments.contains("-I/checkout/B/include "), arguments);
         assertTrue(arguments.contains("-target arm64-apple-macosx"), arguments);
+    }
+
+    // The toolchain package in the layout of Xcode, with the macro plugins of the platforms beside it
+    private File packagedToolchainWithMacroPlugins() throws IOException {
+        File developerDir = new File(platformSdk, "XcodeDefault" + env.get("XCODE_VERSION") + ".toolchain/Developer");
+        File realToolchain = new File(developerDir, "Toolchains/XcodeDefault.xctoolchain");
+        Files.createDirectories(realToolchain.toPath());
+        Files.createSymbolicLink(toolchain.toPath(), realToolchain.toPath());
+        for (String platformName : List.of("iPhoneOS", "MacOSX")) {
+            Files.createDirectories(macroPlugins(developerDir, platformName).toPath());
+        }
+        return developerDir.getCanonicalFile();
+    }
+
+    private static File macroPlugins(File developerDir, String platformName) {
+        return new File(developerDir, "Platforms/" + platformName + ".platform/Developer/usr/lib/swift/host/plugins");
+    }
+
+    // Verifies that the Swift compile gets the macro plugins packaged with the toolchain, from the device
+    // platform also for the simulators, as swiftc doesn't find them for an SDK outside of Xcode.app.
+    @Test
+    public void swiftModuleCompileGetsTheMacroPluginsOfTheToolchainPackage() throws Exception {
+        File developerDir = packagedToolchainWithMacroPlugins();
+        Map<String, String> platformNames = Map.of(
+                "arm64-osx", "MacOSX",
+                "x86_64-osx", "MacOSX",
+                "arm64-ios", "iPhoneOS",
+                "arm64_sim-ios", "iPhoneOS",
+                "x86_64-ios", "iPhoneOS");
+        fakeTool("swiftc");
+        for (Map.Entry<String, String> entry : platformNames.entrySet()) {
+            Files.deleteIfExists(toolArguments.toPath());
+            String arguments = compileSwiftModule(extender(entry.getKey()));
+            String expected = "-plugin-path " + macroPlugins(developerDir, entry.getValue()).getPath() + " ";
+            assertTrue(arguments.contains(expected), entry.getKey() + ": " + arguments);
+        }
+    }
+
+    // Verifies that a toolchain package without the macro plugins still compiles Swift, without them.
+    @Test
+    public void swiftModuleCompileWithoutPackagedMacroPlugins() throws Exception {
+        fakeTool("swiftc");
+        assertFalse(compileSwiftModule(extender("arm64_sim-ios")).contains("-plugin-path"));
     }
 
     private File spanLibrary() {

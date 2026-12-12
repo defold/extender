@@ -905,6 +905,11 @@ class Extender {
             swiftFlags.add("-Xcc");
             swiftFlags.add("-fmodule-map-file=" + moduleMap);
         }
+        File macroPlugins = swiftMacroPluginDir(context);
+        if (macroPlugins != null) {
+            swiftFlags.add("-plugin-path");
+            swiftFlags.add(macroPlugins.getPath());
+        }
 
         context.put("swiftFlags", swiftFlags);
         context.put("moduleName", moduleName);
@@ -924,6 +929,31 @@ class Extender {
 
         objs.add(ExtenderUtil.getRelativePath(buildState.jobDir, o));
         return objs;
+    }
+
+    // swiftc finds the macro plugins of the SDK frameworks (SwiftUIMacros for @State) only next to an
+    // SDK inside Xcode.app, so the toolchain package carries them in the layout of Xcode:
+    // <Developer>/Platforms/<Platform>.platform beside <Developer>/Toolchains/XcodeDefault.xctoolchain.
+    // Simulators use the plugins of the device platform.
+    private File swiftMacroPluginDir(Map<String, Object> context) {
+        Object toolchain = context.get("swiftToolchain");
+        if (toolchain == null) {
+            return null;
+        }
+        Path developerDir;
+        try {
+            developerDir = Path.of(toolchain.toString()).toRealPath().resolve("../..").normalize();
+        } catch (IOException e) {
+            LOGGER.warn("Cannot resolve the Swift toolchain {}", toolchain);
+            return null;
+        }
+        String platformName = ExtenderUtil.isIOSTarget(buildState.fullPlatform) ? "iPhoneOS" : "MacOSX";
+        File plugins = developerDir.resolve("Platforms/" + platformName + ".platform/Developer/usr/lib/swift/host/plugins").toFile();
+        if (!plugins.isDirectory()) {
+            LOGGER.warn("No Swift macro plugins at {}, the macros of the SDK frameworks are unavailable", plugins);
+            return null;
+        }
+        return plugins;
     }
 
     private List<String> compileExtensionSourceFiles(File extDir, Map<String, Object> manifestContext, List<File> srcFiles) throws IOException, InterruptedException, ExtenderException {
