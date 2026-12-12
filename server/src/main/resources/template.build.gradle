@@ -21,8 +21,20 @@ allprojects {
 
 apply plugin: 'com.android.application'
 
+def (sdkMajor, sdkMinor) = '{{compile-sdk-version}}'.tokenize('.')*.toInteger()
 android {
-    compileSdk = {{compile-sdk-version}}
+{{#build-tools-version}}
+    buildToolsVersion = '{{.}}'
+{{/build-tools-version}}
+    if (sdkMinor == null) {
+        compileSdk = sdkMajor
+    } else {
+        compileSdk {
+            version = release(sdkMajor) {
+                minorApiLevel = sdkMinor
+            }
+        }
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8

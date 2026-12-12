@@ -303,6 +303,7 @@ platforms:
 
   android:
     env:
+        NDK_VERSION:              "{{env.ANDROID_NDK_API_VERSION}}"
         R8:                       "{{env.ANDROID_R8}}"
         R8_VERSION:               "{{env.ANDROID_R8_VERSION}}"
         LIBRARYJAR:               "{{env.ANDROID_LIBRARYJAR}}"
@@ -352,7 +353,6 @@ platforms:
 
   armv7-android:
     env:
-        NDK_VERSION:            "{{env.ANDROID_NDK_API_VERSION}}"
         NDK_CXX:                "{{env.ANDROID_NDK_BIN_PATH}}/armv7a-linux-androideabi{{env.ANDROID_NDK_API_VERSION}}-clang++"
     context:
         libPaths:   ["{{dynamo_home}}/lib/armv7-android", "{{dynamo_home}}/ext/lib/armv7-android"]
@@ -363,8 +363,7 @@ platforms:
 
   arm64-android:
     env:
-        NDK_VERSION:            "{{env.ANDROID_64_NDK_API_VERSION}}"
-        NDK_CXX:                "{{env.ANDROID_NDK_BIN_PATH}}/aarch64-linux-android{{env.ANDROID_64_NDK_API_VERSION}}-clang++"
+        NDK_CXX:                "{{env.ANDROID_NDK_BIN_PATH}}/aarch64-linux-android{{env.ANDROID_NDK_API_VERSION}}-clang++"
     context:
         libPaths:   ["{{dynamo_home}}/lib/arm64-android", "{{dynamo_home}}/ext/lib/arm64-android"]
         defines:    ["DM_PLATFORM_ANDROID", "__aarch64__"]
@@ -374,8 +373,7 @@ platforms:
 
   x86_64-android:
     env:
-        NDK_VERSION:            "{{env.ANDROID_64_NDK_API_VERSION}}"
-        NDK_CXX:                "{{env.ANDROID_NDK_BIN_PATH}}/x86_64-linux-android{{env.ANDROID_64_NDK_API_VERSION}}-clang++"
+        NDK_CXX:                "{{env.ANDROID_NDK_BIN_PATH}}/x86_64-linux-android{{env.ANDROID_NDK_API_VERSION}}-clang++"
     context:
         libPaths:   ["{{dynamo_home}}/lib/x86_64-android", "{{dynamo_home}}/ext/lib/x86_64-android"]
         defines:    ["DM_PLATFORM_ANDROID"]

@@ -322,8 +322,7 @@ public class ExtenderTest {
         env.put("ANDROID_NDK_PATH", "/opt/android/ndk");
         env.put("ANDROID_NDK_SYSROOT", "/opt/android/ndk/sysroot");
         env.put("ANDROID_NDK_BIN_PATH", "/opt/android/ndk/bin");
-        env.put("ANDROID_NDK_API_VERSION", "19");
-        env.put("ANDROID_64_NDK_API_VERSION", "21");
+        env.put("ANDROID_NDK_API_VERSION", "21");
         env.put("ANDROID_SDK_VERSION", "36");
         env.put("ANDROID_SDK_BUILD_TOOLS_PATH", "/opt/android/build-tools");
         return env;

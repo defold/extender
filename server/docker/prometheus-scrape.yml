@@ -8,6 +8,7 @@ scrape_configs:
           - linux:9000
           - linux-arm64:9000
           - android-ndk25_sdk36:9000
+          - android-ndk30_sdk37_2:9000
           - emsdk-406:9000
           - nssdk-2143:9000
           - nssdk-2332:9000

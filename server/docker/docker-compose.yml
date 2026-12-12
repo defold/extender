@@ -80,6 +80,25 @@ services:
             default:
                 aliases:
                     - android-ndk25_sdk36
+    android_ndk30_sdk37_2-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-ndk30_sdk37_2-env:latest
+        extends:
+            file: common-services.yml
+            service: common_builder
+        command:
+            [
+                "--spring.config.additional-location=file:/etc/defold/extender/",
+                "--spring.profiles.active=local-dev-android${STRUCTURED_LOGGING+,logging}",
+            ]
+        environment:
+            - INSTANCE_ID=android-ndk30_sdk37_2-local
+        profiles:
+            - all
+            - android
+        networks:
+            default:
+                aliases:
+                    - android-ndk30_sdk37_2
     emscripten_406-dev:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-emsdk-406-env:latest
         extends:
@@ -265,6 +284,24 @@ services:
             default:
                 aliases:
                     - android-ndk25_sdk36
+    android_ndk30_sdk37_2-integration-test:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-ndk30_sdk37_2-env:latest
+        extends:
+            file: common-services.yml
+            service: test_builder
+        command:
+            [
+                "--spring.config.additional-location=file:/etc/defold/extender/",
+                "--spring.profiles.active=local-dev-android",
+            ]
+        profiles:
+            - test
+            - auth-test
+            - test-android
+        networks:
+            default:
+                aliases:
+                    - android-ndk30_sdk37_2
     emscripten_406-integration-test:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-emsdk-406-env:latest
         extends:

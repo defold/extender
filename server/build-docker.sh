@@ -14,7 +14,7 @@ DOCKER_NINTENDO_PRIVATE_REGISTRY=$REGISTRY_PREFIX/extender-nintendo-private-regi
 DOCKER_XBOX_PRIVATE_REGISTRY=$REGISTRY_PREFIX/extender-xbox-private-registry
 
 MULTI_ARCH="linux/amd64"
-[[ -z "$NO_ARM64" ]] && MULTI_ARCH+=",linux/arm64"
+[ -n "$NO_ARM64" ] || MULTI_ARCH="$MULTI_ARCH,linux/arm64"
 
 # build env image (shared across Dockerfiles)
 echo "Build env image with archs: $MULTI_ARCH"
@@ -42,9 +42,9 @@ for request in $REQUESTED; do
             INSTALL="wine nssdk-2143 nssdk-2332"
             ;;
         android)
-            INSTALL="android android-ndk25_sdk36"
+            INSTALL="android android-ndk25_sdk36 android-ndk30_sdk37_2"
             ;;
-        android-ndk-*)
+        android-ndk*)
             INSTALL="android $request"
             ;;
         windows)
