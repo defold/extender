@@ -29,6 +29,9 @@ extender:
             nssdk-2143:
                 url: http://nssdk-2143:9000
                 instanceId: nssdk-2143
+            nssdk-2332:
+                url: http://nssdk-2332:9000
+                instanceId: nssdk-2332
             ps4-12500:
                 url: http://ps4-12500:9000
                 instanceId: ps4-12500

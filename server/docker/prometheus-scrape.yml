@@ -10,6 +10,7 @@ scrape_configs:
           - android-ndk25_sdk36:9000
           - emsdk-406:9000
           - nssdk-2143:9000
+          - nssdk-2332:9000
           - ps4-12500:9000
           - ps5-12000:9000
           - winsdk-2022_144435207:9000
