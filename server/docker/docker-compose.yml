@@ -124,13 +124,13 @@ services:
             default:
                 aliases:
                     - nssdk-2332
-    ps4_12500-dev:
-        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps4-private-registry/extender-ps4-12500-env:latest
+    ps4_12508091_cross_gen_1400-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps4-private-registry/extender-ps4-12508091_cross_gen_1400-env:latest
         extends:
             file: common-services.yml
             service: remote_builder
         environment:
-            - INSTANCE_ID=ps4-12500-local
+            - INSTANCE_ID=ps4-12508091_cross_gen_1400-local
         profiles:
             - all
             - consoles
@@ -138,14 +138,14 @@ services:
         networks:
             default:
                 aliases:
-                    - ps4-12500
-    ps5_12000-dev:
-        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps5-private-registry/extender-ps5-12000-env:latest
+                    - ps4-12508091_cross_gen_1400
+    ps5_14000-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-ps5-private-registry/extender-ps5-14000-env:latest
         extends:
             file: common-services.yml
             service: remote_builder
         environment:
-            - INSTANCE_ID=ps5-12000-local
+            - INSTANCE_ID=ps5-14000-local
         profiles:
             - all
             - consoles
@@ -153,7 +153,7 @@ services:
         networks:
             default:
                 aliases:
-                    - ps5-12000
+                    - ps5-14000
     win_2022_144435207-dev:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-winsdk-2022_144435207-env:latest
         extends:
