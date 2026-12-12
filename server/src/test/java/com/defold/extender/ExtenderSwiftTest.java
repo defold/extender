@@ -306,6 +306,14 @@ public class ExtenderSwiftTest {
         assertFalse(compileSwiftModule(extender("arm64_sim-ios")).contains("-plugin-path"));
     }
 
+    // Verifies that a toolchain outside of the layout of Xcode gets no plugins from the folders above it.
+    @Test
+    public void swiftModuleCompileTakesNoMacroPluginsFromAboveAToolchainOutsideOfTheXcodeLayout() throws Exception {
+        Files.createDirectories(macroPlugins(toolchain.getParentFile().getParentFile(), "iPhoneOS").toPath());
+        fakeTool("swiftc");
+        assertFalse(compileSwiftModule(extender("arm64_sim-ios")).contains("-plugin-path"));
+    }
+
     private File spanLibrary() {
         return new File(toolchain, "usr/lib/swift-6.2/macosx/libswiftCompatibilitySpan.dylib");
     }

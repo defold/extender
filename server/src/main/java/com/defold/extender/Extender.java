@@ -940,13 +940,19 @@ class Extender {
         if (toolchain == null) {
             return null;
         }
-        Path developerDir;
+        Path realToolchain;
         try {
-            developerDir = Path.of(toolchain.toString()).toRealPath().resolve("../..").normalize();
+            realToolchain = Path.of(toolchain.toString()).toRealPath();
         } catch (IOException e) {
             LOGGER.warn("Cannot resolve the Swift toolchain {}", toolchain);
             return null;
         }
+        Path toolchainsDir = realToolchain.getParent();
+        if (toolchainsDir == null || !toolchainsDir.endsWith("Developer/Toolchains")) {
+            LOGGER.warn("The Swift toolchain {} is outside of the layout of Xcode, the macros of the SDK frameworks are unavailable", realToolchain);
+            return null;
+        }
+        Path developerDir = toolchainsDir.getParent();
         String platformName = ExtenderUtil.isIOSTarget(buildState.fullPlatform) ? "iPhoneOS" : "MacOSX";
         File plugins = developerDir.resolve("Platforms/" + platformName + ".platform/Developer/usr/lib/swift/host/plugins").toFile();
         if (!plugins.isDirectory()) {
