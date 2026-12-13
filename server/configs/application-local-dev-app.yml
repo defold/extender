@@ -47,5 +47,8 @@ extender:
             xbox-251002:
                 url: http://xbox-251002:9000
                 instanceId: xbox-251002
+            xbox-261000:
+                url: http://xbox-261000:9000
+                instanceId: xbox-261000
 
 logging.pattern.level: "%5p [${spring.application.name:},%X{traceId:-},%X{spanId:-}]"
