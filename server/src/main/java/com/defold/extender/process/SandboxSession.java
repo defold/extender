@@ -54,6 +54,7 @@ final class SandboxSession implements AutoCloseable {
     private final Thread frameReader;
     private final Thread diagnosticsReader;
     private volatile boolean ended = false;
+    private volatile boolean aborted = false;
 
     private SandboxSession(Process process) {
         this.process = process;
@@ -205,8 +206,9 @@ final class SandboxSession implements AutoCloseable {
         for (Map.Entry<String, String> entry : env.entrySet()) {
             writeString(payload, entry.getKey() + "=" + entry.getValue());
         }
-        if (bytes.size() > MAX_REQUEST_LENGTH - 5) {
-            throw new IOException("Command line and environment of " + bytes.size()
+        byte[] request = bytes.toByteArray();
+        if (request.length > MAX_REQUEST_LENGTH - 5) {
+            throw new IOException("Command line and environment of " + request.length
                     + " bytes are too long for a sandbox session");
         }
 
@@ -217,7 +219,7 @@ final class SandboxSession implements AutoCloseable {
             throw new IOException("Sandbox session ended: " + describeEnd());
         }
         try {
-            send('S', command.id, bytes.toByteArray());
+            send('S', command.id, request);
         } catch (IOException e) {
             commands.remove(command.id);
             throw new IOException("Sandbox session ended: " + describeEnd(), e);
@@ -240,6 +242,7 @@ final class SandboxSession implements AutoCloseable {
      * and it never blocks the caller.
      */
     void abort() {
+        aborted = true;
         process.destroy();
     }
 
@@ -343,7 +346,10 @@ final class SandboxSession implements AutoCloseable {
             }
         } catch (IOException e) {
             failure = e;
-            LOGGER.warn("Sandbox session: {}", e.toString());
+            if (!aborted) {
+                // destroying the launcher closes this stream under the reader
+                LOGGER.warn("Sandbox session: {}", e.toString());
+            }
         } catch (InterruptedException e) {
             failure = e;
         } finally {
