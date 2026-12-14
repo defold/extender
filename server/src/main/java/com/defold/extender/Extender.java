@@ -40,6 +40,7 @@ import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
+import com.defold.extender.process.CommandLineTokenizer;
 import com.defold.extender.process.JobFiles;
 import com.defold.extender.services.GradleArtifact;
 import com.defold.extender.services.GradleService;
@@ -908,7 +909,7 @@ class Extender {
         File macroPlugins = swiftMacroPluginDir(context);
         if (macroPlugins != null) {
             swiftFlags.add("-plugin-path");
-            swiftFlags.add(macroPlugins.getPath());
+            swiftFlags.add(CommandLineTokenizer.escapeWhitespace(macroPlugins.getPath()));
         }
 
         context.put("swiftFlags", swiftFlags);
@@ -944,19 +945,19 @@ class Extender {
         try {
             realToolchain = Path.of(toolchain.toString()).toRealPath();
         } catch (IOException e) {
-            LOGGER.warn("Cannot resolve the Swift toolchain {}", toolchain);
+            LOGGER.warn("Cannot resolve the Swift toolchain {}", LogSanitizer.sanitize(toolchain.toString()));
             return null;
         }
         Path toolchainsDir = realToolchain.getParent();
         if (toolchainsDir == null || !toolchainsDir.endsWith("Developer/Toolchains")) {
-            LOGGER.warn("The Swift toolchain {} is outside of the layout of Xcode, the macros of the SDK frameworks are unavailable", realToolchain);
+            LOGGER.warn("The Swift toolchain {} is outside of the layout of Xcode, the macros of the SDK frameworks are unavailable", LogSanitizer.sanitize(realToolchain.toString()));
             return null;
         }
         Path developerDir = toolchainsDir.getParent();
         String platformName = ExtenderUtil.isIOSTarget(buildState.fullPlatform) ? "iPhoneOS" : "MacOSX";
         File plugins = developerDir.resolve("Platforms/" + platformName + ".platform/Developer/usr/lib/swift/host/plugins").toFile();
         if (!plugins.isDirectory()) {
-            LOGGER.warn("No Swift macro plugins at {}, the macros of the SDK frameworks are unavailable", plugins);
+            LOGGER.warn("No Swift macro plugins at {}, the macros of the SDK frameworks are unavailable", LogSanitizer.sanitize(plugins.getPath()));
             return null;
         }
         return plugins;
