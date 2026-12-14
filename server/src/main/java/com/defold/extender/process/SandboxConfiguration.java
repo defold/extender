@@ -41,6 +41,20 @@ public class SandboxConfiguration {
     private List<String> readWritePaths = new ArrayList<>();
     private List<String> readWriteExecPaths = new ArrayList<>();
     private List<String> imageReadWritePaths = new ArrayList<>();
+    /**
+     * Run the commands of a job through launcher sessions that last for the job instead of one
+     * launcher each, so they share a sandbox (Landlock only). Set by the images whose toolchain
+     * keeps a helper process between commands: wine's wineserver.
+     */
+    private boolean jobSession = false;
+    /**
+     * The wine prefix of the image ({@code WINEPREFIX}); empty when the image has none. With
+     * {@code job-session} every job gets a prefix of its own made from this one, which is then
+     * granted read-only instead of writable.
+     */
+    private String winePrefix = "";
+    /** Copy the whole prefix for a job instead of linking its {@code drive_c} to the image's. */
+    private boolean winePrefixCopy = false;
     /** Environment variables whose values are directories (or files) granted read-only + execute. */
     private List<String> readOnlyEnvVariables = new ArrayList<>(List.of("DYNAMO_HOME", "MANIFEST_MERGE_TOOL"));
     /** Regexes matched against environment variable names; matching variables are not inherited. */
@@ -276,6 +290,30 @@ public class SandboxConfiguration {
 
     public void setImageReadWritePaths(List<String> imageReadWritePaths) {
         this.imageReadWritePaths = nonNull(imageReadWritePaths);
+    }
+
+    public boolean isJobSession() {
+        return jobSession;
+    }
+
+    public void setJobSession(boolean jobSession) {
+        this.jobSession = jobSession;
+    }
+
+    public String getWinePrefix() {
+        return winePrefix;
+    }
+
+    public void setWinePrefix(String winePrefix) {
+        this.winePrefix = winePrefix == null ? "" : winePrefix.strip();
+    }
+
+    public boolean isWinePrefixCopy() {
+        return winePrefixCopy;
+    }
+
+    public void setWinePrefixCopy(boolean winePrefixCopy) {
+        this.winePrefixCopy = winePrefixCopy;
     }
 
     public List<String> getReadOnlyEnvVariables() {

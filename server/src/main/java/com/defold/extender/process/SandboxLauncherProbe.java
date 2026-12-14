@@ -24,6 +24,7 @@ final class SandboxLauncherProbe {
     private static final Logger LOGGER = LoggerFactory.getLogger(SandboxLauncherProbe.class);
     private static final Pattern LANDLOCK = Pattern.compile("landlock_abi=(\\d+)\\s+seccomp=(yes|no)");
     private static final Pattern SEATBELT = Pattern.compile("seatbelt=(yes|no)");
+    private static final Pattern SESSION = Pattern.compile("\\bsession=yes\\b");
     private static final long PROBE_TIMEOUT_SECONDS = 10;
     static final int MIN_LANDLOCK_ABI = 3;
 
@@ -33,8 +34,9 @@ final class SandboxLauncherProbe {
      * @param description the probe line as reported, for the startup log
      * @param enforceable every kernel layer the launcher needs is available
      * @param missing     what is missing when not enforceable, else empty
+     * @param sessions    the launcher has {@code --session}
      */
-    record Result(String description, boolean enforceable, String missing) {}
+    record Result(String description, boolean enforceable, String missing, boolean sessions) {}
 
     static Result parse(String probeOutput) {
         String output = probeOutput == null ? "" : probeOutput.strip();
@@ -57,12 +59,14 @@ final class SandboxLauncherProbe {
             if (!seccomp) {
                 missing.append(missing.length() > 0 ? "; " : "").append("seccomp filters are unavailable");
             }
-            return new Result(landlock.group(), missing.length() == 0, missing.toString());
+            boolean sessions = SESSION.matcher(output).find();
+            return new Result(landlock.group() + (sessions ? " session=yes" : ""), missing.length() == 0,
+                    missing.toString(), sessions);
         }
         Matcher seatbelt = SEATBELT.matcher(output);
         if (seatbelt.find()) {
             boolean available = "yes".equals(seatbelt.group(1));
-            return new Result(output, available, available ? "" : "Seatbelt is unavailable (/usr/bin/sandbox-exec missing or refusing profiles)");
+            return new Result(output, available, available ? "" : "Seatbelt is unavailable (/usr/bin/sandbox-exec missing or refusing profiles)", false);
         }
         throw new IllegalStateException("Unexpected sandbox launcher probe output: " + probeOutput);
     }
@@ -100,6 +104,16 @@ final class SandboxLauncherProbe {
 
     /** Strict mode refuses to start without every kernel layer; otherwise the gap is only logged. */
     static void validate(SandboxConfiguration configuration, Result result) {
+        if (configuration.isJobSession() && !result.sessions()
+                && configuration.resolveBackend() == SandboxConfiguration.Backend.LANDLOCK) {
+            String message = "extender.sandbox.job-session is set but the launcher " + configuration.getLauncherPath()
+                    + " has no --session mode (image built before it was added)";
+            if (configuration.isStrict()) {
+                throw new IllegalStateException(message + ". Set extender.sandbox.strict=false to run each command "
+                        + "in a sandbox of its own.");
+            }
+            LOGGER.warn("{}; every command runs in a sandbox of its own", message);
+        }
         if (result.enforceable()) {
             return;
         }

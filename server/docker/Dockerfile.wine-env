@@ -1,10 +1,13 @@
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-base-env:2.0.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-base-env:2.1.0
 
 # Disable all debug messages
 ENV WINEDEBUG="-all"
 ENV WINEPREFIX="/var/extender/.wine"
 # writable for sandboxed wine: the prefix and wineserver's hard-coded /tmp/.wine-<uid>
 ENV EXTENDER_SANDBOX_IMAGEREADWRITEPATHS=${WINEPREFIX},/tmp/.wine-2222
+# one sandbox per job, so the wineserver a command starts can serve the next ones; every job
+# then gets a prefix of its own and the one above is only read
+ENV EXTENDER_SANDBOX_JOBSESSION=true
 ENV DISPLAY=":1"
 ENV CLANG_VERSION=20
 ENV CLANG_HOME=/usr/lib/llvm-${CLANG_VERSION}

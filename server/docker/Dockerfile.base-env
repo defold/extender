@@ -58,9 +58,10 @@ RUN \
 # Process sandbox launcher wrapping every build subprocess (see sandbox/README.md).
 # Static so it has no runtime dependencies; --probe only reports what the build host offers.
 #
-COPY sandbox/extender-sandbox.c /tmp/sandbox/extender-sandbox.c
+COPY sandbox/extender-sandbox.c sandbox/session-client.c /tmp/sandbox/
 RUN \
   gcc -O2 -Wall -Wextra -static -o /extender-sandbox /tmp/sandbox/extender-sandbox.c && \
+  gcc -O2 -Wall -Wextra -static -o /session-client /tmp/sandbox/session-client.c && \
   /extender-sandbox --probe
 
 # ubuntu:24.04
@@ -89,6 +90,7 @@ COPY --from=build ${DOTNET_ROOT} ${DOTNET_ROOT}
 COPY --from=build ${NUGET_PACKAGES} ${NUGET_PACKAGES}
 COPY --from=build /extender-sandbox /usr/local/bin/extender-sandbox
 COPY sandbox/selftest.sh /usr/local/share/extender-sandbox/selftest.sh
+COPY --from=build /session-client /usr/local/share/extender-sandbox/session-client
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 

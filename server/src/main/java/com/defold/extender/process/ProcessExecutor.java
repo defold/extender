@@ -14,7 +14,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class ProcessExecutor {
+public class ProcessExecutor implements AutoCloseable {
     private static final long FORCE_KILL_DELAY_SECONDS = 5;
     private static final ScheduledThreadPoolExecutor WATCHDOG = newWatchdog();
 
@@ -43,6 +43,14 @@ public class ProcessExecutor {
     /** Set by {@link #setCommandTimeout}; null = the sandbox's limit for the command's policy. */
     private volatile Long commandTimeoutMillis;
     private File cwd = null;
+    private boolean jobSessions = false;
+    /** The open session of each kind of command; [0] toolchain, [1] dependency resolvers. */
+    private final SessionSlot[] sessionSlots = {new SessionSlot(), new SessionSlot()};
+
+    private static final class SessionSlot {
+        SandboxSession session;
+        List<String> argv;
+    }
     private boolean DM_DEBUG_COMMANDS = System.getenv("DM_DEBUG_COMMANDS") != null;
     private static AtomicInteger commandCounter = new AtomicInteger(0);
 
@@ -80,51 +88,9 @@ public class ProcessExecutor {
         int commandId = commandCounter.incrementAndGet();
         long startTime = System.currentTimeMillis();
         SandboxPolicy effectivePolicy = policy != null ? policy : this.policy;
-        ProcessSandbox.Launch launch;
-        try {
-            launch = sandbox.prepare(args, cwd, env, effectivePolicy);
-        } catch (IOException e) {
-            throw new ProcessLaunchException("Cannot start " + String.join(" ", args) + ": " + e.getMessage(), e);
-        }
-
-        ProcessBuilder pb = new ProcessBuilder(launch.argv());
-        if (cwd != null) {
-            pb.directory(cwd);
-        }
-        pb.redirectErrorStream(true);
-
-        Map<String, String> pbEnv = pb.environment();
-        if (launch.env() != null) {
-            pbEnv.clear();
-            pbEnv.putAll(launch.env());
-        } else {
-            // env == null means "inherit as before", i.e. the sandbox is disabled. The policy's
-            // own variables are hardening that does not depend on it (a pod's git must not reach
-            // the keychain either way), so they are applied here too - prepare() merges them
-            // into the scrubbed environment on the other branch.
-            pbEnv.putAll(this.env);
-            pbEnv.putAll(effectivePolicy.env());
-        }
-
-        if (DM_DEBUG_COMMANDS) {
-            StringBuffer debugBuffer = new StringBuffer();
-            debugBuffer.append(String.format("CMD %d: %s\n", commandId, String.join(" ", args)));
-            if (launch.env() != null) {
-                debugBuffer.append(String.format("\tSandboxed: %s\n", String.join(" ", launch.argv())));
-            }
-            debugBuffer.append(String.format("\tWorking dir: %s\n", this.cwd == null ? "(null)" : this.cwd.toString()));
-            debugBuffer.append("\tEnvironment:\n");
-            for (Map.Entry<String, String> envEntry : this.env.entrySet()) {
-                debugBuffer.append(String.format("\t%s=%s\n", envEntry.getKey(), envEntry.getValue()));
-            }
-            System.out.println(debugBuffer.toString());
-        }
-        Process p;
-        try {
-            p = pb.start();
-        } catch (IOException e) {
-            throw new ProcessLaunchException("Cannot start " + String.join(" ", args) + ": " + e.getMessage(), e);
-        }
+        RunningCommand running = jobSessions
+                ? startInSession(args, effectivePolicy, commandId)
+                : startProcess(args, effectivePolicy, commandId);
 
         Long override = this.commandTimeoutMillis;
         long timeout = override != null ? override : sandbox.commandTimeoutMillis(effectivePolicy);
@@ -133,7 +99,7 @@ public class ProcessExecutor {
         if (timeout > 0) {
             watchdog = WATCHDOG.schedule(() -> {
                 timedOut.set(true);
-                terminate(p);
+                running.terminate();
             }, timeout, TimeUnit.MILLISECONDS);
         }
 
@@ -143,7 +109,7 @@ public class ProcessExecutor {
         int exitValue;
         try {
             byte[] buf = new byte[16 * 1024];
-            InputStream is = p.getInputStream();
+            InputStream is = running.output();
 
             int n;
             do {
@@ -161,7 +127,15 @@ public class ProcessExecutor {
             }
             while (n > 0);
 
-            exitValue = p.waitFor();
+            try {
+                exitValue = running.waitFor();
+            } catch (IOException e) {
+                if (!timedOut.get()) {
+                    throw e;
+                }
+                // the session had to be ended to stop the command
+                exitValue = -1;
+            }
         } finally {
             if (watchdog != null) {
                 watchdog.cancel(false);
@@ -202,6 +176,176 @@ public class ProcessExecutor {
         }
 
         return exitValue;
+    }
+
+    /** A started command, whether it is a process of its own or one a job session runs. */
+    private interface RunningCommand {
+        /** stdout and stderr, merged. */
+        InputStream output();
+
+        int waitFor() throws IOException, InterruptedException;
+
+        /** Stops a command that overran its timeout. */
+        void terminate();
+    }
+
+    private RunningCommand startProcess(List<String> args, SandboxPolicy effectivePolicy, int commandId) throws IOException {
+        ProcessSandbox.Launch launch;
+        try {
+            launch = sandbox.prepare(args, cwd, env, effectivePolicy);
+        } catch (IOException e) {
+            throw new ProcessLaunchException("Cannot start " + String.join(" ", args) + ": " + e.getMessage(), e);
+        }
+
+        ProcessBuilder pb = new ProcessBuilder(launch.argv());
+        if (cwd != null) {
+            pb.directory(cwd);
+        }
+        pb.redirectErrorStream(true);
+
+        Map<String, String> pbEnv = pb.environment();
+        if (launch.env() != null) {
+            pbEnv.clear();
+            pbEnv.putAll(launch.env());
+        } else {
+            // env == null means "inherit as before", i.e. the sandbox is disabled. The policy's
+            // own variables are hardening that does not depend on it (a pod's git must not reach
+            // the keychain either way), so they are applied here too - prepare() merges them
+            // into the scrubbed environment on the other branch.
+            pbEnv.putAll(this.env);
+            pbEnv.putAll(effectivePolicy.env());
+        }
+
+        debugCommand(commandId, args, launch.env() != null ? launch.argv() : null);
+        Process p;
+        try {
+            p = pb.start();
+        } catch (IOException e) {
+            throw new ProcessLaunchException("Cannot start " + String.join(" ", args) + ": " + e.getMessage(), e);
+        }
+        return new RunningCommand() {
+            @Override
+            public InputStream output() {
+                return p.getInputStream();
+            }
+
+            @Override
+            public int waitFor() throws InterruptedException {
+                return p.waitFor();
+            }
+
+            @Override
+            public void terminate() {
+                ProcessExecutor.terminate(p);
+            }
+        };
+    }
+
+    /**
+     * Starts the command in the job session of its kind, opening one first when there is none
+     * or when the command's sandbox grants differ from those the open one was started with (a
+     * policy widened between two build steps).
+     */
+    private RunningCommand startInSession(List<String> args, SandboxPolicy effectivePolicy, int commandId) throws IOException {
+        SandboxSession.Command command;
+        SandboxSession owner;
+        try {
+            ProcessSandbox.SessionLaunch launch = sandbox.prepareSession(args, cwd, env, effectivePolicy);
+            SessionSlot slot = sessionSlots[effectivePolicy.isResolver() ? 1 : 0];
+            synchronized (slot) {
+                if (slot.session != null && !(slot.session.isAlive() && launch.sessionArgv().equals(slot.argv))) {
+                    if (slot.session.isAlive() && slot.session.activeCommands() > 0) {
+                        throw new IOException("its sandbox grants differ from those of the commands still running "
+                                + "in the job's sandbox session");
+                    }
+                    slot.session.close();
+                    slot.session = null;
+                }
+                if (slot.session == null) {
+                    slot.session = SandboxSession.open(launch.sessionArgv(), cwd, launch.env());
+                    slot.argv = launch.sessionArgv();
+                }
+                owner = slot.session;
+            }
+            debugCommand(commandId, args, launch.sessionArgv());
+            command = owner.start(args, cwd, launch.env(), launch.limits());
+        } catch (IOException e) {
+            throw new ProcessLaunchException("Cannot start " + String.join(" ", args) + ": " + e.getMessage(), e);
+        }
+        return new RunningCommand() {
+            @Override
+            public InputStream output() {
+                return command.output();
+            }
+
+            @Override
+            public int waitFor() throws IOException, InterruptedException {
+                return command.waitFor();
+            }
+
+            @Override
+            public void terminate() {
+                command.kill();
+                // the request reaches the command's process group only, and only when the
+                // supervisor still answers; if the command is not over soon, the session goes
+                WATCHDOG.schedule(() -> {
+                    if (!command.isDone()) {
+                        owner.abort();
+                        WATCHDOG.schedule(() -> {
+                            if (!command.isDone()) {
+                                owner.abortForcibly();
+                            }
+                        }, FORCE_KILL_DELAY_SECONDS, TimeUnit.SECONDS);
+                    }
+                }, FORCE_KILL_DELAY_SECONDS, TimeUnit.SECONDS);
+            }
+        };
+    }
+
+    private void debugCommand(int commandId, List<String> args, List<String> sandboxed) {
+        if (!DM_DEBUG_COMMANDS) {
+            return;
+        }
+        StringBuffer debugBuffer = new StringBuffer();
+        debugBuffer.append(String.format("CMD %d: %s\n", commandId, String.join(" ", args)));
+        if (sandboxed != null) {
+            debugBuffer.append(String.format("\tSandboxed: %s\n", String.join(" ", sandboxed)));
+        }
+        debugBuffer.append(String.format("\tWorking dir: %s\n", this.cwd == null ? "(null)" : this.cwd.toString()));
+        debugBuffer.append("\tEnvironment:\n");
+        for (Map.Entry<String, String> envEntry : this.env.entrySet()) {
+            debugBuffer.append(String.format("\t%s=%s\n", envEntry.getKey(), envEntry.getValue()));
+        }
+        System.out.println(debugBuffer.toString());
+    }
+
+    /**
+     * Runs this executor's commands in sandbox sessions that last for the whole job, where the
+     * sandbox configuration asks for that. To be called once, after {@link #setCwd} and before
+     * the job's first command; {@link #close()} must then be called when the job is over.
+     */
+    public void enableJobSessions() throws IOException {
+        if (sandbox.usesJobSessions() && !jobSessions) {
+            sandbox.provisionJobSessions(cwd);
+            jobSessions = true;
+        }
+    }
+
+    /** Ends the job's sessions, and with them every process its commands left running. */
+    @Override
+    public void close() {
+        if (!jobSessions) {
+            return;
+        }
+        for (SessionSlot slot : sessionSlots) {
+            synchronized (slot) {
+                if (slot.session != null) {
+                    slot.session.close();
+                    slot.session = null;
+                }
+            }
+        }
+        sandbox.cleanUpJobSessions(cwd);
     }
 
     /**

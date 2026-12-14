@@ -136,6 +136,21 @@ public class SandboxConfigurationTest {
         assertEquals("landlock_abi=4 seccomp=yes", result.description());
         assertEquals("", result.missing());
 
+        assertFalse(result.sessions());
+        SandboxLauncherProbe.Result sessions = SandboxLauncherProbe.parse("landlock_abi=8 seccomp=yes session=yes\n");
+        assertTrue(sessions.sessions());
+        assertEquals("landlock_abi=8 seccomp=yes session=yes", sessions.description());
+
+        SandboxConfiguration wantsSessions = new SandboxConfiguration();
+        wantsSessions.setBackend(SandboxConfiguration.Backend.LANDLOCK);
+        wantsSessions.setJobSession(true);
+        SandboxLauncherProbe.validate(wantsSessions, sessions);
+        IllegalStateException oldLauncher = assertThrows(IllegalStateException.class,
+                () -> SandboxLauncherProbe.validate(wantsSessions, result));
+        assertTrue(oldLauncher.getMessage().contains("--session"), oldLauncher.getMessage());
+        wantsSessions.setStrict(false);
+        SandboxLauncherProbe.validate(wantsSessions, result);
+
         SandboxLauncherProbe.Result none = SandboxLauncherProbe.parse("landlock_abi=0 seccomp=no");
         assertFalse(none.enforceable());
         assertTrue(none.missing().contains("Landlock"), none.missing());

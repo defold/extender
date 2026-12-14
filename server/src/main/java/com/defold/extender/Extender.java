@@ -283,6 +283,7 @@ class Extender {
         LOGGER.info("Using context for platform: {}", builder.platform);
 
         processExecutor.setCwd(builder.jobDirectory);
+        processExecutor.enableJobSessions();
 
         {
             HashMap<String, Object> envContext = new HashMap<>();
@@ -3247,5 +3248,10 @@ class Extender {
 
     List<File> getOutputFiles() {
         return outputFiles;
+    }
+
+    /** Ends the job's sandbox session; nothing its commands started is left running afterwards. */
+    void close() {
+        processExecutor.close();
     }
 }

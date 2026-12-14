@@ -44,6 +44,9 @@ public final class ProcessSandbox {
 
     private final SandboxConfiguration configuration;
     private final boolean enforcing;
+    private final boolean jobSessions;
+    /** The image's wine prefix when jobs get their own copy of it, else null. */
+    private final Path winePrefix;
     private final SandboxConfiguration.Backend backend;
     private final Map<String, String> inheritedEnv;
     private final Path realHome;
@@ -59,7 +62,12 @@ public final class ProcessSandbox {
      *                  non-strict configuration runs degraded
      */
     public ProcessSandbox(SandboxConfiguration configuration, boolean enforcing) {
-        this(configuration, enforcing, System.getenv(), Path.of(System.getProperty("user.home", "/")));
+        this(configuration, enforcing, false);
+    }
+
+    /** @param launcherSessions the launcher probe reported {@code --session} support */
+    public ProcessSandbox(SandboxConfiguration configuration, boolean enforcing, boolean launcherSessions) {
+        this(configuration, enforcing, launcherSessions, System.getenv(), Path.of(System.getProperty("user.home", "/")));
     }
 
     ProcessSandbox(SandboxConfiguration configuration, Map<String, String> inheritedEnv) {
@@ -67,14 +75,18 @@ public final class ProcessSandbox {
     }
 
     ProcessSandbox(SandboxConfiguration configuration, Map<String, String> inheritedEnv, Path realHome) {
-        this(configuration, configuration.isEnabled(), inheritedEnv, realHome);
+        this(configuration, configuration.isEnabled(), false, inheritedEnv, realHome);
     }
 
-    private ProcessSandbox(SandboxConfiguration configuration, boolean enforcing, Map<String, String> inheritedEnv,
-                           Path realHome) {
+    private ProcessSandbox(SandboxConfiguration configuration, boolean enforcing, boolean launcherSessions,
+                           Map<String, String> inheritedEnv, Path realHome) {
         this.configuration = configuration;
         this.enforcing = configuration.isEnabled() && enforcing;
         this.backend = configuration.resolveBackend();
+        this.jobSessions = configuration.isEnabled() && configuration.isJobSession() && launcherSessions
+                && backend == SandboxConfiguration.Backend.LANDLOCK;
+        this.winePrefix = jobSessions && !configuration.getWinePrefix().isEmpty()
+                ? Path.of(configuration.getWinePrefix()).toAbsolutePath().normalize() : null;
         this.inheritedEnv = Map.copyOf(inheritedEnv);
         this.realHome = realHome.toAbsolutePath().normalize();
         List<Pattern> patterns = new ArrayList<>();
@@ -139,6 +151,15 @@ public final class ProcessSandbox {
         if (!configuration.isEnabled()) {
             return new Launch(args, null);
         }
+        JobDir job = jobDir(args, cwd);
+        Path home = job.path().resolve("home");
+        List<String> argv = backend == SandboxConfiguration.Backend.SEATBELT
+                ? buildSeatbeltArgv(args, job, home, overlayEnv, policy)
+                : buildLandlockArgv(args, job, overlayEnv, policy);
+        return new Launch(argv, buildEnv(home, job.path().resolve("tmp"), overlayEnv, policy));
+    }
+
+    private JobDir jobDir(List<String> args, File cwd) throws IOException {
         if (cwd == null) {
             throw new IOException("Process sandbox is enabled but no working directory is set for: "
                     + String.join(" ", args));
@@ -148,18 +169,75 @@ public final class ProcessSandbox {
         // Seatbelt matches real paths: the job directory under /var/folders is really under
         // /private/var/folders
         Path jobDir = backend == SandboxConfiguration.Backend.SEATBELT ? realJobDir : lexicalJobDir;
-        JobDir job = new JobDir(jobDir, lexicalJobDir, realJobDir);
         // Inside the job directory, so covered by its grant; never granted on their own, as a
         // build can replace either with a link to somewhere else
-        Path home = jobDir.resolve("home");
-        Path tmp = jobDir.resolve("tmp");
-        Files.createDirectories(home);
-        Files.createDirectories(tmp);
+        Files.createDirectories(jobDir.resolve("home"));
+        Files.createDirectories(jobDir.resolve("tmp"));
+        return new JobDir(jobDir, lexicalJobDir, realJobDir);
+    }
 
-        List<String> argv = backend == SandboxConfiguration.Backend.SEATBELT
-                ? buildSeatbeltArgv(args, job, home, overlayEnv, policy)
-                : buildLandlockArgv(args, job, overlayEnv, policy);
-        return new Launch(argv, buildEnv(home, tmp, overlayEnv, policy));
+    /**
+     * The commands of a job go through launcher sessions: the configuration asks for it and
+     * the launcher can do it.
+     */
+    public boolean usesJobSessions() {
+        return jobSessions;
+    }
+
+    /**
+     * What a command needs to run in a job session.
+     *
+     * @param sessionArgv the launcher invocation of the session the command belongs in; two
+     *                    commands can share a session exactly when these are equal
+     * @param env         the command's complete environment
+     */
+    record SessionLaunch(List<String> sessionArgv, Map<String, String> env, SandboxSession.Limits limits) {}
+
+    /**
+     * Creates what a job's sessions need in the job directory: the job's own wine prefixes, on
+     * the images that have one. Called once per job, before its first command: the copying is
+     * done unconfined, so nothing of the job may be running to swap a directory under it.
+     */
+    void provisionJobSessions(File cwd) throws IOException {
+        if (winePrefix == null || !Files.isDirectory(winePrefix)) {
+            return;
+        }
+        Path job = jobDir(List.of(), cwd).path();
+        for (String name : List.of(WinePrefix.TOOLCHAIN, WinePrefix.RESOLVER)) {
+            WinePrefix.provision(winePrefix, job.resolve(name), configuration.isWinePrefixCopy());
+        }
+    }
+
+    /** What the job's sessions left outside the job directory; called when they are closed. */
+    void cleanUpJobSessions(File cwd) {
+        if (winePrefix == null || cwd == null) {
+            return;
+        }
+        for (String name : List.of(WinePrefix.TOOLCHAIN, WinePrefix.RESOLVER)) {
+            try {
+                WinePrefix.removeServerDirectory(cwd.toPath().toAbsolutePath().normalize().resolve(name));
+            } catch (IOException | RuntimeException e) {
+                LOGGER.debug("Could not remove the wineserver directory of {}/{}: {}", cwd, name, e.toString());
+            }
+        }
+    }
+
+    SessionLaunch prepareSession(List<String> args, File cwd, Map<String, String> overlayEnv, SandboxPolicy policy)
+            throws IOException {
+        JobDir job = jobDir(args, cwd);
+        List<String> argv = new ArrayList<>();
+        argv.add(configuration.getLauncherPath());
+        argv.add("--session");
+        addLandlockGrants(argv, job, overlayEnv, policy);
+        if (configuration.isStrict()) {
+            argv.add("--strict");
+        }
+        SandboxConfiguration.Limits limits = configuration.getLimits();
+        long maxFileSize = policy.maxFileSizeBytes() != null ? policy.maxFileSizeBytes() : limits.getMaxFileSizeBytes();
+        return new SessionLaunch(List.copyOf(argv),
+                buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy),
+                new SandboxSession.Limits(limits.getCpuSeconds(), limits.getMaxProcesses(), maxFileSize,
+                        limits.getMaxOpenFiles()));
     }
 
     /** The job directory as the backend names it, as given, and with every link resolved. */
@@ -190,6 +268,12 @@ public final class ProcessSandbox {
         addPaths(readWrite, policy.readWritePaths(), job, false);
         addPaths(readWrite, configuration.getReadWritePaths(), job, true);
         addPaths(readWrite, configuration.getImageReadWritePaths(), job, true);
+
+        if (winePrefix != null && Files.exists(winePrefix)) {
+            // the image lists its prefix writable for the builders where every job shares it
+            readWrite.remove(winePrefix);
+            readOnly.add(winePrefix);
+        }
 
         Set<Path> readWriteExec = new LinkedHashSet<>();
         addPaths(readWriteExec, policy.readWriteExecPaths(), job, false);
@@ -242,7 +326,6 @@ public final class ProcessSandbox {
 
     List<String> buildLandlockArgv(List<String> args, JobDir job, Map<String, String> overlayEnv,
                                    SandboxPolicy policy) throws IOException {
-        PathGrants grants = collectPaths(job, overlayEnv, policy);
         if (!policy.readWritePatterns().isEmpty() || !policy.machServices().isEmpty()
                 || !policy.preferenceDomains().isEmpty() || !policy.extraRules().isEmpty()) {
             LOGGER.debug("Landlock backend ignores the Seatbelt-only parts of {}", policy);
@@ -250,6 +333,16 @@ public final class ProcessSandbox {
 
         List<String> argv = new ArrayList<>();
         argv.add(configuration.getLauncherPath());
+        addLandlockGrants(argv, job, overlayEnv, policy);
+        addLimits(argv, policy);
+        argv.add("--");
+        argv.addAll(args);
+        return argv;
+    }
+
+    private void addLandlockGrants(List<String> argv, JobDir job, Map<String, String> overlayEnv, SandboxPolicy policy)
+            throws IOException {
+        PathGrants grants = collectPaths(job, overlayEnv, policy);
         // the launcher re-checks the writable grants inside it on the descriptors it grants,
         // since a parallel command of the same job can swap a directory for a link meanwhile
         argv.add("--job");
@@ -268,10 +361,6 @@ public final class ProcessSandbox {
         }
         argv.add("--net");
         argv.add(policy.network() == SandboxPolicy.Network.ALL ? "all" : "none");
-        addLimits(argv, policy);
-        argv.add("--");
-        argv.addAll(args);
-        return argv;
     }
 
     List<String> buildSeatbeltArgv(List<String> args, JobDir job, Path home, Map<String, String> overlayEnv,
@@ -398,6 +487,14 @@ public final class ProcessSandbox {
         // from the uid, not from HOME or TMPDIR; a per-job cache also cannot be poisoned by
         // another build
         env.put("CLANG_MODULE_CACHE_PATH", home.resolve(".cache/clang/ModuleCache").toString());
+        if (winePrefix != null) {
+            // After the overlay: build.yml of the SDK passes the server's WINEPREFIX through.
+            // Only where the job was given prefixes; wine would otherwise build one from scratch.
+            Path prefix = home.resolveSibling(WinePrefix.directory(policy));
+            if (Files.isDirectory(prefix, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                env.put("WINEPREFIX", prefix.toString());
+            }
+        }
         // Child JVMs (R8, manifest merge tool, javac, Gradle) must not touch /tmp either.
         env.put("JAVA_TOOL_OPTIONS", "-Djava.io.tmpdir=" + tmp + " -XX:-UsePerfData");
         return env;

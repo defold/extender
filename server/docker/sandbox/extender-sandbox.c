@@ -4,7 +4,9 @@
  *   extender-sandbox [--job DIR] [--ro PATH]... [--rw PATH]... [--rwx PATH]... [--net none|all]
  *                    [--cpu SEC] [--nproc N] [--fsize BYTES] [--nofile N] [--strict]
  *                    -- CMD [ARGS...]
- *   extender-sandbox --probe          print "landlock_abi=<n> seccomp=<yes|no>"
+ *   extender-sandbox --session [--job DIR] [--ro PATH]... [--rw PATH]... [--rwx PATH]... [--net none|all]
+ *                    [--strict]
+ *   extender-sandbox --probe          print "landlock_abi=<n> seccomp=<yes|no> session=yes"
  *   extender-sandbox --check-sockets  print which socket families work here (self-test aid)
  *
  * The parent stays outside the sandbox as a tiny init: it is a child subreaper, forwards a
@@ -20,6 +22,13 @@
  * seccomp filter (no socket() outside AF_UNIX unless --net all; no ptrace, mounts,
  * namespaces, keyrings, bpf, ...).
  *
+ * --session confines a whole job instead of one command. The confined child does not exec:
+ * it stays as a supervisor that reads spawn requests on stdin and starts each command as its
+ * own child, so every command of the job, and whatever they leave running for each other (a
+ * wineserver), shares one Landlock domain. Output and exit codes go back on stdout as frames
+ * (see the session section below). Nothing is killed when a command exits; the parent tears
+ * the whole tree down when the supervisor ends, which it does when stdin closes.
+ *
  * Everything works without capabilities inside a default Docker container: the Landlock and
  * seccomp syscalls are in Docker's default seccomp allowlist, namespaces are not, which is why
  * this is not bubblewrap.
@@ -33,6 +42,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -671,6 +681,441 @@ static void reap_everything(void) {
     free(below);
 }
 
+/* ---- session: a supervisor inside the sandbox that starts the commands of one job ---- */
+
+/*
+ * Frames, both directions: u32 length of what follows, u8 type, u32 command id, payload; big
+ * endian.
+ *   to the supervisor (stdin):
+ *     'S' spawn   u64 cpu, nproc, fsize, nofile (0 = no limit); str cwd; u32 argc, str...;
+ *                 u32 envc, str "NAME=value"...
+ *     'K' kill    SIGKILL to the command's process group
+ *   from the supervisor (stdout):
+ *     'R' ready   u32 Landlock ABI; sent once, when the sandbox is in place
+ *     'O' output  bytes the command wrote to stdout or stderr
+ *     'X' exit    u32 exit code, or 128 + signal; the command's last frame
+ * str = u32 length, then that many bytes, the last of them NUL. Closing stdin ends the session.
+ *
+ * A command is over when its own process exits, not when its output pipe closes: what it
+ * leaves running (a wineserver) holds that pipe for the rest of the job. Such a pipe is kept
+ * and drained to nowhere, so a late write does not fail with EPIPE.
+ */
+#define SESSION_MAX_FRAME (8U << 20)
+#define SESSION_CHUNK 65536
+#define SESSION_MAX_LINGERING 1024
+
+struct session_cmd {
+    uint32_t id;
+    pid_t pid;
+    int out_fd;
+    int exited;
+    uint32_t status;
+};
+
+struct session {
+    struct session_cmd *cmds;
+    size_t count;
+    size_t capacity;
+    /* output pipes of finished commands that something still holds open */
+    int lingering[SESSION_MAX_LINGERING];
+    size_t lingering_count;
+};
+
+static int sigchld_pipe[2] = {-1, -1};
+
+static void on_sigchld(int sig) {
+    (void)sig;
+    int saved = errno;
+    char byte = 0;
+    if (write(sigchld_pipe[1], &byte, 1) < 0) {
+        /* full pipe: a wake-up is pending already */
+    }
+    errno = saved;
+}
+
+static void session_die(const char *what) {
+    fprintf(stderr, "extender-sandbox: session: %s\n", what);
+    _exit(65);
+}
+
+static void put_u32(uint8_t *out, uint32_t value) {
+    out[0] = (uint8_t)(value >> 24);
+    out[1] = (uint8_t)(value >> 16);
+    out[2] = (uint8_t)(value >> 8);
+    out[3] = (uint8_t)value;
+}
+
+static uint32_t get_u32(const uint8_t *in) {
+    return ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) | ((uint32_t)in[2] << 8) | (uint32_t)in[3];
+}
+
+static void write_all(const void *data, size_t len) {
+    const uint8_t *p = data;
+    while (len > 0) {
+        ssize_t n = write(STDOUT_FILENO, p, len);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            /* the server is gone; the parent tears the job down */
+            _exit(1);
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+}
+
+static void send_frame(uint8_t type, uint32_t id, const void *payload, uint32_t len) {
+    uint8_t header[9];
+    put_u32(header, len + 5);
+    header[4] = type;
+    put_u32(header + 5, id);
+    write_all(header, sizeof(header));
+    write_all(payload, len);
+}
+
+static void send_exit(uint32_t id, uint32_t status) {
+    uint8_t payload[4];
+    put_u32(payload, status);
+    send_frame('X', id, payload, sizeof(payload));
+}
+
+struct reader {
+    const uint8_t *p;
+    size_t left;
+    int bad;
+};
+
+static uint32_t read_u32(struct reader *r) {
+    if (r->bad || r->left < 4) {
+        r->bad = 1;
+        return 0;
+    }
+    uint32_t value = get_u32(r->p);
+    r->p += 4;
+    r->left -= 4;
+    return value;
+}
+
+static long long read_limit(struct reader *r) {
+    uint64_t high = read_u32(r);
+    uint64_t low = read_u32(r);
+    uint64_t value = (high << 32) | low;
+    if (value > (uint64_t)LLONG_MAX) {
+        r->bad = 1;
+        return 0;
+    }
+    return (long long)value;
+}
+
+static char *read_str(struct reader *r) {
+    uint32_t len = read_u32(r);
+    if (r->bad || len == 0 || len > r->left || r->p[len - 1] != '\0') {
+        r->bad = 1;
+        return NULL;
+    }
+    char *str = (char *)r->p;
+    r->p += len;
+    r->left -= len;
+    return str;
+}
+
+static char **read_strs(struct reader *r, uint32_t *count) {
+    *count = read_u32(r);
+    /* every string takes at least five bytes, which bounds the allocation by the frame */
+    if (r->bad || *count > r->left / 5) {
+        r->bad = 1;
+        return NULL;
+    }
+    char **items = calloc((size_t)*count + 1, sizeof(*items));
+    if (items == NULL) {
+        session_die("out of memory");
+    }
+    for (uint32_t i = 0; i < *count; i++) {
+        items[i] = read_str(r);
+    }
+    return items;
+}
+
+static struct session_cmd *session_find(struct session *s, uint32_t id) {
+    for (size_t i = 0; i < s->count; i++) {
+        if (s->cmds[i].id == id) {
+            return &s->cmds[i];
+        }
+    }
+    return NULL;
+}
+
+static void session_spawn(struct session *s, uint32_t id, uint8_t *payload, uint32_t len) {
+    struct reader r = {.p = payload, .left = len, .bad = 0};
+    long long cpu = read_limit(&r);
+    long long nproc = read_limit(&r);
+    long long fsize = read_limit(&r);
+    long long nofile = read_limit(&r);
+    const char *cwd = read_str(&r);
+    uint32_t argc = 0, envc = 0;
+    char **argv = read_strs(&r, &argc);
+    char **envp = read_strs(&r, &envc);
+    if (r.bad || r.left != 0 || argc == 0) {
+        session_die("malformed spawn request");
+    }
+    if (session_find(s, id) != NULL) {
+        session_die("spawn request reuses the id of a running command");
+    }
+
+    int out[2];
+    pid_t pid = -1;
+    int failure = 0;
+    if (pipe2(out, O_CLOEXEC) != 0) {
+        failure = errno;
+    } else if ((pid = fork()) < 0) {
+        failure = errno;
+        close(out[0]);
+        close(out[1]);
+    }
+    if (pid < 0) {
+        char message[128];
+        int n = snprintf(message, sizeof(message), "extender-sandbox: cannot start the command: %s\n", strerror(failure));
+        send_frame('O', id, message, (uint32_t)n);
+        send_exit(id, 127);
+        free(argv);
+        free(envp);
+        return;
+    }
+
+    if (pid == 0) {
+        setpgid(0, 0);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        /* from here on the frame streams are out of the command's reach */
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0) {
+            close(STDIN_FILENO);
+        }
+        if (dup2(out[1], STDOUT_FILENO) < 0 || dup2(out[1], STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        if (set_limit(RLIMIT_CPU, cpu, "RLIMIT_CPU") != 0 || set_limit(RLIMIT_NPROC, nproc, "RLIMIT_NPROC") != 0 ||
+            set_limit(RLIMIT_FSIZE, fsize, "RLIMIT_FSIZE") != 0 ||
+            set_limit(RLIMIT_NOFILE, nofile, "RLIMIT_NOFILE") != 0) {
+            _exit(127);
+        }
+        if (chdir(cwd) != 0) {
+            fprintf(stderr, "extender-sandbox: chdir %s: %s\n", cwd, strerror(errno));
+            _exit(127);
+        }
+        /* execvp searches the PATH of the environment the command is given */
+        environ = envp;
+        execvp(argv[0], argv);
+        fprintf(stderr, "extender-sandbox: exec %s: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+
+    setpgid(pid, pid);
+    close(out[1]);
+    fcntl(out[0], F_SETFL, O_NONBLOCK);
+    free(argv);
+    free(envp);
+    if (s->count == s->capacity) {
+        size_t capacity = s->capacity == 0 ? 64 : s->capacity * 2;
+        struct session_cmd *cmds = realloc(s->cmds, capacity * sizeof(*cmds));
+        if (cmds == NULL) {
+            session_die("out of memory");
+        }
+        s->cmds = cmds;
+        s->capacity = capacity;
+    }
+    s->cmds[s->count++] = (struct session_cmd){.id = id, .pid = pid, .out_fd = out[0], .exited = 0, .status = 0};
+}
+
+static void session_reap(struct session *s) {
+    for (;;) {
+        int status;
+        pid_t pid = waitpid(-1, &status, WNOHANG);
+        if (pid <= 0) {
+            return;
+        }
+        for (size_t i = 0; i < s->count; i++) {
+            if (s->cmds[i].pid == pid) {
+                s->cmds[i].exited = 1;
+                s->cmds[i].status = WIFEXITED(status) ? (uint32_t)WEXITSTATUS(status)
+                                                      : (uint32_t)(128 + WTERMSIG(status));
+                break;
+            }
+        }
+    }
+}
+
+/* One read of a command's output; closes the pipe at its end. Returns 0 when nothing came. */
+static int session_relay(struct session_cmd *cmd, uint8_t *buf) {
+    if (cmd->out_fd < 0) {
+        return 0;
+    }
+    ssize_t n = read(cmd->out_fd, buf, SESSION_CHUNK);
+    if (n > 0) {
+        send_frame('O', cmd->id, buf, (uint32_t)n);
+        return 1;
+    }
+    if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+        close(cmd->out_fd);
+        cmd->out_fd = -1;
+    }
+    return 0;
+}
+
+static void session_request(struct session *s, uint8_t *frame, uint32_t len) {
+    uint8_t type = frame[0];
+    uint32_t id = get_u32(frame + 1);
+    if (type == 'S') {
+        session_spawn(s, id, frame + 5, len - 5);
+    } else if (type == 'K') {
+        struct session_cmd *cmd = session_find(s, id);
+        if (cmd != NULL && !cmd->exited) {
+            kill(-cmd->pid, SIGKILL);
+        }
+    } else {
+        session_die("unknown request");
+    }
+}
+
+static void session_linger(struct session *s, int fd) {
+    if (s->lingering_count == SESSION_MAX_LINGERING) {
+        close(s->lingering[0]);
+        memmove(s->lingering, s->lingering + 1, (SESSION_MAX_LINGERING - 1) * sizeof(s->lingering[0]));
+        s->lingering_count--;
+    }
+    s->lingering[s->lingering_count++] = fd;
+}
+
+static int session_run(int abi) {
+    static struct session s;
+    if (pipe2(sigchld_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        session_die("pipe2 failed");
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigchld;
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGCHLD, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    uint8_t *chunk = malloc(SESSION_CHUNK);
+    size_t in_capacity = SESSION_CHUNK, in_len = 0;
+    uint8_t *in = malloc(in_capacity);
+    struct pollfd *fds = NULL;
+    size_t fds_capacity = 0;
+    if (chunk == NULL || in == NULL) {
+        session_die("out of memory");
+    }
+
+    uint8_t ready[4];
+    put_u32(ready, (uint32_t)abi);
+    send_frame('R', 0, ready, sizeof(ready));
+
+    for (;;) {
+        size_t polled = s.count;
+        size_t lingering = s.lingering_count;
+        if (polled + lingering + 2 > fds_capacity) {
+            fds_capacity = (polled + lingering + 2) * 2;
+            fds = realloc(fds, fds_capacity * sizeof(*fds));
+            if (fds == NULL) {
+                session_die("out of memory");
+            }
+        }
+        fds[0] = (struct pollfd){.fd = STDIN_FILENO, .events = POLLIN};
+        fds[1] = (struct pollfd){.fd = sigchld_pipe[0], .events = POLLIN};
+        for (size_t i = 0; i < polled; i++) {
+            fds[i + 2] = (struct pollfd){.fd = s.cmds[i].out_fd, .events = POLLIN};
+        }
+        for (size_t i = 0; i < lingering; i++) {
+            fds[polled + 2 + i] = (struct pollfd){.fd = s.lingering[i], .events = POLLIN};
+        }
+        if (poll(fds, polled + lingering + 2, -1) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            session_die("poll failed");
+        }
+
+        for (size_t i = 0; i < polled; i++) {
+            if (fds[i + 2].revents != 0) {
+                session_relay(&s.cmds[i], chunk);
+            }
+        }
+        size_t kept = 0;
+        for (size_t i = 0; i < lingering; i++) {
+            int fd = s.lingering[i];
+            if (fds[polled + 2 + i].revents != 0) {
+                ssize_t n = read(fd, chunk, SESSION_CHUNK);
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                    close(fd);
+                    continue;
+                }
+            }
+            s.lingering[kept++] = fd;
+        }
+        s.lingering_count = kept;
+        if (fds[1].revents != 0) {
+            char drain[64];
+            while (read(sigchld_pipe[0], drain, sizeof(drain)) > 0) {
+            }
+        }
+        session_reap(&s);
+        for (size_t i = 0; i < s.count;) {
+            struct session_cmd *cmd = &s.cmds[i];
+            if (!cmd->exited) {
+                i++;
+                continue;
+            }
+            /* what the command itself wrote is in the pipe by now; anything it left running
+             * may keep the pipe open for good and is not waited for */
+            while (session_relay(cmd, chunk)) {
+            }
+            if (cmd->out_fd >= 0) {
+                session_linger(&s, cmd->out_fd);
+            }
+            send_exit(cmd->id, cmd->status);
+            s.cmds[i] = s.cmds[--s.count];
+        }
+
+        if (fds[0].revents != 0) {
+            if (in_len == in_capacity) {
+                in_capacity *= 2;
+                in = realloc(in, in_capacity);
+                if (in == NULL) {
+                    session_die("out of memory");
+                }
+            }
+            ssize_t n = read(STDIN_FILENO, in + in_len, in_capacity - in_len);
+            if (n == 0) {
+                return 0;
+            }
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN) {
+                    continue;
+                }
+                session_die("reading requests failed");
+            }
+            in_len += (size_t)n;
+            size_t offset = 0;
+            while (in_len - offset >= 4) {
+                uint32_t len = get_u32(in + offset);
+                if (len < 5 || len > SESSION_MAX_FRAME) {
+                    session_die("request frame has an invalid length");
+                }
+                if (in_len - offset - 4 < len) {
+                    break;
+                }
+                session_request(&s, in + offset + 4, len);
+                offset += 4 + (size_t)len;
+            }
+            memmove(in, in + offset, in_len - offset);
+            in_len -= offset;
+        }
+    }
+}
+
 /* ---- self-test aid ---- */
 
 static void check_sockets(void) {
@@ -696,6 +1141,8 @@ static void usage(void) {
             "usage: extender-sandbox [--job DIR] [--ro PATH]... [--rw PATH]... [--rwx PATH]... [--net none|all]\n"
             "                        [--cpu SEC] [--nproc N] [--fsize BYTES] [--nofile N] [--strict]\n"
             "                        -- CMD [ARGS...]\n"
+            "       extender-sandbox --session [--job DIR] [--ro PATH]... [--rw PATH]... [--rwx PATH]...\n"
+            "                        [--net none|all] [--strict]\n"
             "       extender-sandbox --probe\n");
     exit(64);
 }
@@ -715,13 +1162,15 @@ int main(int argc, char **argv) {
     struct paths ro = {.count = 0}, rw = {.count = 0}, rwx = {.count = 0};
     int net_none = 1;
     int strict = 0;
+    int session = 0;
+    int limits_given = 0;
     long long cpu = 0, nproc = 0, fsize = 0, nofile = 0;
     int cmd_index = -1;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "--probe") == 0) {
-            printf("landlock_abi=%d seccomp=%s\n", landlock_abi(), seccomp_available() ? "yes" : "no");
+            printf("landlock_abi=%d seccomp=%s session=yes\n", landlock_abi(), seccomp_available() ? "yes" : "no");
             return 0;
         }
         if (strcmp(arg, "--check-sockets") == 0) {
@@ -734,6 +1183,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(arg, "--strict") == 0) {
             strict = 1;
+            continue;
+        }
+        if (strcmp(arg, "--session") == 0) {
+            session = 1;
             continue;
         }
         if (i + 1 >= argc) {
@@ -762,17 +1215,26 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(arg, "--cpu") == 0) {
             cpu = parse_number(value, arg);
+            limits_given = 1;
         } else if (strcmp(arg, "--nproc") == 0) {
             nproc = parse_number(value, arg);
+            limits_given = 1;
         } else if (strcmp(arg, "--fsize") == 0) {
             fsize = parse_number(value, arg);
+            limits_given = 1;
         } else if (strcmp(arg, "--nofile") == 0) {
             nofile = parse_number(value, arg);
+            limits_given = 1;
         } else {
             usage();
         }
     }
-    if (cmd_index < 0 || cmd_index >= argc) {
+    if (session) {
+        /* a session's commands arrive as requests, each with its own limits */
+        if (cmd_index >= 0 || limits_given) {
+            usage();
+        }
+    } else if (cmd_index < 0 || cmd_index >= argc) {
         usage();
     }
 
@@ -789,6 +1251,7 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
 
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "extender-sandbox: fork: %s\n", strerror(errno));
@@ -796,12 +1259,19 @@ int main(int argc, char **argv) {
     }
 
     if (pid == 0) {
-        /* ---- child: confine, then exec ---- */
+        /* ---- child: confine, then exec (or stay as the session's supervisor) ---- */
         setpgid(0, 0);
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         signal(SIGHUP, SIG_DFL);
 
+        if (session) {
+            /* a supervisor whose parent was killed has nobody left to tear the job down */
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (getppid() != parent) {
+                _exit(127);
+            }
+        }
         if (set_limit(RLIMIT_CPU, cpu, "RLIMIT_CPU") != 0 || set_limit(RLIMIT_NPROC, nproc, "RLIMIT_NPROC") != 0 ||
             set_limit(RLIMIT_FSIZE, fsize, "RLIMIT_FSIZE") != 0 ||
             set_limit(RLIMIT_NOFILE, nofile, "RLIMIT_NOFILE") != 0) {
@@ -844,6 +1314,13 @@ int main(int argc, char **argv) {
                     (net_none && abi < 4) ? ", network NOT denied" : "");
         }
 
+        if (session) {
+            /* the commands share this process's uid and domain: without this they could open
+             * its frame streams through /proc/<pid>/fd */
+            prctl(PR_SET_DUMPABLE, 0);
+            _exit(session_run(abi));
+        }
+
         execvp(argv[cmd_index], &argv[cmd_index]);
         fprintf(stderr, "extender-sandbox: exec %s: %s\n", argv[cmd_index], strerror(errno));
         _exit(127);
@@ -858,11 +1335,15 @@ int main(int argc, char **argv) {
 
     int status = 0;
     for (;;) {
-        pid_t w = waitpid(pid, &status, 0);
+        /* a session lasts as long as the job, and what its commands orphan is reparented
+         * here: reap it as it dies, or the zombies add up against RLIMIT_NPROC */
+        int reaped = 0;
+        pid_t w = waitpid(session ? -1 : pid, &reaped, 0);
         if (w == pid) {
+            status = reaped;
             break;
         }
-        if (w < 0 && errno == EINTR) {
+        if (w > 0 || (w < 0 && errno == EINTR)) {
             continue;
         }
         fprintf(stderr, "extender-sandbox: waitpid: %s\n", strerror(errno));

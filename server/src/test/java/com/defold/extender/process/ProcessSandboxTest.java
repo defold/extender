@@ -67,6 +67,99 @@ public class ProcessSandboxTest {
         assertNull(launch.env());
     }
 
+    private static SandboxConfiguration jobSession(Path... readOnly) {
+        SandboxConfiguration configuration = enabled(readOnly);
+        configuration.setJobSession(true);
+        return configuration;
+    }
+
+    @Test
+    public void jobSessionsNeedTheSettingAndALauncherThatHasThem() {
+        assertTrue(new ProcessSandbox(jobSession(), true, true).usesJobSessions());
+        assertFalse(new ProcessSandbox(jobSession(), true, false).usesJobSessions());
+        assertFalse(new ProcessSandbox(enabled(), true, true).usesJobSessions());
+
+        SandboxConfiguration darwin = jobSession();
+        darwin.setBackend(SandboxConfiguration.Backend.SEATBELT);
+        assertFalse(new ProcessSandbox(darwin, true, true).usesJobSessions());
+
+        SandboxConfiguration off = jobSession();
+        off.setEnabled(false);
+        assertFalse(new ProcessSandbox(off, true, true).usesJobSessions());
+    }
+
+    @Test
+    public void sessionArgvCarriesTheGrantsAndCommandsCarryTheirLimits(@TempDir Path jobDir, @TempDir Path sdk)
+            throws IOException {
+        SandboxConfiguration configuration = jobSession(sdk);
+        configuration.getLimits().setMaxOpenFiles(1024);
+        ProcessSandbox sandbox = new ProcessSandbox(configuration, true, true);
+        ProcessSandbox.SessionLaunch launch = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of("A", "b"),
+                SandboxPolicy.toolchain().withMaxFileSizeBytes(4096));
+
+        List<String> argv = launch.sessionArgv();
+        assertEquals(List.of(LAUNCHER, "--session", "--job", jobDir.toString()), argv.subList(0, 4));
+        assertTrue(indexOfFlag(argv, "--ro", sdk.toString()) > 0, argv.toString());
+        assertTrue(indexOfFlag(argv, "--rw", jobDir.toString()) > 0, argv.toString());
+        assertTrue(indexOfFlag(argv, "--net", "none") > 0, argv.toString());
+        assertEquals("--strict", argv.get(argv.size() - 1));
+        assertFalse(argv.contains("--"), argv.toString());
+        assertFalse(argv.contains("--fsize") || argv.contains("--nofile") || argv.contains("clang++"), argv.toString());
+
+        assertEquals(new SandboxSession.Limits(0, 16384, 4096, 1024), launch.limits());
+        assertEquals("b", launch.env().get("A"));
+        assertEquals(jobDir.resolve("home").toString(), launch.env().get("HOME"));
+    }
+
+    @Test
+    public void commandsShareASessionUntilTheirGrantsDiffer(@TempDir Path jobDir, @TempDir Path extra) throws IOException {
+        ProcessSandbox sandbox = new ProcessSandbox(jobSession(), true, true);
+        SandboxPolicy policy = SandboxPolicy.toolchain();
+        List<String> first = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).sessionArgv();
+
+        assertEquals(first, sandbox.prepareSession(List.of("link"), jobDir.toFile(), Map.of("X", "1"),
+                policy.withMaxFileSizeBytes(1).withEnv(Map.of("Y", "2"))).sessionArgv());
+        assertFalse(first.equals(sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(),
+                policy.withReadOnlyPaths(List.of(extra.toString()))).sessionArgv()));
+    }
+
+    @Test
+    public void jobGetsWinePrefixesOfItsOwnAndTheImagesBecomesReadOnly(@TempDir Path jobDir, @TempDir Path image)
+            throws IOException {
+        Path template = Files.createDirectories(image.resolve(".wine"));
+        Files.writeString(template.resolve("system.reg"), "registry");
+        SandboxConfiguration configuration = jobSession();
+        configuration.setImageReadWritePaths(List.of(template.toString()));
+        configuration.setWinePrefix(template.toString());
+        ProcessSandbox sandbox = new ProcessSandbox(configuration, true, true);
+        // build.yml of the SDK passes the server's WINEPREFIX on
+        Map<String, String> overlay = Map.of("WINEPREFIX", template.toString());
+
+        // a directory nobody provisioned (the NuGet cache warm-up) is not made a prefix: wine
+        // would populate it from scratch
+        assertEquals(template.toString(), sandbox.prepareSession(COMMAND, jobDir.toFile(), overlay,
+                SandboxPolicy.toolchain()).env().get("WINEPREFIX"));
+
+        sandbox.provisionJobSessions(jobDir.toFile());
+        assertEquals("registry", Files.readString(jobDir.resolve("wineprefix/system.reg")));
+        assertEquals("registry", Files.readString(jobDir.resolve("wineprefix-resolver/system.reg")));
+
+        ProcessSandbox.SessionLaunch launch = sandbox.prepareSession(COMMAND, jobDir.toFile(), overlay,
+                SandboxPolicy.toolchain());
+        assertEquals(jobDir.resolve("wineprefix").toString(), launch.env().get("WINEPREFIX"));
+        assertTrue(indexOfFlag(launch.sessionArgv(), "--ro", template.toString()) > 0, launch.sessionArgv().toString());
+        assertEquals(-1, indexOfFlag(launch.sessionArgv(), "--rw", template.toString()));
+        // resolvers run in a session, and so a sandbox, of their own: their wineserver too
+        assertEquals(jobDir.resolve("wineprefix-resolver").toString(), sandbox.prepareSession(COMMAND,
+                jobDir.toFile(), overlay, SandboxPolicy.dependencyResolver(List.of())).env().get("WINEPREFIX"));
+
+        // without sessions the jobs share the image's prefix, as before
+        ProcessSandbox shared = new ProcessSandbox(configuration, true, false);
+        ProcessSandbox.Launch perCommand = shared.prepare(COMMAND, jobDir.toFile(), overlay, SandboxPolicy.toolchain());
+        assertEquals(template.toString(), perCommand.env().get("WINEPREFIX"));
+        assertTrue(indexOfFlag(perCommand.argv(), "--rw", template.toString()) > 0, perCommand.argv().toString());
+    }
+
     @Test
     public void currentDefaultsToDisabled() {
         assertFalse(ProcessSandbox.current().isEnabled());

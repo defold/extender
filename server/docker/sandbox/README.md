@@ -26,9 +26,64 @@ directory, exit code passed through (128+signal when the command died from a sig
 launcher degrades silently, which is what the server does in non-strict mode after logging the
 `--probe` result once at startup.
 
-`--probe` prints `landlock_abi=<n> seccomp=<yes|no>` (`landlock_abi=0` = unavailable; the server's
-strict mode needs ABI 3+, where `truncate(2)` is mediated).
+`--probe` prints `landlock_abi=<n> seccomp=<yes|no> session=yes` (`landlock_abi=0` = unavailable;
+the server's strict mode needs ABI 3+, where `truncate(2)` is mediated; `session=yes` is how the
+server knows the launcher has `--session`).
 `--check-sockets` reports which socket families can be created, for self-tests.
+
+## Job sessions
+
+A Landlock domain is made by one process and inherited by its children, so two launcher runs
+with the same grants are still two sandboxes. That is wrong for a toolchain that keeps a helper
+between commands: wine starts one `wineserver` per prefix, the server opens files for every
+wine process and signals them, and it belongs to whichever command started it first. With one
+launcher per command the server dies with that command, serves the others under its grants,
+and from ABI 6 cannot signal them at all.
+
+```
+extender-sandbox --session --job /tmp/job123 --ro /usr ... --rw /tmp/job123 ... --net none --strict
+```
+
+confines a whole job instead. The confined child does not exec; it stays as a supervisor and
+starts every command of the job as its own child, in the one domain. The server talks to it in
+frames over stdin and stdout (the launcher's stderr stays free for its own messages):
+
+| Direction | Frame | Payload |
+|---|---|---|
+| to the supervisor | `S` spawn | limits (cpu, nproc, fsize, nofile), working directory, argv, environment |
+| | `K` kill | none: SIGKILL to the command's process group |
+| from the supervisor | `R` ready | Landlock ABI; once, when the sandbox is in place |
+| | `O` output | bytes the command wrote to stdout or stderr |
+| | `X` exit | exit code, or 128 + signal |
+
+Every frame is a 4-byte length, a type byte, a 4-byte command id and the payload, big endian;
+`extender-sandbox.c` has the exact layout. Closing stdin ends the session.
+
+What differs from one launcher per command:
+
+* A command is over when its own process exits, not when its output pipe closes: the
+  wineserver it started holds that pipe for the rest of the job.
+* Nothing is killed when a command exits. A kill request reaches the command's process group
+  only; the freeze-and-kill sweep over everything the job started runs once, when the session
+  ends (stdin closed, the supervisor died, or the launcher got SIGTERM).
+* A finished command's output pipe is not closed while something still holds it: it is
+  drained to nowhere, so a wineserver writing to the stdout it inherited does not get `EPIPE`.
+* Limits come with each command. What a command leaves running keeps that command's limits:
+  the wineserver has those of the first wine command of the job. Grants and the network mode
+  are fixed for the session: the server starts a new one when a command needs different grants.
+* The supervisor runs beside the build, with its uid and in its domain. It is non-dumpable, so
+  the commands cannot open its frame streams through `/proc`, but they can kill it; that ends
+  their own job. The server treats what it sends as untrusted input.
+
+The server uses sessions when `extender.sandbox.job-session` is set, which the wine images do
+(`EXTENDER_SANDBOX_JOBSESSION`). A build then has up to two at a time: one for its toolchain
+commands and one, with network access and the cache grants, for its dependency resolvers
+(`dotnet publish` runs `wine lib.exe` on the Windows images). Every such job also gets wine
+prefixes of its own, one per session (`<job>/wineprefix` and `<job>/wineprefix-resolver`),
+made from the image's when the job starts; the image's becomes read-only. The prefix is what
+a wineserver is keyed by, so a shared one would put every job, and both sessions of a job, on
+whichever server came first. The registry and `drive_c/users` are copied and the rest of
+`drive_c` is linked to the image's prefix; `extender.sandbox.wine-prefix-copy` copies all of it.
 
 ## Why not bubblewrap / nsjail / firejail
 
@@ -52,7 +107,8 @@ gcc -O2 -Wall -Wextra -static -o extender-sandbox extender-sandbox.c
 
 `selftest.sh` runs the launcher through the checks that matter (granted vs unlisted paths,
 writes, exec from a writable directory, socket families, exit codes, tree cleanup, SIGTERM,
-RLIMIT_FSIZE). It needs a Linux kernel with Landlock, e.g.
+RLIMIT_FSIZE, and sessions through `session-client`, a small frame client built beside the
+launcher for this). It needs a Linux kernel with Landlock, e.g.
 
 ```
 docker run --rm <extender-base-env image> sh /usr/local/share/extender-sandbox/selftest.sh
@@ -75,11 +131,18 @@ through, and the self-test exits 2. Use the arm64 build of the image there, or a
   The server grants an enumerated `/etc` subset for that reason (`/etc/extender/credentials`
   and `/etc/defold/users` are not granted).
 * Paths that do not exist are skipped silently, so one list can serve every image.
-* wineserver runs inside the sandbox of the wine command that started it and is killed with
-  it. Open issue: every job shares one `WINEPREFIX`, so a concurrent wine command connects to
-  that same wineserver, is served under the first command's grants, and loses it when that
-  command ends. A persistent wineserver outside the sandbox is no answer either: it would open files on
+* Without a job session, wineserver runs inside the sandbox of the wine command that started
+  it and is killed with it, and every job shares one `WINEPREFIX`: a concurrent wine command
+  connects to that same wineserver, is served under the first command's grants, and loses it
+  when that command ends. Job sessions (above) give each job its own server in its own
+  sandbox. A persistent wineserver outside the sandbox is no answer: it would open files on
   behalf of sandboxed clients.
+* Open issue, with job sessions too: a job's wineserver listens on a socket under
+  `/tmp/.wine-<uid>`, which every job can write to and, as the next note explains, connect
+  into. A build that goes looking can reach the wineserver of a job running beside it in the
+  same container and have it open that job's files. Closing this needs one wine job per
+  container at a time, a uid per job, or Landlock ABI 9 (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`),
+  which denies connecting to a socket of another domain.
 * `--net none` denies creating any socket except AF_UNIX (wineserver, MSBuild, Python
   multiprocessing all need it), but neither Landlock nor seccomp restrict what an AF_UNIX
   socket can then `connect()` to. Landlock's unix-socket scoping (ABI >= 6) covers only the
