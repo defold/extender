@@ -4,6 +4,8 @@ import org.apache.commons.fileupload2.core.FileUploadException;
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.mock.web.MockServletContext;
 import org.springframework.test.web.servlet.request.MockMultipartHttpServletRequestBuilder;
@@ -140,6 +142,34 @@ public class ExtenderTest {
                             .build());
 
         assertTrue(uploadDir.delete());
+    }
+
+    // The Docker images ship no zig, but the build.yml of every released SDK refers to it.
+    @ParameterizedTest
+    @ValueSource(strings = {"ZIG_PATH_0_11", "ZIG_PATH"})
+    public void testZigEnvironmentIsOptional(String zigVariable, @TempDir File jobDir) throws Exception {
+        String buildYaml = Files.readString(new File("test-data/sdk/a/defoldsdk/extender/build.yml").toPath())
+                .replace("'{{env.ZIG_PATH_0_11}}'", "'{{env." + zigVariable + "}}'");
+        File sdk = new File(jobDir, "sdk");
+        File buildFile = new File(sdk, "extender/build.yml");
+        assertTrue(buildFile.getParentFile().mkdirs());
+        Files.writeString(buildFile.toPath(), buildYaml);
+        File uploadDir = new File(jobDir, "upload");
+        File buildDir = new File(jobDir, "build");
+        assertTrue(uploadDir.mkdirs());
+        assertTrue(buildDir.mkdirs());
+
+        Map<String, String> env = createEnv();
+        env.remove("ZIG_PATH_0_11");
+
+        assertDoesNotThrow(() -> new Extender.Builder()
+                            .setPlatform("x86_64-linux")
+                            .setSdk(sdk)
+                            .setJobDirectory(jobDir)
+                            .setUploadDirectory(uploadDir)
+                            .setBuildDirectory(buildDir)
+                            .setEnv(env)
+                            .build());
     }
 
     public static MultipartHttpServletRequest createMultipartHttpRequest(List<MockMultipartFile> files) throws IOException {

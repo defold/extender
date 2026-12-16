@@ -71,7 +71,7 @@ public class IntegrationTest {
       return String.format("%d.%d.%03d", major, middle, minor);
     }
 
-    // How a version is written on the command line, e.g. -PdefoldVersions=1.12.3
+    // How a version is written on the command line, e.g. -PdefoldVersions=1.14.2
     public String toShortString() {
       return String.format("%d.%d.%d", major, middle, minor);
     }
@@ -127,29 +127,28 @@ public class IntegrationTest {
         // "a" is a made up sdk where we can more easily test build.yml fixes
         // new DefoldVersion("a", new Version(0, 0, 0), new String[] {"armv7-android",
         // "x86_64-android", "x86_64-win32"} ),
-        // NOTE: x86_64-android can be added to the released SDKs below once a Defold
-        // release ships the platform in its extender/build.yml.
-        // // https://github.com/defold/defold/releases/tag/1.12.0
-        // android and windows of 1.12.0 route to the retired ndk25 and winsdk-2022 builders
-        new DefoldVersion("3206f699aaff89f357c9d549050b8453e080c5d2", new Version(1, 12, 0),
-            new String[] { "x86_64-linux", "js-web", "wasm-web" }),
-        // // https://github.com/defold/defold/releases/tag/1.12.1
-        // windows routes to the retired winsdk-2022 builder
-        new DefoldVersion("16c6fd602f32de4814660672c38ce3ccbbc1fb59", new Version(1, 12, 1),
-            new String[] { "armv7-android", "arm64-android", "x86_64-linux", "js-web", "wasm-web" }),
-        // // https://github.com/defold/defold/releases/tag/1.12.2
-        // windows routes to the retired winsdk-2022 builder
-        new DefoldVersion("e43be333aa7a4fc319ab62adc8d405c8e98bf92f", new Version(1, 12, 2),
-            new String[] { "armv7-android", "arm64-android", "x86_64-linux", "js-web", "wasm-web" }),
-        // // https://github.com/defold/defold/releases/tag/1.12.3
-        new DefoldVersion("0ad9c86fa0a9f7ac19bc468b1a67ee06bb2578b5", new Version(1, 12, 3),
-            new String[] { "armv7-android", "arm64-android", "x86_64-linux", "x86_64-win32", "js-web", "wasm-web" }),
         // // https://github.com/defold/defold/releases/tag/1.13.0
         new DefoldVersion("f735c12192bf95684e6ae1ae27c400b8170fc6d8", new Version(1, 13, 0),
             new String[] { "armv7-android", "arm64-android", "x86_64-linux", "x86_64-win32", "wasm-web" }),
         // // https://github.com/defold/defold/releases/tag/1.13.1
         new DefoldVersion("574678c7d44be490d874fbed2d0ae6211feec4d9", new Version(1, 13, 1),
-            new String[] { "armv7-android", "arm64-android", "x86_64-linux", "x86_64-win32", "wasm-web" })
+            new String[] { "armv7-android", "arm64-android", "x86_64-linux", "x86_64-win32", "wasm-web" }),
+        // // https://github.com/defold/defold/releases/tag/1.13.2
+        new DefoldVersion("8620195789abcf164992cc82103a16189d22f675", new Version(1, 13, 2),
+            new String[] { "armv7-android", "arm64-android", "x86_64-android", "x86_64-linux", "x86_64-win32",
+                "wasm-web" }),
+        // // https://github.com/defold/defold/releases/tag/1.14.0
+        new DefoldVersion("d295ed4edff2e49072719835713e625f409849f1", new Version(1, 14, 0),
+            new String[] { "armv7-android", "arm64-android", "x86_64-android", "x86_64-linux", "x86_64-win32",
+                "wasm-web" }),
+        // // https://github.com/defold/defold/releases/tag/1.14.1
+        new DefoldVersion("ee283d4dad9fa451dd6399d83602e1dc25133681", new Version(1, 14, 1),
+            new String[] { "armv7-android", "arm64-android", "x86_64-android", "x86_64-linux", "x86_64-win32",
+                "wasm-web" }),
+        // // https://github.com/defold/defold/releases/tag/1.14.2
+        new DefoldVersion("6e41e89fcfe6b560631b4387edbe3740c398f73c", new Version(1, 14, 2),
+            new String[] { "armv7-android", "arm64-android", "x86_64-android", "x86_64-linux", "x86_64-win32",
+                "wasm-web" })
         // Use test-data/createdebugsdk.sh to package your preferred platform sdk and it
         // ends up in the sdk/debugsdk folder
         // Then you can write your tests without waiting for the next release
@@ -195,7 +194,7 @@ public class IntegrationTest {
     return data;
   }
 
-  // -PdefoldVersions=all|ci|latest|1.12.3,1.11.1
+  // -PdefoldVersions=all|ci|latest|1.14.2,1.13.2
   private static DefoldVersion[] filterVersions(DefoldVersion[] versions, DefoldVersion[] ciVersions, String filter) {
     switch (filter) {
       case "all":
