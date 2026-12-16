@@ -143,6 +143,11 @@ through, and the self-test exits 2. Use the arm64 build of the image there, or a
   same container and have it open that job's files. Closing this needs one wine job per
   container at a time, a uid per job, or Landlock ABI 9 (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`),
   which denies connecting to a socket of another domain.
+* A 32-bit process cannot create even an AF_UNIX socket with `--net none`: i386 goes through
+  `socketcall()`, whose socket family is in user memory where seccomp cannot read it, so the
+  call is refused whole. Wine's default loader is 32-bit and then fails to reach its
+  wineserver (`wine: socket : Address family not supported by protocol`); the wine images set
+  `WINEARCH=wow64`, which keeps all of wine's Unix processes 64-bit.
 * `--net none` denies creating any socket except AF_UNIX (wineserver, MSBuild, Python
   multiprocessing all need it), but neither Landlock nor seccomp restrict what an AF_UNIX
   socket can then `connect()` to. Landlock's unix-socket scoping (ABI >= 6) covers only the

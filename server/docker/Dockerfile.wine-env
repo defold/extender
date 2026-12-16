@@ -3,6 +3,9 @@ FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extend
 # Disable all debug messages
 ENV WINEDEBUG="-all"
 ENV WINEPREFIX="/var/extender/.wine"
+# 64-bit Unix processes only: a 32-bit one creates sockets through socketcall(), which the
+# sandbox refuses whole with --net none, so wine could not reach its wineserver
+ENV WINEARCH=wow64
 # writable for sandboxed wine: the prefix and wineserver's hard-coded /tmp/.wine-<uid>
 ENV EXTENDER_SANDBOX_IMAGEREADWRITEPATHS=${WINEPREFIX},/tmp/.wine-2222
 # one sandbox per job, so the wineserver a command starts can serve the next ones; every job
