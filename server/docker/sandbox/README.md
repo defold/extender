@@ -69,8 +69,10 @@ What differs from one launcher per command:
 * A finished command's output pipe is not closed while something still holds it: it is
   drained to nowhere, so a wineserver writing to the stdout it inherited does not get `EPIPE`.
 * Limits come with each command. What a command leaves running keeps that command's limits:
-  the wineserver has those of the first wine command of the job. Grants and the network mode
-  are fixed for the session: the server starts a new one when a command needs different grants.
+  the wineserver has those of the first wine command of the job, so a CPU limit ends it in the
+  middle of a long build. Wine clients do not notice their server dying and wait until the
+  command timeout. Grants and the network mode are fixed for the session: the server starts a
+  new one when a command needs different grants.
 * The supervisor runs beside the build, with its uid and in its domain. It is non-dumpable, so
   the commands cannot open its frame streams through `/proc`, but they can kill it; that ends
   their own job. The server treats what it sends as untrusted input.
