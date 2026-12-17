@@ -54,7 +54,7 @@ The images are based on Ubuntu 24.04, except for the Visual Studio 2022 builder 
 | Dockerfile | Image | Ubuntu | Key in `platform.sdks.json` |
 | --- | --- | --- | --- |
 | `Dockerfile.linux-env` | `extender-linux-env` | 22.04 | `["linux", "latest"]`, `["linux-arm64", "latest"]` |
-| `Dockerfile.linux.ubuntu2404-env` | `extender-linux-ubuntu2404-env` | 24.04 | `["linux", "ubuntu2404"]`, `["linux-arm64", "ubuntu2404"]` |
+| `Dockerfile.linux.ubuntu2404-env` | `extender-linux-ubuntu2404-env` | 24.04 | `["linux", "ubuntu2404"]`, `["linux_arm64", "ubuntu2404"]` |
 
 `extender-linux-env` stays on `extender-base-env:1.10.0`, the last Ubuntu 22.04 base image, and `build-docker.sh` does not rebuild it: binaries linked on 24.04 can require a newer glibc than the 22.04 one. To run the `linux` profile with locally built images, pull it first, for both architectures, because the profile starts a service for each:
 ```sh
@@ -62,7 +62,7 @@ docker pull --platform linux/amd64 europe-west1-docker.pkg.dev/extender-426409/e
 docker pull --platform linux/arm64 europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-env:latest
 ```
 
-An engine moves to the new builder by changing its `platform.sdks.json`; the router needs the matching keys in `extender.remote-builder.platforms` first, because it falls back to `linux-latest` without them.
+An engine moves to the new builder by changing its `platform.sdks.json`; the router needs the matching keys `linux-ubuntu2404` and `linux_arm64-ubuntu2404` in `extender.remote-builder.platforms` first. Without them it sends x86_64 builds to `linux-latest` and starts arm64 builds locally, because there is no `linux_arm64-latest`.
 
 To run the Linux integration tests on the 24.04 image before such an engine exists:
 ```sh
@@ -307,7 +307,7 @@ In case if new version of base image will be released do not forget to update ta
 
 ## How to configure remote hosts
 Frontend instance should run with configs that contains urls to remote hosts. For example, see `server/configs/application-local-dev-app.yml`.
-Keys in `extender.remote-builder.platform` should be formed in the following way: `<platform_name>-<sdk_version>` and the mappings must have the same names as used in https://github.com/defold/defold/blob/generate-platform-sdks-mappings/share/platform.sdks.json. Here's how it works:
+Keys in `extender.remote-builder.platform` should be formed in the following way: `<platform_name>-<sdk_version>` and the mappings must have the same names as used in https://github.com/defold/defold/blob/generate-platform-sdks-mappings/share/platform.sdks.json. In a new key use `-` only before the version and `_` inside the platform name, as in `linux_arm64-ubuntu2404`; `linux-arm64-latest` is older than this rule. Here's how it works:
 
 1. Frontend instance get a request. The request contains a sha1 matching an engine version and which platform to build.
 2. Frontend instance downloads `platform.sdks.json` for the specified engine sha1.
