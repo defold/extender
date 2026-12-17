@@ -49,14 +49,20 @@ NO_ARM64=1 DM_PACKAGES_URL=<url_to_packages> ./server/build-docker.sh
 ```
 
 ### Ubuntu versions and Linux builders
-The images are based on Ubuntu 24.04, except for the Visual Studio 2022 builder (`Dockerfile.winsdk.2022_144435207-env`), which stays on the last 22.04 images, and the Linux builder of the engines released so far:
+The images are based on Ubuntu 24.04, except for the Visual Studio 2022 builder (`Dockerfile.winsdk.2022_144435207-env`), which stays on older 22.04 images, and the Linux builder of the engines released so far:
 
 | Dockerfile | Image | Ubuntu | Key in `platform.sdks.json` |
 | --- | --- | --- | --- |
 | `Dockerfile.linux-env` | `extender-linux-env` | 22.04 | `["linux", "latest"]`, `["linux-arm64", "latest"]` |
 | `Dockerfile.linux.ubuntu2404-env` | `extender-linux-ubuntu2404-env` | 24.04 | `["linux", "ubuntu2404"]`, `["linux-arm64", "ubuntu2404"]` |
 
-`extender-linux-env` stays on `extender-base-env:1.10.0`, the last Ubuntu 22.04 base image, and `build-docker.sh` does not rebuild it: binaries linked on 24.04 can require a newer glibc than the 22.04 one. To run the `linux` profile with locally built images, pull it first: `docker pull europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-env:latest`. An engine moves to the new builder by changing its `platform.sdks.json`; the router needs the matching keys in `extender.remote-builder.platforms` first, because it falls back to `linux-latest` without them.
+`extender-linux-env` stays on `extender-base-env:1.10.0`, the last Ubuntu 22.04 base image, and `build-docker.sh` does not rebuild it: binaries linked on 24.04 can require a newer glibc than the 22.04 one. To run the `linux` profile with locally built images, pull it first, for both architectures, because the profile starts a service for each:
+```sh
+docker pull --platform linux/amd64 europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-env:latest
+docker pull --platform linux/arm64 europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-env:latest
+```
+
+An engine moves to the new builder by changing its `platform.sdks.json`; the router needs the matching keys in `extender.remote-builder.platforms` first, because it falls back to `linux-latest` without them.
 
 To run the Linux integration tests on the 24.04 image before such an engine exists:
 ```sh
