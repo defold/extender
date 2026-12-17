@@ -312,6 +312,18 @@ public class IntegrationTest {
     return String.format("lib%s.so", lib);
   }
 
+  // Bob and the editor always send a base variant, and the engine relies on it: since 1.14.1
+  // the Windows libraries needed by the recorder are listed only in the debug variant
+  private static List<ExtenderResource> withBaseVariant(List<ExtenderResource> sourceFiles) {
+    if (sourceFiles.stream().anyMatch(resource -> resource.getPath().endsWith("_app/app.manifest"))) {
+      return sourceFiles;
+    }
+    List<ExtenderResource> result = new ArrayList<>(sourceFiles);
+    result.add(new FileExtenderResource("test-data/testproject_appmanifest_variant/_app/app.manifest",
+        "_app/app.manifest"));
+    return result;
+  }
+
   private File doBuild(List<ExtenderResource> sourceFiles, TestConfiguration configuration)
       throws IOException, ExtenderClientException {
     File cacheDir = Files
@@ -328,7 +340,7 @@ public class IntegrationTest {
       extenderClient.build(
           platform,
           sdkVersion,
-          sourceFiles,
+          withBaseVariant(sourceFiles),
           destination,
           log);
     } catch (ExtenderClientException e) {
@@ -538,7 +550,7 @@ public class IntegrationTest {
       extenderClient.build(
           configuration.platform,
           configuration.version.sha1,
-          sourceFiles,
+          withBaseVariant(sourceFiles),
           destination,
           log,
           listener);
