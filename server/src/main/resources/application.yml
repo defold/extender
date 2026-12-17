@@ -52,9 +52,10 @@ extender:
     # allowlists: everything a toolchain reads must be under read-only-paths or a directory
     # named by read-only-env-variables (the job directory is added automatically). Paths that
     # do not exist on a host are skipped, so one list serves every image and the Macs. Never
-    # mount secrets under a granted path. Image-specific writable state (emscripten cache, wine
-    # prefix, ...) is supplied by the image as EXTENDER_SANDBOX_IMAGEREADWRITEPATHS (comma
-    # separated) and merged with read-write-paths.
+    # mount secrets under a granted path. Image-specific writable state (emscripten cache, ...)
+    # is supplied by the image as EXTENDER_SANDBOX_IMAGEREADWRITEPATHS (comma separated) and
+    # merged with read-write-paths; EXTENDER_SANDBOX_IMAGEREADONLYPATHS likewise with
+    # read-only-paths.
     sandbox:
         enabled: false
         # landlock, seatbelt, or auto (by operating system)
@@ -86,17 +87,20 @@ extender:
         read-write-paths: /dev/null,/dev/zero,/dev/full,/dev/random,/dev/urandom,/dev/ptmx,/dev/pts
         read-write-exec-paths: ''
         image-read-write-paths: ''
+        image-read-only-paths: ''
         # Landlock only. Launcher sessions that last for the job instead of one launcher per
         # command, so the toolchain commands of a job share a sandbox, and its dependency
-        # resolvers another. The wine images set it (EXTENDER_SANDBOX_JOBSESSION): a wineserver
-        # outlives the command that started it and serves the next ones, which it can only do
-        # from inside their sandbox. Needs a launcher that has --session.
+        # resolvers another. For images whose toolchain keeps a helper process between commands,
+        # which can only serve the next ones from inside their sandbox; such an image sets
+        # these itself (EXTENDER_SANDBOX_JOBSESSION, ...). Needs a launcher that has --session.
         job-session: false
-        # with job-session, every job gets wine prefixes of its own made from this one (the
-        # image's), and this one becomes read-only; wine-prefix-copy copies all of it instead
-        # of linking drive_c
-        wine-prefix: ${WINEPREFIX:}
-        wine-prefix-copy: false
+        # NAME=value for every command of a session (comma separated), set after everything
+        # else; {session} is the session's own directory in the job directory
+        job-session-env: ''
+        # command line run in a session before the first command of a job, and one run in a
+        # sandbox of its own when the job is over, both with the session's environment
+        job-session-setup: ''
+        job-session-cleanup: ''
         # environment variables whose values are directories (or files) granted read-only and
         # executable: the Defold SDK, the manifest merge tool, the macOS platform SDKs and
         # xctoolchain, zig, the JDK, dotnet; DEVELOPER_DIR is widened to its Xcode.app bundle

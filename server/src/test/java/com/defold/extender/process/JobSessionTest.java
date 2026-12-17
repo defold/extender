@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -45,6 +46,10 @@ public class JobSessionTest {
     }
 
     private static ProcessExecutor executor(Path jobDir) throws IOException {
+        return executor(jobDir, configuration -> {});
+    }
+
+    private static ProcessExecutor executor(Path jobDir, Consumer<SandboxConfiguration> image) throws IOException {
         SandboxConfiguration configuration = new SandboxConfiguration();
         configuration.setEnabled(true);
         configuration.setBackend(SandboxConfiguration.Backend.LANDLOCK);
@@ -54,6 +59,7 @@ public class JobSessionTest {
         configuration.setReadOnlyPaths(List.of("/usr", "/lib", "/lib64", "/bin", "/sbin", "/proc", "/etc/ld.so.cache",
                 "/etc/passwd"));
         configuration.setReadWritePaths(List.of("/dev/null", "/dev/zero"));
+        image.accept(configuration);
         ProcessExecutor pe = new ProcessExecutor(new ProcessSandbox(configuration, true, true));
         pe.setCwd(jobDir.toFile());
         pe.enableJobSessions();
@@ -215,5 +221,83 @@ public class JobSessionTest {
         }
         assertFalse(alive(jobDir.resolve("resolver.pid")));
         assertFalse(alive(jobDir.resolve("toolchain.pid")));
+    }
+
+    /** An image whose sessions keep state in a directory of their own, made by {@code script}. */
+    private static Consumer<SandboxConfiguration> imageWithSessionState(Path image, String script) throws IOException {
+        Path hooks = Files.writeString(image.resolve("hooks.sh"), script);
+        return configuration -> {
+            configuration.setImageReadOnlyPaths(List.of(image.toString()));
+            configuration.setJobSessionEnv(List.of("TOOL_STATE={session}/state"));
+            configuration.setJobSessionSetup("/bin/sh " + hooks + " setup from-image");
+            configuration.setJobSessionCleanup("/bin/sh " + hooks + " cleanup");
+        };
+    }
+
+    @Test
+    public void imageSetsUpEachKindOfSessionOnceAndCleansUpWhenTheJobIsOver(@TempDir Path jobDir, @TempDir Path image,
+            @TempDir Path extra) throws Exception {
+        String script = """
+                case $1 in
+                setup) mkdir "$TOOL_STATE" && echo "$2" > "$TOOL_STATE/made" ;;
+                cleanup) echo "$TOOL_STATE" >> cleaned.txt ;;
+                esac
+                """;
+        Path cleaned = jobDir.resolve("cleaned.txt");
+        ProcessExecutor pe = executor(jobDir, imageWithSessionState(image, script));
+        try {
+            // what the job passes on does not replace the session's own value
+            pe.putEnv("TOOL_STATE", extra.toString());
+            pe.execute(sh("echo $TOOL_STATE; cat $TOOL_STATE/made"));
+            assertTrue(pe.getOutput().endsWith(jobDir.resolve("session/state") + "\nfrom-image\n"), pe.getOutput());
+            pe.execute(sh("cat $TOOL_STATE/made"));
+
+            // a session opened again for wider grants keeps the state of the first
+            pe.setPolicy(pe.getPolicy().withReadOnlyPaths(List.of(extra.toString())));
+            pe.execute(sh("cat $TOOL_STATE/made"));
+            assertFalse(Files.exists(jobDir.resolve("session-resolver")));
+
+            pe.execute(sh("echo $TOOL_STATE; cat $TOOL_STATE/made"), SandboxPolicy.dependencyResolver(List.of()));
+            assertTrue(pe.getOutput().endsWith(jobDir.resolve("session-resolver/state") + "\nfrom-image\n"), pe.getOutput());
+            assertFalse(Files.exists(cleaned));
+        } finally {
+            pe.close();
+        }
+        String expected = jobDir.resolve("session/state") + "\n" + jobDir.resolve("session-resolver/state") + "\n";
+        assertEquals(expected, Files.readString(cleaned));
+        pe.close();
+        assertEquals(expected, Files.readString(cleaned));
+    }
+
+    @Test
+    public void failedSetupFailsTheCommandAndLeavesNothingToCleanUp(@TempDir Path jobDir, @TempDir Path image)
+            throws Exception {
+        String script = """
+                case $1 in
+                setup) echo no template >&2; exit 3 ;;
+                cleanup) echo "$TOOL_STATE" >> cleaned.txt ;;
+                esac
+                """;
+        try (ProcessExecutor pe = executor(jobDir, imageWithSessionState(image, script))) {
+            IOException e = assertThrows(IOException.class, () -> pe.execute(sh("echo ran > ran.txt")));
+            assertTrue(e.getMessage().contains("exit code 3") && e.getMessage().contains("no template"), e.getMessage());
+            // a command that waited for the same session reports the setup, not its leftovers
+            IOException next = assertThrows(IOException.class, () -> pe.execute(sh("echo ran > ran.txt")));
+            assertTrue(next.getMessage().contains("no template"), next.getMessage());
+        }
+        assertFalse(Files.exists(jobDir.resolve("ran.txt")));
+        assertFalse(Files.exists(jobDir.resolve("cleaned.txt")));
+    }
+
+    @Test
+    public void setupIsHeldToTheCommandTimeout(@TempDir Path jobDir, @TempDir Path image) throws Exception {
+        try (ProcessExecutor pe = executor(jobDir, imageWithSessionState(image, "sleep 300\n"))) {
+            pe.setCommandTimeout(500);
+            long start = System.nanoTime();
+            IOException e = assertThrows(IOException.class, () -> pe.execute(sh("echo ran > ran.txt")));
+            assertTrue(e.getMessage().contains("timed out after 500 ms"), e.getMessage());
+            assertTrue(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) < 60);
+        }
+        assertFalse(Files.exists(jobDir.resolve("ran.txt")));
     }
 }

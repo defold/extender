@@ -6,11 +6,15 @@ ENV WINEPREFIX="/var/extender/.wine"
 # 64-bit Unix processes only: a 32-bit one creates sockets through socketcall(), which the
 # sandbox refuses whole with --net none, so wine could not reach its wineserver
 ENV WINEARCH=wow64
-# writable for sandboxed wine: the prefix and wineserver's hard-coded /tmp/.wine-<uid>
-ENV EXTENDER_SANDBOX_IMAGEREADWRITEPATHS=${WINEPREFIX},/tmp/.wine-2222
-# one sandbox per job, so the wineserver a command starts can serve the next ones; every job
-# then gets a prefix of its own and the one above is only read
+# writable for sandboxed wine: wineserver's hard-coded /tmp/.wine-<uid>
+ENV EXTENDER_SANDBOX_IMAGEREADWRITEPATHS=/tmp/.wine-2222
+# one sandbox per job, so the wineserver a command starts can serve the next ones; every
+# session then has a prefix of its own, which wine-job-session makes from the one above
 ENV EXTENDER_SANDBOX_JOBSESSION=true
+ENV EXTENDER_SANDBOX_IMAGEREADONLYPATHS=${WINEPREFIX}
+ENV EXTENDER_SANDBOX_JOBSESSIONENV=WINEPREFIX={session}/wineprefix
+ENV EXTENDER_SANDBOX_JOBSESSIONSETUP="/usr/local/bin/wine-job-session setup ${WINEPREFIX}"
+ENV EXTENDER_SANDBOX_JOBSESSIONCLEANUP="/usr/local/bin/wine-job-session cleanup"
 ENV DISPLAY=":1"
 ENV CLANG_VERSION=20
 ENV CLANG_HOME=/usr/lib/llvm-${CLANG_VERSION}
@@ -59,3 +63,7 @@ RUN wget -nv -O /usr/bin/winetricks https://raw.githubusercontent.com/Winetricks
   xvfb-run wineserver -w && \
   chown -R extender: $WINEPREFIX && \
   install -d -m 700 -o extender -g extender /tmp/.wine-2222
+
+COPY --chmod=755 wine/job-session.sh /usr/local/bin/wine-job-session
+COPY wine/job-session-test.sh /usr/local/share/extender-sandbox/wine-job-session-test.sh
+RUN sh /usr/local/share/extender-sandbox/wine-job-session-test.sh /usr/local/bin/wine-job-session

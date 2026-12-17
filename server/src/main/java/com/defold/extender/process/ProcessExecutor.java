@@ -10,12 +10,17 @@ import java.util.*;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.log.LogTruncator;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class ProcessExecutor implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(ProcessExecutor.class);
     private static final long FORCE_KILL_DELAY_SECONDS = 5;
+    private static final long SESSION_CLEANUP_TIMEOUT_SECONDS = 30;
     private static final ScheduledThreadPoolExecutor WATCHDOG = newWatchdog();
 
     /**
@@ -50,6 +55,10 @@ public class ProcessExecutor implements AutoCloseable {
     private static final class SessionSlot {
         SandboxSession session;
         List<String> argv;
+        /** The image's setup command has run in a session of this kind; once per job. */
+        boolean setUp;
+        /** Why it failed: the commands that waited for it fail the same way. */
+        String setupFailure;
     }
     private boolean DM_DEBUG_COMMANDS = System.getenv("DM_DEBUG_COMMANDS") != null;
     private static AtomicInteger commandCounter = new AtomicInteger(0);
@@ -262,7 +271,24 @@ public class ProcessExecutor implements AutoCloseable {
                     slot.session = null;
                 }
                 if (slot.session == null) {
-                    slot.session = SandboxSession.open(launch.sessionArgv(), cwd, launch.env());
+                    if (slot.setupFailure != null) {
+                        throw new IOException(slot.setupFailure);
+                    }
+                    SandboxSession opened = SandboxSession.open(launch.sessionArgv(), cwd, launch.env());
+                    if (!slot.setUp) {
+                        try {
+                            setUpSession(opened, launch, effectivePolicy);
+                        } catch (IOException e) {
+                            opened.close();
+                            slot.setupFailure = e.getMessage();
+                            throw e;
+                        } catch (RuntimeException e) {
+                            opened.close();
+                            throw e;
+                        }
+                        slot.setUp = true;
+                    }
+                    slot.session = opened;
                     slot.argv = launch.sessionArgv();
                 }
                 owner = slot.session;
@@ -302,6 +328,95 @@ public class ProcessExecutor implements AutoCloseable {
         };
     }
 
+    /**
+     * Runs the image's setup command in a session just opened, as a command of the job: same
+     * environment, limits and timeout. The commands waiting for the session wait for it too.
+     */
+    private void setUpSession(SandboxSession session, ProcessSandbox.SessionLaunch launch, SandboxPolicy effectivePolicy)
+            throws IOException {
+        List<String> setup = sandbox.sessionSetup();
+        if (setup.isEmpty()) {
+            return;
+        }
+        SandboxSession.Command command = session.start(setup, cwd, launch.env(), launch.limits());
+        Long override = this.commandTimeoutMillis;
+        long timeout = override != null ? override : sandbox.commandTimeoutMillis(effectivePolicy);
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        ScheduledFuture<?> watchdog = timeout <= 0 ? null : WATCHDOG.schedule(() -> {
+            timedOut.set(true);
+            session.abort();
+        }, timeout, TimeUnit.MILLISECONDS);
+        String description = "the setup of the job's sandbox session (" + String.join(" ", setup) + ")";
+        StringBuilder commandOutput = new StringBuilder();
+        int exitValue;
+        try {
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = command.output().read(buf)) > 0) {
+                if (commandOutput.length() < MAX_FAILURE_OUTPUT_LENGTH) {
+                    commandOutput.append(new String(buf, 0, n));
+                }
+            }
+            exitValue = command.waitFor();
+        } catch (IOException e) {
+            if (timedOut.get()) {
+                throw new IOException(description + " timed out after " + timeout + " ms", e);
+            }
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted during " + description, e);
+        } finally {
+            if (watchdog != null) {
+                watchdog.cancel(false);
+            }
+        }
+        if (exitValue != 0) {
+            throw new IOException(description + " failed with exit code " + exitValue + "\n" + commandOutput);
+        }
+    }
+
+    /**
+     * Runs the image's cleanup command for each kind of session the job has set up. The
+     * sessions are over, so nothing of the job runs beside it.
+     */
+    private void cleanUpSessions() {
+        for (int kind = 0; kind < sessionSlots.length; kind++) {
+            SessionSlot slot = sessionSlots[kind];
+            synchronized (slot) {
+                if (!slot.setUp) {
+                    continue;
+                }
+                slot.setUp = false;
+            }
+            try {
+                ProcessSandbox.Launch launch = sandbox.prepareSessionCleanup(cwd, env, kind == 1);
+                if (launch == null) {
+                    return;
+                }
+                ProcessBuilder pb = new ProcessBuilder(launch.argv());
+                pb.directory(cwd);
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                pb.environment().clear();
+                pb.environment().putAll(launch.env());
+                Process p = pb.start();
+                p.getOutputStream().close();
+                if (!p.waitFor(SESSION_CLEANUP_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    terminate(p);
+                    LOGGER.warn("Sandbox session cleanup of {} did not finish in {} s", cwd, SESSION_CLEANUP_TIMEOUT_SECONDS);
+                } else if (p.exitValue() != 0) {
+                    LOGGER.warn("Sandbox session cleanup of {} failed with exit code {}", cwd, p.exitValue());
+                }
+            } catch (IOException | RuntimeException e) {
+                LOGGER.warn("Sandbox session cleanup of {} failed: {}", cwd, e.toString());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
     private void debugCommand(int commandId, List<String> args, List<String> sandboxed) {
         if (!DM_DEBUG_COMMANDS) {
             return;
@@ -324,11 +439,8 @@ public class ProcessExecutor implements AutoCloseable {
      * sandbox configuration asks for that. To be called once, after {@link #setCwd} and before
      * the job's first command; {@link #close()} must then be called when the job is over.
      */
-    public void enableJobSessions() throws IOException {
-        if (sandbox.usesJobSessions() && !jobSessions) {
-            sandbox.provisionJobSessions(cwd);
-            jobSessions = true;
-        }
+    public void enableJobSessions() {
+        jobSessions = sandbox.usesJobSessions();
     }
 
     /** Ends the job's sessions, and with them every process its commands left running. */
@@ -345,7 +457,7 @@ public class ProcessExecutor implements AutoCloseable {
                 }
             }
         }
-        sandbox.cleanUpJobSessions(cwd);
+        cleanUpSessions();
     }
 
     /**

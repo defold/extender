@@ -6,7 +6,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -45,8 +47,9 @@ public final class ProcessSandbox {
     private final SandboxConfiguration configuration;
     private final boolean enforcing;
     private final boolean jobSessions;
-    /** The image's wine prefix when jobs get their own copy of it, else null. */
-    private final Path winePrefix;
+    private final Map<String, String> sessionEnv;
+    private final List<String> sessionSetup;
+    private final List<String> sessionCleanup;
     private final SandboxConfiguration.Backend backend;
     private final Map<String, String> inheritedEnv;
     private final Path realHome;
@@ -85,8 +88,9 @@ public final class ProcessSandbox {
         this.backend = configuration.resolveBackend();
         this.jobSessions = configuration.isEnabled() && configuration.isJobSession() && launcherSessions
                 && backend == SandboxConfiguration.Backend.LANDLOCK;
-        this.winePrefix = jobSessions && !configuration.getWinePrefix().isEmpty()
-                ? Path.of(configuration.getWinePrefix()).toAbsolutePath().normalize() : null;
+        this.sessionEnv = parseSessionEnv(configuration.getJobSessionEnv());
+        this.sessionSetup = List.copyOf(CommandLineTokenizer.parse(configuration.getJobSessionSetup()));
+        this.sessionCleanup = List.copyOf(CommandLineTokenizer.parse(configuration.getJobSessionCleanup()));
         this.inheritedEnv = Map.copyOf(inheritedEnv);
         this.realHome = realHome.toAbsolutePath().normalize();
         List<Pattern> patterns = new ArrayList<>();
@@ -193,33 +197,56 @@ public final class ProcessSandbox {
      */
     record SessionLaunch(List<String> sessionArgv, Map<String, String> env, SandboxSession.Limits limits) {}
 
-    /**
-     * Creates what a job's sessions need in the job directory: the job's own wine prefixes, on
-     * the images that have one. Called once per job, before its first command: the copying is
-     * done unconfined, so nothing of the job may be running to swap a directory under it.
-     */
-    void provisionJobSessions(File cwd) throws IOException {
-        if (winePrefix == null || !Files.isDirectory(winePrefix)) {
-            return;
-        }
-        Path job = jobDir(List.of(), cwd).path();
-        for (String name : List.of(WinePrefix.TOOLCHAIN, WinePrefix.RESOLVER)) {
-            WinePrefix.provision(winePrefix, job.resolve(name), configuration.isWinePrefixCopy());
-        }
+    /** The image's command to run in a session before the job's first command; empty: none. */
+    List<String> sessionSetup() {
+        return sessionSetup;
     }
 
-    /** What the job's sessions left outside the job directory; called when they are closed. */
-    void cleanUpJobSessions(File cwd) {
-        if (winePrefix == null || cwd == null) {
+    /**
+     * The image's command that removes what a session left outside the job directory, to be
+     * run once the session is over: in a sandbox of its own, without network, with the
+     * session's environment. Null when the image has none.
+     *
+     * @param resolver the session was the one of the job's dependency resolvers
+     */
+    Launch prepareSessionCleanup(File cwd, Map<String, String> overlayEnv, boolean resolver) throws IOException {
+        if (sessionCleanup.isEmpty()) {
+            return null;
+        }
+        JobDir job = jobDir(sessionCleanup, cwd);
+        SandboxPolicy policy = SandboxPolicy.toolchain();
+        Map<String, String> env = buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy);
+        putSessionEnv(env, job, resolver);
+        return new Launch(buildLandlockArgv(sessionCleanup, job, overlayEnv, policy), env);
+    }
+
+    private static Map<String, String> parseSessionEnv(List<String> entries) {
+        Map<String, String> parsed = new LinkedHashMap<>();
+        for (String raw : entries) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String entry = raw.strip();
+            int separator = entry.indexOf('=');
+            if (separator <= 0) {
+                throw new IllegalArgumentException("extender.sandbox.job-session-env: expected NAME=value, got " + entry);
+            }
+            parsed.put(entry.substring(0, separator), entry.substring(separator + 1));
+        }
+        return Collections.unmodifiableMap(parsed);
+    }
+
+    /**
+     * Toolchain commands and dependency resolvers run in sessions of their own, so each kind
+     * has its directory. Inside the job directory, so covered by its grant.
+     */
+    private void putSessionEnv(Map<String, String> env, JobDir job, boolean resolver) throws IOException {
+        if (sessionEnv.isEmpty()) {
             return;
         }
-        for (String name : List.of(WinePrefix.TOOLCHAIN, WinePrefix.RESOLVER)) {
-            try {
-                WinePrefix.removeServerDirectory(cwd.toPath().toAbsolutePath().normalize().resolve(name));
-            } catch (IOException | RuntimeException e) {
-                LOGGER.debug("Could not remove the wineserver directory of {}/{}: {}", cwd, name, e.toString());
-            }
-        }
+        Path directory = job.path().resolve(resolver ? "session-resolver" : "session");
+        Files.createDirectories(directory);
+        sessionEnv.forEach((name, value) -> env.put(name, value.replace("{session}", directory.toString())));
     }
 
     SessionLaunch prepareSession(List<String> args, File cwd, Map<String, String> overlayEnv, SandboxPolicy policy)
@@ -234,8 +261,10 @@ public final class ProcessSandbox {
         }
         SandboxConfiguration.Limits limits = configuration.getLimits();
         long maxFileSize = policy.maxFileSizeBytes() != null ? policy.maxFileSizeBytes() : limits.getMaxFileSizeBytes();
-        return new SessionLaunch(List.copyOf(argv),
-                buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy),
+        Map<String, String> env = buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy);
+        // After the overlay: build.yml of an SDK passes the server's own variables through
+        putSessionEnv(env, job, policy.isResolver());
+        return new SessionLaunch(List.copyOf(argv), env,
                 new SandboxSession.Limits(limits.getCpuSeconds(), limits.getMaxProcesses(), maxFileSize,
                         limits.getMaxOpenFiles()));
     }
@@ -254,6 +283,7 @@ public final class ProcessSandbox {
             throws IOException {
         Set<Path> readOnly = new LinkedHashSet<>();
         addPaths(readOnly, configuration.getReadOnlyPaths(), null, true);
+        addPaths(readOnly, configuration.getImageReadOnlyPaths(), null, true);
         // Unlike the server-wide configured list above, a policy's read-only paths can be
         // job-relative (e.g. a subdirectory of a per-job cache another step just built with RWX
         // access); those must get the same requireInsideJob check writable grants get, or an
@@ -268,12 +298,6 @@ public final class ProcessSandbox {
         addPaths(readWrite, policy.readWritePaths(), job, false);
         addPaths(readWrite, configuration.getReadWritePaths(), job, true);
         addPaths(readWrite, configuration.getImageReadWritePaths(), job, true);
-
-        if (winePrefix != null && Files.exists(winePrefix)) {
-            // the image lists its prefix writable for the builders where every job shares it
-            readWrite.remove(winePrefix);
-            readOnly.add(winePrefix);
-        }
 
         Set<Path> readWriteExec = new LinkedHashSet<>();
         addPaths(readWriteExec, policy.readWriteExecPaths(), job, false);
@@ -487,14 +511,6 @@ public final class ProcessSandbox {
         // from the uid, not from HOME or TMPDIR; a per-job cache also cannot be poisoned by
         // another build
         env.put("CLANG_MODULE_CACHE_PATH", home.resolve(".cache/clang/ModuleCache").toString());
-        if (winePrefix != null) {
-            // After the overlay: build.yml of the SDK passes the server's WINEPREFIX through.
-            // Only where the job was given prefixes; wine would otherwise build one from scratch.
-            Path prefix = home.resolveSibling(WinePrefix.directory(policy));
-            if (Files.isDirectory(prefix, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                env.put("WINEPREFIX", prefix.toString());
-            }
-        }
         // Child JVMs (R8, manifest merge tool, javac, Gradle) must not touch /tmp either.
         env.put("JAVA_TOOL_OPTIONS", "-Djava.io.tmpdir=" + tmp + " -XX:-UsePerfData");
         return env;

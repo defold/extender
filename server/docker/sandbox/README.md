@@ -77,15 +77,26 @@ What differs from one launcher per command:
   the commands cannot open its frame streams through `/proc`, but they can kill it; that ends
   their own job. The server treats what it sends as untrusted input.
 
-The server uses sessions when `extender.sandbox.job-session` is set, which the wine images do
+The server uses sessions when `extender.sandbox.job-session` is set
 (`EXTENDER_SANDBOX_JOBSESSION`). A build then has up to two at a time: one for its toolchain
-commands and one, with network access and the cache grants, for its dependency resolvers
-(`dotnet publish` runs `wine lib.exe` on the Windows images). Every such job also gets wine
-prefixes of its own, one per session (`<job>/wineprefix` and `<job>/wineprefix-resolver`),
-made from the image's when the job starts; the image's becomes read-only. The prefix is what
-a wineserver is keyed by, so a shared one would put every job, and both sessions of a job, on
-whichever server came first. The registry and `drive_c/users` are copied and the rest of
-`drive_c` is linked to the image's prefix; `extender.sandbox.wine-prefix-copy` copies all of it.
+commands and one, with network access and the cache grants, for its dependency resolvers.
+
+What a toolchain needs from a session is the image's business, not the server's. The image
+says it with three more settings, all optional:
+
+| Setting | Image variable | Meaning |
+|---|---|---|
+| `job-session-env` | `EXTENDER_SANDBOX_JOBSESSIONENV` | `NAME=value,...` for every command of a session, set after the job's own environment. `{session}` in a value is the session's directory, `<job>/session` or `<job>/session-resolver`. |
+| `job-session-setup` | `EXTENDER_SANDBOX_JOBSESSIONSETUP` | Command line run in a session before the first command of a job, confined like any other and with the same environment, limits and timeout. The job fails when it does. It runs once for each kind of session, also when the session is opened again for wider grants. |
+| `job-session-cleanup` | `EXTENDER_SANDBOX_JOBSESSIONCLEANUP` | Command line run when the job is over and its sessions have ended, once for each kind that was set up: in a sandbox of its own, without network, with the session's environment. For what the session left outside the job directory. A failure is logged. |
+
+The wine images use all three (`Dockerfile.wine-env`, `wine/job-session.sh`). Every session
+gets a wine prefix of its own, `{session}/wineprefix`, made from the image's, which is granted
+read-only (`EXTENDER_SANDBOX_IMAGEREADONLYPATHS`). The prefix is what a wineserver is keyed by,
+so a shared one would put every job, and both sessions of a job (`dotnet publish` runs
+`wine lib.exe` on the Windows images), on whichever server came first. The registry and
+`drive_c/users` are copied and the rest of `drive_c` is linked to the image's prefix; `setup
+--copy` copies all of it. The cleanup removes the server's directory under `/tmp/.wine-<uid>`.
 
 ## Why not bubblewrap / nsjail / firejail
 
@@ -138,7 +149,8 @@ through, and the self-test exits 2. Use the arm64 build of the image there, or a
   connects to that same wineserver, is served under the first command's grants, and loses it
   when that command ends. Job sessions (above) give each job its own server in its own
   sandbox. A persistent wineserver outside the sandbox is no answer: it would open files on
-  behalf of sandboxed clients.
+  behalf of sandboxed clients. The wine images therefore grant their prefix read-only: with
+  the sandbox on and job sessions off, wine has no prefix it can write.
 * Open issue, with job sessions too: a job's wineserver listens on a socket under
   `/tmp/.wine-<uid>`, which every job can write to and, as the next note explains, connect
   into. A build that goes looking can reach the wineserver of a job running beside it in the

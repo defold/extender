@@ -124,40 +124,58 @@ public class ProcessSandboxTest {
     }
 
     @Test
-    public void jobGetsWinePrefixesOfItsOwnAndTheImagesBecomesReadOnly(@TempDir Path jobDir, @TempDir Path image)
+    public void sessionCommandsGetTheImagesVariablesAfterTheOverlay(@TempDir Path jobDir, @TempDir Path image)
             throws IOException {
-        Path template = Files.createDirectories(image.resolve(".wine"));
-        Files.writeString(template.resolve("system.reg"), "registry");
+        Path state = Files.createDirectories(image.resolve("state"));
         SandboxConfiguration configuration = jobSession();
-        configuration.setImageReadWritePaths(List.of(template.toString()));
-        configuration.setWinePrefix(template.toString());
+        configuration.setImageReadOnlyPaths(List.of(state.toString()));
+        configuration.setJobSessionEnv(List.of("TOOL_STATE={session}/state", " TOOL_MODE=a=b "));
         ProcessSandbox sandbox = new ProcessSandbox(configuration, true, true);
-        // build.yml of the SDK passes the server's WINEPREFIX on
-        Map<String, String> overlay = Map.of("WINEPREFIX", template.toString());
-
-        // a directory nobody provisioned (the NuGet cache warm-up) is not made a prefix: wine
-        // would populate it from scratch
-        assertEquals(template.toString(), sandbox.prepareSession(COMMAND, jobDir.toFile(), overlay,
-                SandboxPolicy.toolchain()).env().get("WINEPREFIX"));
-
-        sandbox.provisionJobSessions(jobDir.toFile());
-        assertEquals("registry", Files.readString(jobDir.resolve("wineprefix/system.reg")));
-        assertEquals("registry", Files.readString(jobDir.resolve("wineprefix-resolver/system.reg")));
+        // build.yml of an SDK passes the server's own value on
+        Map<String, String> overlay = Map.of("TOOL_STATE", state.toString());
 
         ProcessSandbox.SessionLaunch launch = sandbox.prepareSession(COMMAND, jobDir.toFile(), overlay,
                 SandboxPolicy.toolchain());
-        assertEquals(jobDir.resolve("wineprefix").toString(), launch.env().get("WINEPREFIX"));
-        assertTrue(indexOfFlag(launch.sessionArgv(), "--ro", template.toString()) > 0, launch.sessionArgv().toString());
-        assertEquals(-1, indexOfFlag(launch.sessionArgv(), "--rw", template.toString()));
-        // resolvers run in a session, and so a sandbox, of their own: their wineserver too
-        assertEquals(jobDir.resolve("wineprefix-resolver").toString(), sandbox.prepareSession(COMMAND,
-                jobDir.toFile(), overlay, SandboxPolicy.dependencyResolver(List.of())).env().get("WINEPREFIX"));
+        assertEquals(jobDir.resolve("session/state").toString(), launch.env().get("TOOL_STATE"));
+        assertEquals("a=b", launch.env().get("TOOL_MODE"));
+        assertTrue(Files.isDirectory(jobDir.resolve("session")));
+        assertTrue(indexOfFlag(launch.sessionArgv(), "--ro", state.toString()) > 0, launch.sessionArgv().toString());
+        // resolvers run in a session, and so a sandbox, of their own
+        assertEquals(jobDir.resolve("session-resolver/state").toString(), sandbox.prepareSession(COMMAND,
+                jobDir.toFile(), overlay, SandboxPolicy.dependencyResolver(List.of())).env().get("TOOL_STATE"));
 
-        // without sessions the jobs share the image's prefix, as before
-        ProcessSandbox shared = new ProcessSandbox(configuration, true, false);
-        ProcessSandbox.Launch perCommand = shared.prepare(COMMAND, jobDir.toFile(), overlay, SandboxPolicy.toolchain());
-        assertEquals(template.toString(), perCommand.env().get("WINEPREFIX"));
-        assertTrue(indexOfFlag(perCommand.argv(), "--rw", template.toString()) > 0, perCommand.argv().toString());
+        // a command with a launcher of its own belongs to no session
+        ProcessSandbox.Launch perCommand = sandbox.prepare(COMMAND, jobDir.toFile(), overlay, SandboxPolicy.toolchain());
+        assertEquals(state.toString(), perCommand.env().get("TOOL_STATE"));
+        assertTrue(indexOfFlag(perCommand.argv(), "--ro", state.toString()) > 0, perCommand.argv().toString());
+    }
+
+    @Test
+    public void sessionCleanupGetsASandboxOfItsOwnWithTheSessionsVariables(@TempDir Path jobDir) throws IOException {
+        SandboxConfiguration configuration = jobSession();
+        configuration.setJobSessionEnv(List.of("TOOL_STATE={session}/state"));
+        assertNull(new ProcessSandbox(configuration, true, true).prepareSessionCleanup(jobDir.toFile(), Map.of(), false));
+
+        configuration.setJobSessionSetup(" /opt/tool/session setup /opt/tool/state ");
+        configuration.setJobSessionCleanup("/opt/tool/session cleanup");
+        ProcessSandbox sandbox = new ProcessSandbox(configuration, true, true);
+        assertEquals(List.of("/opt/tool/session", "setup", "/opt/tool/state"), sandbox.sessionSetup());
+
+        ProcessSandbox.Launch launch = sandbox.prepareSessionCleanup(jobDir.toFile(), Map.of("A", "b"), true);
+        List<String> argv = launch.argv();
+        assertEquals(List.of("--", "/opt/tool/session", "cleanup"), argv.subList(argv.size() - 3, argv.size()));
+        assertFalse(argv.contains("--session"), argv.toString());
+        assertTrue(indexOfFlag(argv, "--net", "none") > 0, argv.toString());
+        assertTrue(indexOfFlag(argv, "--rw", jobDir.toString()) > 0, argv.toString());
+        assertEquals(jobDir.resolve("session-resolver/state").toString(), launch.env().get("TOOL_STATE"));
+        assertEquals("b", launch.env().get("A"));
+    }
+
+    @Test
+    public void sessionVariableWithoutANameIsRefused() {
+        SandboxConfiguration configuration = jobSession();
+        configuration.setJobSessionEnv(List.of("TOOL_STATE"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(configuration, true, true));
     }
 
     @Test

@@ -25,8 +25,8 @@ import org.slf4j.LoggerFactory;
 /**
  * One {@code extender-sandbox --session} process: a supervisor inside the sandbox of a job
  * that starts the job's commands on request, so they and whatever they leave running for each
- * other (a wineserver) share one Landlock domain. Requests and results travel as frames over
- * the launcher's stdin and stdout; the format is described in {@code extender-sandbox.c}.
+ * other share one Landlock domain. Requests and results travel as frames over the launcher's
+ * stdin and stdout; the format is described in {@code extender-sandbox.c}.
  *
  * The supervisor runs beside the build it supervises, so what it sends is checked like any
  * other input from a build: a frame that does not make sense ends the session.
