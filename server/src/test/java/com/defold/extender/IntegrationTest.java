@@ -315,7 +315,7 @@ public class IntegrationTest {
   // Bob and the editor always send a base variant, and the engine relies on it: since 1.14.1
   // the Windows libraries needed by the recorder are listed only in the debug variant
   private static List<ExtenderResource> withBaseVariant(List<ExtenderResource> sourceFiles) {
-    if (sourceFiles.stream().anyMatch(resource -> resource.getPath().endsWith("_app/app.manifest"))) {
+    if (sourceFiles.stream().anyMatch(resource -> Path.of(resource.getPath()).endsWith("_app/app.manifest"))) {
       return sourceFiles;
     }
     List<ExtenderResource> result = new ArrayList<>(sourceFiles);
