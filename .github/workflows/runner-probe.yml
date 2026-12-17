@@ -21,7 +21,7 @@ env:
 jobs:
   docker:
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    timeout-minutes: 40
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
@@ -63,20 +63,23 @@ jobs:
           check() {
             local name=$1 rc=0
             shift
-            timeout 180 "$@" || rc=$?
+            docker rm -f probe >/dev/null 2>&1 || true
+            timeout -k 10 120 docker run --rm --init --name probe "$@" || rc=$?
+            docker rm -f probe >/dev/null 2>&1 || true
             echo "[$LABEL] $name: rc=$rc" | tee -a "$GITHUB_STEP_SUMMARY"
             [ $rc -eq 0 ] || failed=1
           }
           failed=0
-          check 'i386 name resolution' docker run --rm i386/debian:bookworm getent hosts github.com
-          check '64-bit wine' docker run --rm -e WINEDEBUG=err+all --user extender wine-probe \
-            xvfb-run -a wine 'C:\windows\system32\cmd.exe' /c ver
-          check '32-bit wine' docker run --rm -e WINEDEBUG=err+all --user extender wine-probe \
-            xvfb-run -a wine 'C:\windows\syswow64\cmd.exe' /c ver
+          check 'i386 name resolution' i386/debian:bookworm getent hosts github.com
+          check '64-bit wine' -e WINEDEBUG=err+all --user extender wine-probe \
+            wine 'C:\windows\system32\cmd.exe' /c ver
+          check '32-bit wine' -e WINEDEBUG=err+all --user extender wine-probe \
+            wine 'C:\windows\syswow64\cmd.exe' /c ver
           exit $failed
           EOF
       - name: Wine on the Docker of the runner
         continue-on-error: true
+        timeout-minutes: 8
         env:
           LABEL: runner Docker
         run: bash "$RUNNER_TEMP/probe.sh"
@@ -98,6 +101,7 @@ jobs:
           docker rm -f web
           df -h /
       - name: Wine on the new Docker
+        timeout-minutes: 8
         env:
           LABEL: Docker 29.9.3
         run: bash "$RUNNER_TEMP/probe.sh"
