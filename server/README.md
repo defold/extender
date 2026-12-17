@@ -49,14 +49,14 @@ NO_ARM64=1 DM_PACKAGES_URL=<url_to_packages> ./server/build-docker.sh
 ```
 
 ### Ubuntu versions and Linux builders
-The images are based on Ubuntu 24.04, except for the Linux builder of the engines released so far:
+The images are based on Ubuntu 24.04, except for the Visual Studio 2022 builder (`Dockerfile.winsdk.2022_144435207-env`), which stays on the last 22.04 images, and the Linux builder of the engines released so far:
 
 | Dockerfile | Image | Ubuntu | Key in `platform.sdks.json` |
 | --- | --- | --- | --- |
 | `Dockerfile.linux-env` | `extender-linux-env` | 22.04 | `["linux", "latest"]`, `["linux-arm64", "latest"]` |
 | `Dockerfile.linux.ubuntu2404-env` | `extender-linux-ubuntu2404-env` | 24.04 | `["linux", "ubuntu2404"]`, `["linux-arm64", "ubuntu2404"]` |
 
-`extender-linux-env` stays on `extender-base-env:1.10.0`, the last Ubuntu 22.04 base image, and `build-docker.sh` does not rebuild it: binaries linked on 24.04 can require a newer glibc than the 22.04 one. An engine moves to the new builder by changing its `platform.sdks.json`; the router needs the matching keys in `extender.remote-builder.platforms` first, because it falls back to `linux-latest` without them.
+`extender-linux-env` stays on `extender-base-env:1.10.0`, the last Ubuntu 22.04 base image, and `build-docker.sh` does not rebuild it: binaries linked on 24.04 can require a newer glibc than the 22.04 one. To run the `linux` profile with locally built images, pull it first: `docker pull europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-env:latest`. An engine moves to the new builder by changing its `platform.sdks.json`; the router needs the matching keys in `extender.remote-builder.platforms` first, because it falls back to `linux-latest` without them.
 
 To run the Linux integration tests on the 24.04 image before such an engine exists:
 ```sh
@@ -64,7 +64,7 @@ EXTENDER_TEST_LINUX_IMAGE=europe-west1-docker.pkg.dev/extender-426409/extender-p
     ./gradlew server:test --tests '*IntegrationTest*' -PtargetPlatforms=x86_64-linux
 ```
 
-The images have no zig. The server has to know that (an unset `ZIG_PATH` used to fail every build), so update the Extender jar before the images.
+The Ubuntu 24.04 images have no zig. The server has to know that (an unset `ZIG_PATH` used to fail every build), so update the Extender jar before the images.
 
 ## How to add new Docker image with new environment
 1. Place new Dockerfile in `server/docker` folder. Docker file should have name in format `Dockerfile.<platform>[.<version>]-env` (version can be optional if Dockerfile contains some common stuff for other images).
@@ -173,7 +173,7 @@ no-ops in CI, so they do not change what CI runs.
   (their toolchains are x86_64-only), so they always run emulated.
 
 * `-PtargetPlatforms=<list>` — build only these targets, and boot only the builders they need.
-  Values: `x86_64-linux`, `armv7-android`, `arm64-android`, `x86_64-android`, `js-web`, `wasm-web`, `x86_64-win32`.
+  Values: `x86_64-linux`, `armv7-android`, `arm64-android`, `x86_64-android`, `wasm-web`, `x86_64-win32`.
 * `-PdefoldVersions=<list>` — which Defold SDK versions to test. `latest`, `ci` (first + last, what
   CI uses), `all`, or a comma list like `1.14.2,1.13.2`.
 * `-PreuseStack=true` — leave the docker stack running after the tests and reuse it next time. The

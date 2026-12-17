@@ -235,7 +235,7 @@ services:
     # They are purely additive - "test" still selects all of these services.
     #   test-linux   -> x86_64-linux
     #   test-android -> armv7-android, arm64-android, x86_64-android
-    #   test-web     -> js-web, wasm-web
+    #   test-web     -> wasm-web
     #   test-windows -> x86_64-win32
     # Both android builders, and all three winsdk builders, stay grouped together: which one
     # serves a request is decided by that Defold version's platform.sdks.json, not by the test.
