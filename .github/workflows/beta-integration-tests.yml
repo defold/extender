@@ -56,18 +56,12 @@ jobs:
     # fails fast on a compile error, before we spend minutes pulling images.
     - name: Build jars
       run: ./gradlew server:bootJar :manifestmergetool:mainJar
-    # the runner ships Docker 29.4.2: its seccomp profile refuses socketcall, which 32-bit wine needs,
-    # and its containerd image store keeps a compressed copy of every layer, too much for the builder images
+    # wine fails on the Docker 29.4.2 of the runner, its seccomp profile refuses socketcall:
+    # https://github.com/actions/runner-images/issues/14790
     - name: Set up Docker
       uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
       with:
         version: v29.9.3
-        daemon-config: |
-          {
-            "features": {
-              "containerd-snapshotter": false
-            }
-          }
     - name: Login to Google Artifact registry (Docker)
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
       with:
