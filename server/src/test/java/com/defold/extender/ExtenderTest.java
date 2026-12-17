@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
@@ -148,6 +149,7 @@ public class ExtenderTest {
     @ParameterizedTest
     @ValueSource(strings = {"ZIG_PATH_0_11", "ZIG_PATH"})
     public void testZigEnvironmentIsOptional(String zigVariable, @TempDir File jobDir) throws Exception {
+        assumeTrue(System.getenv(zigVariable) == null, "the environment of the process reaches the templates");
         String buildYaml = Files.readString(new File("test-data/sdk/a/defoldsdk/extender/build.yml").toPath())
                 .replace("'{{env.ZIG_PATH_0_11}}'", "'{{env." + zigVariable + "}}'");
         File sdk = new File(jobDir, "sdk");
