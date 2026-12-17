@@ -51,7 +51,8 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/i686-linux-android" && \
   # legacy SDK tools (unused, ships vulnerable jars)
   rm -rf "${ANDROID_HOME}/tools" && \
-  # the NDK python (3.9, vulnerable) only serves lldb; nothing in the NDK links to libclang
+  # the NDK python (3.9, vulnerable) serves only lldb and NDK scripts the builds do not run;
+  # nothing in the NDK links to libclang
   rm -rf "${ANDROID_NDK_PATH}"/toolchains/llvm/prebuilt/linux-x86_64/{python3,lib/python3.9,lib64/python3,bin/lldb*,lib64/liblldb*,lib64/libclang.so*,lib64/libclang-cpp.so*} && \
   # fix permissions
   chmod +r -R "${ANDROID_ROOT}" && \
