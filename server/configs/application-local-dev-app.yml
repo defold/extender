@@ -29,9 +29,9 @@ extender:
             linux-ubuntu2404:
                 url: http://linux-ubuntu2404:9000
                 instanceId: linux-ubuntu2404
-            linux_arm64-ubuntu2404:
-                url: http://linux_arm64-ubuntu2404:9000
-                instanceId: linux_arm64-ubuntu2404
+            linux-arm64-ubuntu2404:
+                url: http://linux-arm64-ubuntu2404:9000
+                instanceId: linux-arm64-ubuntu2404
             nssdk-2143:
                 url: http://nssdk-2143:9000
                 instanceId: nssdk-2143

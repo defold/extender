@@ -76,13 +76,13 @@ services:
             default:
                 aliases:
                     - linux-ubuntu2404
-    linux_arm64_ubuntu2404-dev:
+    linux-arm64_ubuntu2404-dev:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-ubuntu2404-env:latest
         extends:
             file: common-services.yml
             service: remote_builder
         environment:
-            - INSTANCE_ID=linux_arm64-ubuntu2404-local
+            - INSTANCE_ID=linux-arm64-ubuntu2404-local
         profiles:
             - all
             - linux
@@ -90,7 +90,7 @@ services:
         networks:
             default:
                 aliases:
-                    - linux_arm64-ubuntu2404
+                    - linux-arm64-ubuntu2404
     android_ndk25_sdk36-dev:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-ndk25_sdk36-env:latest
         extends:
