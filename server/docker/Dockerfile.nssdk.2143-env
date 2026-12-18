@@ -1,6 +1,6 @@
 ARG PLATFORMSDK_DIR=/opt/platformsdk
 ARG NINTENDO_SDK_VERSION=21.4.3
-# SHA-256 of the archives in DM_PACKAGES_URL
+# SHA-256 of the archive in DM_PACKAGES_URL
 ARG SWITCH_SDK_SHA256=3b70d227dc30f81ac853f299dbfd2a1e995ba32a7b50a63e05ea7712840bc452
 ARG NINTENDO_SDK_ROOT=${PLATFORMSDK_DIR}/nx-${NINTENDO_SDK_VERSION}
 
@@ -14,7 +14,7 @@ ARG SWITCH_SDK_FILENAME=nx64-sdk-${NINTENDO_SDK_VERSION}.tar.gz
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
-   mkdir -p "${NINTENDO_SDK_ROOT}" && \
+  mkdir -p "${NINTENDO_SDK_ROOT}" && \
   wget -q -O /tmp/nx.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/${SWITCH_SDK_FILENAME}" && \
   echo "${SWITCH_SDK_SHA256}  /tmp/nx.tar.gz" | sha256sum -c - && \
   tar xzf /tmp/nx.tar.gz -C "${NINTENDO_SDK_ROOT}" && \
