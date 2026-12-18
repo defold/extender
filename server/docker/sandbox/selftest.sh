@@ -351,7 +351,28 @@ else
     fail "session: SIGTERM to the launcher: $(cat "$tmp/term.out")"
 fi
 
-# 23. requests that are not frames end the session; a session takes no command line
+# 23. the output pipe of a finished command is kept however many more are held after it
+if (ulimit -n 4096) 2>/dev/null; then
+    {
+        echo "spawn 1 (trap '' PIPE; while [ ! -e '$tmp/late-go' ]; do sleep 0.1; done; if echo late 2>/dev/null; then r=written; else r=EPIPE; fi; echo \$r > '$tmp/late') &"
+        echo "wait 1"
+        i=2
+        while [ "$i" -le 1101 ]; do echo "spawn $i (sleep 300 &)"; echo "wait $i"; i=$((i + 1)); done
+        echo "spawn 2000 touch '$tmp/late-go'"
+        echo "wait 2000"
+        echo "sleep 1000"
+    } > "$tmp/held.script"
+    (ulimit -n 4096; session < "$tmp/held.script") > /dev/null
+    if [ "$(cat "$tmp/late" 2>/dev/null)" = written ]; then
+        pass "session: a held output pipe stays open behind 1100 more"
+    else
+        fail "session: what the first command left could not write after 1100 more: $(cat "$tmp/late" 2>/dev/null)"
+    fi
+else
+    echo "SKIP session: held output pipes (cannot raise the open file limit)"
+fi
+
+# 24. requests that are not frames end the session; a session takes no command line
 # shellcheck disable=SC2086
 printf 'not a frame' | "$SB" --session $RO --rw "$tmp" $DEV --strict >/dev/null 2>&1; rc=$?
 if [ "$rc" -eq 65 ]; then pass "session: malformed request refused"; else fail "session: malformed request gave exit $rc"; fi

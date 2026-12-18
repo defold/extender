@@ -21,7 +21,7 @@ public class ProcessExecutor implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(ProcessExecutor.class);
     private static final long FORCE_KILL_DELAY_SECONDS = 5;
     private static final long SESSION_CLEANUP_TIMEOUT_SECONDS = 30;
-    private static final ScheduledThreadPoolExecutor WATCHDOG = newWatchdog();
+    static final ScheduledThreadPoolExecutor WATCHDOG = newWatchdog();
 
     /**
      * A cancelled watchdog holds its {@link Process} until its original deadline unless the
@@ -49,6 +49,8 @@ public class ProcessExecutor implements AutoCloseable {
     private volatile Long commandTimeoutMillis;
     private File cwd = null;
     private boolean jobSessions = false;
+    /** Set by {@link #close()}: a command that arrives later must not open a session nobody ends. */
+    private volatile boolean closed = false;
     /** The open session of each kind of command; [0] toolchain, [1] dependency resolvers. */
     private final SessionSlot[] sessionSlots = {new SessionSlot(), new SessionSlot()};
 
@@ -97,12 +99,12 @@ public class ProcessExecutor implements AutoCloseable {
         int commandId = commandCounter.incrementAndGet();
         long startTime = System.currentTimeMillis();
         SandboxPolicy effectivePolicy = policy != null ? policy : this.policy;
-        RunningCommand running = jobSessions
-                ? startInSession(args, effectivePolicy, commandId)
-                : startProcess(args, effectivePolicy, commandId);
-
         Long override = this.commandTimeoutMillis;
         long timeout = override != null ? override : sandbox.commandTimeoutMillis(effectivePolicy);
+        RunningCommand running = jobSessions
+                ? startInSession(args, effectivePolicy, commandId, timeout)
+                : startProcess(args, effectivePolicy, commandId);
+
         AtomicBoolean timedOut = new AtomicBoolean(false);
         ScheduledFuture<?> watchdog = null;
         if (timeout > 0) {
@@ -116,6 +118,7 @@ public class ProcessExecutor implements AutoCloseable {
         StringBuilder commandOutput = new StringBuilder();
         long discardedOutputLength = 0;
         int exitValue;
+        boolean finished = false;
         try {
             byte[] buf = new byte[16 * 1024];
             InputStream is = running.output();
@@ -145,9 +148,13 @@ public class ProcessExecutor implements AutoCloseable {
                 // the session had to be ended to stop the command
                 exitValue = -1;
             }
+            finished = true;
         } finally {
             if (watchdog != null) {
                 watchdog.cancel(false);
+            }
+            if (!finished) {
+                running.abandon();
             }
         }
 
@@ -196,6 +203,10 @@ public class ProcessExecutor implements AutoCloseable {
 
         /** Stops a command that overran its timeout. */
         void terminate();
+
+        /** Its caller stopped reading the output before the end. */
+        default void abandon() {
+        }
     }
 
     private RunningCommand startProcess(List<String> args, SandboxPolicy effectivePolicy, int commandId) throws IOException {
@@ -255,13 +266,17 @@ public class ProcessExecutor implements AutoCloseable {
      * or when the command's sandbox grants differ from those the open one was started with (a
      * policy widened between two build steps).
      */
-    private RunningCommand startInSession(List<String> args, SandboxPolicy effectivePolicy, int commandId) throws IOException {
+    private RunningCommand startInSession(List<String> args, SandboxPolicy effectivePolicy, int commandId, long timeout)
+            throws IOException {
         SandboxSession.Command command;
         SandboxSession owner;
         try {
             ProcessSandbox.SessionLaunch launch = sandbox.prepareSession(args, cwd, env, effectivePolicy);
             SessionSlot slot = sessionSlots[effectivePolicy.isResolver() ? 1 : 0];
             synchronized (slot) {
+                if (closed) {
+                    throw new IOException("the job's sandbox sessions are closed");
+                }
                 if (slot.session != null && !(slot.session.isAlive() && launch.sessionArgv().equals(slot.argv))) {
                     if (slot.session.isAlive() && slot.session.activeCommands() > 0) {
                         throw new IOException("its sandbox grants differ from those of the commands still running "
@@ -277,12 +292,12 @@ public class ProcessExecutor implements AutoCloseable {
                     SandboxSession opened = SandboxSession.open(launch.sessionArgv(), cwd, launch.env());
                     if (!slot.setUp) {
                         try {
-                            setUpSession(opened, launch, effectivePolicy);
+                            setUpSession(opened, launch, timeout);
                         } catch (IOException e) {
                             opened.close();
                             slot.setupFailure = e.getMessage();
                             throw e;
-                        } catch (RuntimeException e) {
+                        } catch (RuntimeException | Error e) {
                             opened.close();
                             throw e;
                         }
@@ -294,7 +309,12 @@ public class ProcessExecutor implements AutoCloseable {
                 owner = slot.session;
             }
             debugCommand(commandId, args, launch.sessionArgv());
-            command = owner.start(args, cwd, launch.env(), launch.limits());
+            command = owner.start(args, cwd, launch.env(), launch.limits(), timeout);
+        } catch (CommandTimeoutException e) {
+            String header = String.format("Command timed out after %d ms: %s\n", timeout,
+                LogTruncator.truncate(String.join(" ", args), MAX_FAILURE_COMMAND_LENGTH));
+            putLog(header);
+            throw new CommandTimeoutException(header + e.getMessage());
         } catch (IOException e) {
             throw new ProcessLaunchException("Cannot start " + String.join(" ", args) + ": " + e.getMessage(), e);
         }
@@ -307,6 +327,11 @@ public class ProcessExecutor implements AutoCloseable {
             @Override
             public int waitFor() throws IOException, InterruptedException {
                 return command.waitFor();
+            }
+
+            @Override
+            public void abandon() {
+                command.abandon();
             }
 
             @Override
@@ -332,21 +357,23 @@ public class ProcessExecutor implements AutoCloseable {
      * Runs the image's setup command in a session just opened, as a command of the job: same
      * environment, limits and timeout. The commands waiting for the session wait for it too.
      */
-    private void setUpSession(SandboxSession session, ProcessSandbox.SessionLaunch launch, SandboxPolicy effectivePolicy)
-            throws IOException {
+    private void setUpSession(SandboxSession session, ProcessSandbox.SessionLaunch launch, long timeout) throws IOException {
         List<String> setup = sandbox.sessionSetup();
         if (setup.isEmpty()) {
             return;
         }
-        SandboxSession.Command command = session.start(setup, cwd, launch.env(), launch.limits());
-        Long override = this.commandTimeoutMillis;
-        long timeout = override != null ? override : sandbox.commandTimeoutMillis(effectivePolicy);
+        String description = "the setup of the job's sandbox session (" + String.join(" ", setup) + ")";
+        SandboxSession.Command command;
+        try {
+            command = session.start(setup, cwd, launch.env(), launch.limits(), timeout);
+        } catch (CommandTimeoutException e) {
+            throw new IOException(description + " timed out after " + timeout + " ms", e);
+        }
         AtomicBoolean timedOut = new AtomicBoolean(false);
         ScheduledFuture<?> watchdog = timeout <= 0 ? null : WATCHDOG.schedule(() -> {
             timedOut.set(true);
             session.abort();
         }, timeout, TimeUnit.MILLISECONDS);
-        String description = "the setup of the job's sandbox session (" + String.join(" ", setup) + ")";
         StringBuilder commandOutput = new StringBuilder();
         int exitValue;
         try {
@@ -381,6 +408,8 @@ public class ProcessExecutor implements AutoCloseable {
      * sessions are over, so nothing of the job runs beside it.
      */
     private void cleanUpSessions() {
+        // an interrupted caller still cleans up, and the cleanup is still ended when it hangs
+        boolean interrupted = Thread.interrupted();
         for (int kind = 0; kind < sessionSlots.length; kind++) {
             SessionSlot slot = sessionSlots[kind];
             synchronized (slot) {
@@ -392,7 +421,7 @@ public class ProcessExecutor implements AutoCloseable {
             try {
                 ProcessSandbox.Launch launch = sandbox.prepareSessionCleanup(cwd, env, kind == 1);
                 if (launch == null) {
-                    return;
+                    break;
                 }
                 ProcessBuilder pb = new ProcessBuilder(launch.argv());
                 pb.directory(cwd);
@@ -402,7 +431,9 @@ public class ProcessExecutor implements AutoCloseable {
                 pb.environment().putAll(launch.env());
                 Process p = pb.start();
                 p.getOutputStream().close();
-                if (!p.waitFor(SESSION_CLEANUP_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                interrupted |= SandboxSession.uninterruptibly(SESSION_CLEANUP_TIMEOUT_SECONDS,
+                        nanos -> p.waitFor(nanos, TimeUnit.NANOSECONDS));
+                if (p.isAlive()) {
                     terminate(p);
                     LOGGER.warn("Sandbox session cleanup of {} did not finish in {} s", cwd, SESSION_CLEANUP_TIMEOUT_SECONDS);
                 } else if (p.exitValue() != 0) {
@@ -410,10 +441,10 @@ public class ProcessExecutor implements AutoCloseable {
                 }
             } catch (IOException | RuntimeException e) {
                 LOGGER.warn("Sandbox session cleanup of {} failed: {}", cwd, e.toString());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
             }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -449,6 +480,7 @@ public class ProcessExecutor implements AutoCloseable {
         if (!jobSessions) {
             return;
         }
+        closed = true;
         for (SessionSlot slot : sessionSlots) {
             synchronized (slot) {
                 if (slot.session != null) {

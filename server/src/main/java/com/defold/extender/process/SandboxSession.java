@@ -15,8 +15,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
@@ -40,6 +42,8 @@ final class SandboxSession implements AutoCloseable {
     private static final int OUTPUT_QUEUE_CHUNKS = 256;
     private static final long READY_TIMEOUT_SECONDS = 60;
     private static final long CLOSE_TIMEOUT_SECONDS = 30;
+    private static final long FORCE_KILL_DELAY_SECONDS = 5;
+    private static final long OUTPUT_POLL_MILLIS = 100;
     private static final byte[] END_OF_OUTPUT = new byte[0];
 
     /** RLIMIT values for one command; 0 = unlimited. */
@@ -93,6 +97,7 @@ final class SandboxSession implements AutoCloseable {
         private final int id;
         private final LinkedBlockingQueue<byte[]> chunks = new LinkedBlockingQueue<>(OUTPUT_QUEUE_CHUNKS);
         private final CompletableFuture<Integer> exit = new CompletableFuture<>();
+        private volatile boolean abandoned = false;
         private final InputStream output = new InputStream() {
             private byte[] current = null;
             private int position = 0;
@@ -169,25 +174,59 @@ final class SandboxSession implements AutoCloseable {
             }).start();
         }
 
-        private void deliver(byte[] chunk) throws InterruptedException {
-            chunks.put(chunk);
+        /**
+         * To be called when nobody will read {@link #output()} to its end: what is queued and
+         * what still comes is dropped, so the one frame reader is not held for the commands
+         * running beside this one.
+         */
+        void abandon() {
+            abandoned = true;
+            end();
         }
 
-        private void finish(int status) throws InterruptedException {
+        /**
+         * Waits for the command's reader, which holds every other command of the session
+         * back, so not for one that left and not once the session is being ended.
+         */
+        private void deliver(byte[] chunk) throws InterruptedException, IOException {
+            while (!abandoned && !chunks.offer(chunk, OUTPUT_POLL_MILLIS, TimeUnit.MILLISECONDS)) {
+                if (aborted) {
+                    throw new IOException("ended while the output of command " + id + " was not read");
+                }
+            }
+        }
+
+        private void finish(int status) throws InterruptedException, IOException {
             exit.complete(status);
-            chunks.put(END_OF_OUTPUT);
+            try {
+                deliver(END_OF_OUTPUT);
+            } catch (InterruptedException | IOException e) {
+                // it is out of the session's map already, so nothing else ends its output
+                end();
+                throw e;
+            }
         }
 
         /** The session is over: nothing more will come, and the frame reader must not wait. */
         private void fail(Throwable failure) {
             exit.completeExceptionally(failure);
+            end();
+        }
+
+        private void end() {
             while (!chunks.offer(END_OF_OUTPUT)) {
                 chunks.poll();
             }
         }
     }
 
-    Command start(List<String> argv, File cwd, Map<String, String> env, Limits limits) throws IOException {
+    /**
+     * @param timeoutMillis how long the supervisor may take to accept the request, 0 for no
+     *                      limit; one the build has stopped never reads it, and the session
+     *                      is ended then
+     */
+    Command start(List<String> argv, File cwd, Map<String, String> env, Limits limits, long timeoutMillis)
+            throws IOException {
         if (argv.isEmpty()) {
             throw new IOException("Cannot start an empty command");
         }
@@ -218,11 +257,25 @@ final class SandboxSession implements AutoCloseable {
             commands.remove(command.id);
             throw new IOException("Sandbox session ended: " + describeEnd());
         }
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        ScheduledFuture<?> deadline = timeoutMillis <= 0 ? null : ProcessExecutor.WATCHDOG.schedule(() -> {
+            timedOut.set(true);
+            abort();
+            ProcessExecutor.WATCHDOG.schedule(this::abortForcibly, FORCE_KILL_DELAY_SECONDS, TimeUnit.SECONDS);
+        }, timeoutMillis, TimeUnit.MILLISECONDS);
         try {
             send('S', command.id, request);
         } catch (IOException e) {
             commands.remove(command.id);
+            if (timedOut.get()) {
+                throw new CommandTimeoutException("The job's sandbox session did not take the command in "
+                        + timeoutMillis + " ms");
+            }
             throw new IOException("Sandbox session ended: " + describeEnd(), e);
+        } finally {
+            if (deadline != null) {
+                deadline.cancel(false);
+            }
         }
         return command;
     }
@@ -261,25 +314,48 @@ final class SandboxSession implements AutoCloseable {
     @Override
     public void close() {
         abort();
-        try {
-            if (!process.waitFor(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                abortForcibly();
-                process.waitFor(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            }
-            frameReader.join(TimeUnit.SECONDS.toMillis(5));
-            if (frameReader.isAlive()) {
-                // held by a command whose output nobody reads any more
-                frameReader.interrupt();
-                frameReader.join(TimeUnit.SECONDS.toMillis(5));
-            }
-        } catch (InterruptedException e) {
-            process.destroyForcibly();
+        // an interrupted caller waits all the same: a launcher killed in the middle of its
+        // teardown leaves the job's processes behind
+        boolean interrupted = Thread.interrupted();
+        interrupted |= uninterruptibly(CLOSE_TIMEOUT_SECONDS, nanos -> process.waitFor(nanos, TimeUnit.NANOSECONDS));
+        if (process.isAlive()) {
+            abortForcibly();
+            interrupted |= uninterruptibly(CLOSE_TIMEOUT_SECONDS, nanos -> process.waitFor(nanos, TimeUnit.NANOSECONDS));
+        }
+        interrupted |= uninterruptibly(5, nanos -> TimeUnit.NANOSECONDS.timedJoin(frameReader, nanos));
+        if (frameReader.isAlive()) {
+            frameReader.interrupt();
+            interrupted |= uninterruptibly(5, nanos -> TimeUnit.NANOSECONDS.timedJoin(frameReader, nanos));
+        }
+        if (interrupted) {
             Thread.currentThread().interrupt();
         }
         try {
             requests.close();
         } catch (IOException e) {
             // the launcher is gone
+        }
+    }
+
+    interface TimedWait {
+        void await(long nanos) throws InterruptedException;
+    }
+
+    /** Waits the whole time through interrupts; true when there was one, for the caller to restore. */
+    static boolean uninterruptibly(long seconds, TimedWait wait) {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        boolean interrupted = false;
+        for (;;) {
+            long left = end - System.nanoTime();
+            if (left <= 0) {
+                return interrupted;
+            }
+            try {
+                wait.await(left);
+                return interrupted;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
         }
     }
 
@@ -333,8 +409,9 @@ final class SandboxSession implements AutoCloseable {
                         }
                     }
                     case 'X' -> {
-                        Command command = commands.remove(id);
-                        if (command == null || payload.length != 4) {
+                        // a command taken out of the map here is told nothing more by the end of the session
+                        Command command = payload.length == 4 ? commands.remove(id) : null;
+                        if (command == null) {
                             throw new IOException("malformed exit frame for command " + id);
                         }
                         int status = ((payload[0] & 0xff) << 24) | ((payload[1] & 0xff) << 16)
@@ -344,7 +421,7 @@ final class SandboxSession implements AutoCloseable {
                     default -> throw new IOException("unknown frame type " + type);
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             failure = e;
             if (!aborted) {
                 // destroying the launcher closes this stream under the reader

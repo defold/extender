@@ -16,6 +16,9 @@ entries() {
     done
 }
 
+# entries prints nothing for a directory whose names it may not read
+listable() { [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ]; }
+
 # The registry and the user profile are copied, since wine writes both; the rest of drive_c
 # (the Windows directory, a few hundred megabytes of DLLs) is linked to the image's prefix,
 # which a job can only read. --copy copies all of it.
@@ -30,12 +33,24 @@ setup() {
         /*) ;;
         *) echo "template prefix must be an absolute path: $template" >&2; exit 64 ;;
     esac
-    # wine would build a prefix from scratch in an empty one
-    if [ ! -d "$template" ] || [ -z "$(entries "$template")" ]; then
+    # wine would build a prefix from scratch in an empty one, and the same for its drive_c
+    if ! listable "$template" || [ -z "$(entries "$template")" ]; then
         echo "no template prefix at $template" >&2
         exit 66
     fi
+    if $link && [ -d "$template/drive_c" ] && [ ! -L "$template/drive_c" ]; then
+        if ! listable "$template/drive_c" || [ -z "$(entries "$template/drive_c")" ]; then
+            echo "no drive_c to link in $template" >&2
+            exit 66
+        fi
+    fi
 
+    # the session directory is the build's to replace, also by a link to where only this
+    # session may write
+    if [ -L "${WINEPREFIX%/*}" ]; then
+        echo "${WINEPREFIX%/*} is a link" >&2
+        exit 73
+    fi
     # fails when it exists: nothing a build left at that name is written through
     mkdir "$WINEPREFIX"
     entries "$template" | while IFS= read -r name; do
@@ -57,8 +72,10 @@ setup() {
 
 # The server keeps its socket and lock in /tmp/.wine-<uid>/server-<device>-<inode of the prefix>.
 # It is killed with the session, so it never removes them itself, and there is one per session.
+# A build can leave a link at the prefix's name or at the session directory's, and the server
+# of the prefix it names belongs to another session.
 cleanup() {
-    if [ -L "$WINEPREFIX" ] || [ ! -d "$WINEPREFIX" ]; then
+    if [ -L "${WINEPREFIX%/*}" ] || [ -L "$WINEPREFIX" ] || [ ! -d "$WINEPREFIX" ]; then
         return 0
     fi
     # shellcheck disable=SC2046

@@ -702,7 +702,6 @@ static void reap_everything(void) {
  */
 #define SESSION_MAX_FRAME (8U << 20)
 #define SESSION_CHUNK 65536
-#define SESSION_MAX_LINGERING 1024
 
 struct session_cmd {
     uint32_t id;
@@ -717,8 +716,9 @@ struct session {
     size_t count;
     size_t capacity;
     /* output pipes of finished commands that something still holds open */
-    int lingering[SESSION_MAX_LINGERING];
+    int *lingering;
     size_t lingering_count;
+    size_t lingering_capacity;
 };
 
 static int sigchld_pipe[2] = {-1, -1};
@@ -978,11 +978,17 @@ static void session_request(struct session *s, uint8_t *frame, uint32_t len) {
     }
 }
 
+/* Never closed while its holder lives; a job that runs out of descriptors this way cannot
+ * start its next command, which fails alone. */
 static void session_linger(struct session *s, int fd) {
-    if (s->lingering_count == SESSION_MAX_LINGERING) {
-        close(s->lingering[0]);
-        memmove(s->lingering, s->lingering + 1, (SESSION_MAX_LINGERING - 1) * sizeof(s->lingering[0]));
-        s->lingering_count--;
+    if (s->lingering_count == s->lingering_capacity) {
+        size_t capacity = s->lingering_capacity == 0 ? 64 : s->lingering_capacity * 2;
+        int *lingering = realloc(s->lingering, capacity * sizeof(*lingering));
+        if (lingering == NULL) {
+            session_die("out of memory");
+        }
+        s->lingering = lingering;
+        s->lingering_capacity = capacity;
     }
     s->lingering[s->lingering_count++] = fd;
 }

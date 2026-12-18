@@ -238,14 +238,25 @@ public final class ProcessSandbox {
 
     /**
      * Toolchain commands and dependency resolvers run in sessions of their own, so each kind
-     * has its directory. Inside the job directory, so covered by its grant.
+     * has its directory. Inside the job directory, so covered by its grant; a link a command
+     * of the other kind left at its name is refused. A build can still put one there later,
+     * which is for the image's commands to check.
      */
     private void putSessionEnv(Map<String, String> env, JobDir job, boolean resolver) throws IOException {
         if (sessionEnv.isEmpty()) {
             return;
         }
         Path directory = job.path().resolve(resolver ? "session-resolver" : "session");
-        Files.createDirectories(directory);
+        if (!Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.createDirectory(directory);
+            } catch (java.nio.file.FileAlreadyExistsException e) {
+                // or a command started beside this one has just made it
+                if (!Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("The job's session directory " + directory + " is not a directory", e);
+                }
+            }
+        }
         sessionEnv.forEach((name, value) -> env.put(name, value.replace("{session}", directory.toString())));
     }
 

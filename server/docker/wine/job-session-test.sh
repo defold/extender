@@ -4,7 +4,7 @@ set -eu
 
 script=${1:-$(dirname "$0")/job-session.sh}
 work=$(mktemp -d)
-trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+trap 'chmod -R u+rwx "$work"; rm -rf "$work"' EXIT
 failed=0
 
 check() {
@@ -67,6 +67,24 @@ mkdir "$work/image/empty"
 check "an empty template is refused" fails sh "$script" setup "$work/image/empty"
 check "and no prefix is left for wine to fill" test ! -e "$WINEPREFIX"
 check "an unknown verb is refused" fails sh "$script" provision "$template"
+mkdir -p "$work/image/hollow/drive_c"
+echo registry > "$work/image/hollow/system.reg"
+check "a template with an empty drive_c is refused" fails sh "$script" setup "$work/image/hollow"
+check "and no prefix is left for wine to fill" test ! -e "$WINEPREFIX"
+if [ "$(id -u)" != 0 ]; then
+    mkdir -p "$work/image/closed/drive_c/windows"
+    echo registry > "$work/image/closed/system.reg"
+    chmod 311 "$work/image/closed/drive_c"
+    check "a drive_c that cannot be listed is refused" fails sh "$script" setup "$work/image/closed"
+    check "and no prefix is left for wine to fill" test ! -e "$WINEPREFIX"
+else
+    echo "skip the unreadable drive_c: root reads everything"
+fi
+mkdir -p "$work/job2" "$work/only-this-session"
+ln -s "$work/only-this-session" "$work/job2/session"
+WINEPREFIX=$work/job2/session/wineprefix
+check "a session directory replaced by a link is refused" fails sh "$script" setup "$template"
+check "nothing is made where that link points" test -z "$(ls -A "$work/only-this-session")"
 
 WINEPREFIX=$work/job/session/copied
 sh "$script" setup --copy "$template"
@@ -111,6 +129,12 @@ if stat -c '%d %i' "$work" >/dev/null 2>&1; then
     check "a prefix replaced by a link is left alone" test -d "$server"
     WINEPREFIX=$work/job/session/missing
     check "a missing prefix is not an error" sh "$script" cleanup
+
+    rm "$work/job2/session"
+    ln -s "$work/job/session" "$work/job2/session"
+    WINEPREFIX=$work/job2/session/wineprefix
+    sh "$script" cleanup
+    check "a session directory replaced by a link to another session's is left alone" test -d "$server"
 
     rm -rf "$server" "$other"
     if $created_root; then

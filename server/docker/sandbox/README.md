@@ -67,7 +67,8 @@ What differs from one launcher per command:
   only; the freeze-and-kill sweep over everything the job started runs once, when the session
   ends (stdin closed, the supervisor died, or the launcher got SIGTERM).
 * A finished command's output pipe is not closed while something still holds it: it is
-  drained to nowhere, so a wineserver writing to the stdout it inherited does not get `EPIPE`.
+  drained to nowhere, so a wineserver writing to the stdout it inherited does not get `EPIPE`. Each such pipe is a
+  descriptor of the supervisor; a job that uses them up cannot start its next command.
 * Limits come with each command. What a command leaves running keeps that command's limits:
   the wineserver has those of the first wine command of the job, so a CPU limit ends it in the
   middle of a long build. Wine clients do not notice their server dying and wait until the
@@ -89,6 +90,11 @@ says it with three more settings, all optional:
 | `job-session-env` | `EXTENDER_SANDBOX_JOBSESSIONENV` | `NAME=value,...` for every command of a session, set after the job's own environment. `{session}` in a value is the session's directory, `<job>/session` or `<job>/session-resolver`. |
 | `job-session-setup` | `EXTENDER_SANDBOX_JOBSESSIONSETUP` | Command line run in a session before the first command of a job, confined like any other and with the same environment, limits and timeout. The job fails when it does. It runs once for each kind of session, also when the session is opened again for wider grants. |
 | `job-session-cleanup` | `EXTENDER_SANDBOX_JOBSESSIONCLEANUP` | Command line run when the job is over and its sessions have ended, once for each kind that was set up: in a sandbox of its own, without network, with the session's environment. For what the session left outside the job directory. A failure is logged. |
+
+The session directories are in the job directory, so the build can replace them. The server
+refuses a link it finds at a session directory's name when it starts a command, but a build
+that is running can put one there afterwards: a setup or cleanup command must not follow a
+link at that name, as the resolver session can write where the toolchain session cannot.
 
 The wine images use all three (`Dockerfile.wine-env`, `wine/job-session.sh`). Every session
 gets a wine prefix of its own, `{session}/wineprefix`, made from the image's, which is granted

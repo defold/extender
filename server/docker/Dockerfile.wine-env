@@ -66,4 +66,6 @@ RUN wget -nv -O /usr/bin/winetricks https://raw.githubusercontent.com/Winetricks
 
 COPY --chmod=755 wine/job-session.sh /usr/local/bin/wine-job-session
 COPY wine/job-session-test.sh /usr/local/share/extender-sandbox/wine-job-session-test.sh
-RUN sh /usr/local/share/extender-sandbox/wine-job-session-test.sh /usr/local/bin/wine-job-session
+# as the server's user too: root reads what the checks make unreadable
+RUN sh /usr/local/share/extender-sandbox/wine-job-session-test.sh /usr/local/bin/wine-job-session && \
+  runuser -u extender -- sh /usr/local/share/extender-sandbox/wine-job-session-test.sh /usr/local/bin/wine-job-session

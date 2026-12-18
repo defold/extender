@@ -3,15 +3,18 @@ package com.defold.extender.process;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -299,5 +302,151 @@ public class JobSessionTest {
             assertTrue(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) < 60);
         }
         assertFalse(Files.exists(jobDir.resolve("ran.txt")));
+    }
+
+    private static final String DAEMON = "(setsid sh -c 'echo $$ > daemon.pid; exec sleep 300' &); "
+            + "while [ ! -s daemon.pid ]; do sleep 0.05; done";
+
+    private static void awaitFile(Path file) throws Exception {
+        for (int i = 0; i < 200 && !(Files.exists(file) && Files.size(file) > 0); i++) {
+            Thread.sleep(50);
+        }
+        assertTrue(Files.exists(file), file + " was not written");
+    }
+
+    @Test
+    public void requestAStoppedSupervisorDoesNotTakeIsTimedOut(@TempDir Path jobDir) throws Exception {
+        try (ProcessExecutor pe = executor(jobDir)) {
+            pe.setCommandTimeout(2000);
+            pe.execute(sh("(sleep 1; kill -STOP $PPID) >/dev/null 2>&1 &"));
+            Thread.sleep(2000);
+            // more than a pipe holds, so the write of the request waits for the supervisor
+            List<String> args = new ArrayList<>(List.of("/bin/true"));
+            for (int i = 0; i < 300; i++) {
+                args.add("x".repeat(1000));
+            }
+            assertTimeoutPreemptively(Duration.ofSeconds(30),
+                    () -> assertThrows(CommandTimeoutException.class, () -> pe.execute(args)));
+        }
+    }
+
+    @Test
+    public void commandWhoseCallerLeftDoesNotHoldTheOthers(@TempDir Path jobDir) throws Exception {
+        try (ProcessExecutor pe = executor(jobDir)) {
+            pe.setCommandTimeout(20_000);
+            Thread noisy = new Thread(() -> {
+                try {
+                    pe.execute(sh("while :; do head -c 65536 /dev/zero | tr '\\0' a; sleep 0.005; done"));
+                } catch (Exception e) {
+                    // interrupted below
+                }
+            });
+            noisy.start();
+            Thread.sleep(700);
+            AtomicReference<Object> result = new AtomicReference<>();
+            Thread quiet = new Thread(() -> {
+                try {
+                    result.set(pe.execute(sh("sleep 3; echo done > quiet.txt")));
+                } catch (Exception e) {
+                    result.set(e);
+                }
+            });
+            quiet.start();
+            Thread.sleep(300);
+            noisy.interrupt();
+            noisy.join(10_000);
+            assertFalse(noisy.isAlive());
+            quiet.join(15_000);
+            assertEquals(0, result.get());
+        }
+    }
+
+    @Test
+    public void closeByAnInterruptedCallerLeavesNothingRunningAndCleansUp(@TempDir Path jobDir, @TempDir Path image)
+            throws Exception {
+        String script = """
+                case $1 in
+                setup) mkdir "$TOOL_STATE" ;;
+                cleanup) sleep 1; echo "$TOOL_STATE" >> cleaned.txt ;;
+                esac
+                """;
+        Path pidFile = jobDir.resolve("daemon.pid");
+        ProcessExecutor pe = executor(jobDir, imageWithSessionState(image, script));
+        pe.execute(sh("true"), SandboxPolicy.dependencyResolver(List.of()));
+        Thread build = new Thread(() -> {
+            try {
+                pe.execute(sh(DAEMON + "; sleep 300"));
+            } catch (Exception e) {
+                // interrupted below
+            } finally {
+                pe.close();
+            }
+        });
+        build.start();
+        awaitFile(pidFile);
+        assertTrue(alive(pidFile));
+        build.interrupt();
+        build.join(60_000);
+        assertFalse(build.isAlive());
+        assertFalse(alive(pidFile));
+        assertEquals(jobDir.resolve("session/state") + "\n" + jobDir.resolve("session-resolver/state") + "\n",
+                Files.readString(jobDir.resolve("cleaned.txt")));
+    }
+
+    @Test
+    public void commandThatArrivesWhileTheJobIsClosedIsRefused(@TempDir Path jobDir, @TempDir Path image) throws Exception {
+        String script = """
+                case $1 in
+                setup) echo run >> setups.txt; sleep 2; mkdir "$TOOL_STATE" ;;
+                esac
+                """;
+        ProcessExecutor pe = executor(jobDir, imageWithSessionState(image, script));
+        Thread first = new Thread(() -> {
+            try {
+                pe.execute(sh("echo first"));
+            } catch (Exception e) {
+                // its session may be closed under it
+            }
+        });
+        AtomicReference<Object> late = new AtomicReference<>();
+        Thread waiter = new Thread(() -> {
+            try {
+                late.set(pe.execute(sh(DAEMON)));
+            } catch (Exception e) {
+                late.set(e);
+            }
+        });
+        first.start();
+        Thread.sleep(500);
+        // close() arrives while the setup holds the session, the command after it
+        Thread closer = new Thread(pe::close);
+        closer.start();
+        Thread.sleep(300);
+        waiter.start();
+        closer.join(60_000);
+        first.join(60_000);
+        waiter.join(60_000);
+        assertFalse(closer.isAlive() || first.isAlive() || waiter.isAlive());
+        assertTrue(late.get() instanceof IOException, String.valueOf(late.get()));
+        assertFalse(Files.exists(jobDir.resolve("daemon.pid")));
+        assertEquals("run\n", Files.readString(jobDir.resolve("setups.txt")));
+    }
+
+    @Test
+    public void sessionDirectoryLeftAsALinkIsRefused(@TempDir Path jobDir, @TempDir Path image, @TempDir Path cache)
+            throws Exception {
+        String script = """
+                case $1 in
+                setup) mkdir "$TOOL_STATE" ;;
+                esac
+                """;
+        try (ProcessExecutor pe = executor(jobDir, imageWithSessionState(image, script))) {
+            // a toolchain command has no grant on the resolvers' cache, the resolver session has
+            pe.execute(sh("ln -s " + cache + " session-resolver"));
+            IOException e = assertThrows(IOException.class,
+                    () -> pe.execute(sh("true"), SandboxPolicy.dependencyResolver(List.of(cache.toString()))));
+            assertTrue(e.getMessage().contains("is not a directory"), e.getMessage());
+        }
+        assertFalse(Files.exists(cache.resolve("state")));
     }
 }
