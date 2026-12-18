@@ -308,6 +308,18 @@ public class CSharpBuilder {
         linkFlags.add(String.format(exportsPattern, exportsFile.getAbsolutePath()));
     }
 
+    // The SDKs link Android and Linux with lld and --gc-sections, which drops the __modules section
+    // the NativeAOT bootstrapper finds through __start___modules/__stop___modules. NativeAOT keeps
+    // it with this script itself when it links with lld (Microsoft.NETCore.Native.targets).
+    private static void getSectionsFlags(File buildDir, List<String> linkFlags) throws IOException {
+        File sectionsFile = new File(buildDir, "defold_cs_sections.ld");
+        buildDir.mkdirs();
+        // buildDir is <job>/build
+        JobFiles.writeString(buildDir.getParentFile(), sectionsFile,
+                "OVERWRITE_SECTIONS { __modules : { KEEP(*(__modules)) } }\n", Charset.defaultCharset());
+        linkFlags.add(String.format("-Wl,-T,%s", sectionsFile.getAbsolutePath()));
+    }
+
     private static void getLinkFlags(String platform, File buildDir, List<String> linkFlags) throws IOException {
         Path aotBase = getNativePath(platform, buildDir);
 
@@ -358,6 +370,11 @@ public class CSharpBuilder {
             paths.add(getLibName(platform, "System.Native"));
 
             CSharpBuilder.getExportsFlags(platform, buildDir, linkFlags);
+        }
+
+        if (ExtenderUtil.isAndroidTarget(platform) || platform.endsWith("-linux"))
+        {
+            CSharpBuilder.getSectionsFlags(buildDir, linkFlags);
         }
 
         // Note: These libraries are specified with full paths, or the linker will link against the dynamic libraries (macOS)
