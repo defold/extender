@@ -1,38 +1,29 @@
 ARG PLATFORMSDK_DIR=/opt/platformsdk
 ARG XBOX_SDK_VERSION=261000
+# SHA-256 of the archive in DM_PACKAGES_URL
+ARG XBOX_SDK_SHA256=637ad1fbd41dc4a4d7cedc42fc95eced487c484762b9cb91302d9141843cfef2
 ARG XBOX_SDK=${PLATFORMSDK_DIR}/xbox-sdk-${XBOX_SDK_VERSION}
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:1.3.0 AS build
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:2.0.0 AS build
 
 ARG XBOX_SDK_VERSION
 ARG XBOX_SDK
+ARG XBOX_SDK_SHA256
 ARG XBOX_SDK_FILENAME=xbox-gdk-${XBOX_SDK_VERSION}.tar.gz
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   mkdir -p "${XBOX_SDK}" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/${XBOX_SDK_FILENAME}" | tar xz -C "${XBOX_SDK}" --strip-components=1
+  wget -q -O /tmp/xbox.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/${XBOX_SDK_FILENAME}" && \
+  echo "${XBOX_SDK_SHA256}  /tmp/xbox.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/xbox.tar.gz -C "${XBOX_SDK}" --strip-components=1 && \
+  rm /tmp/xbox.tar.gz
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-winsdk-2026_145136231-env:1.5.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-winsdk-2026_145136231-env:2.0.0
 
 ARG XBOX_SDK_VERSION
 ARG XBOX_SDK
-
-# Keep Wine's Unix processes 64-bit so MSVC can connect to wineserver under the sandbox.
-ENV WINEARCH=wow64
-
-# A sandbox owns its wineserver. Don't let another compiler share it and lose it on exit.
-# hadolint ignore=SC2016
-RUN printf '%s\n' \
-    '#!/bin/sh' \
-    'exec 9<"$WINEPREFIX"' \
-    'flock 9 || exit 1' \
-    '/usr/bin/wine "$@"' \
-    'result=$?' \
-    'wineserver -w' \
-    'exit "$result"' > /usr/local/bin/wine && \
-  chmod +x /usr/local/bin/wine
 
 ENV XBOX_SDK_VERSION=${XBOX_SDK_VERSION} \
   XBOX_SDK=${XBOX_SDK} \
