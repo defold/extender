@@ -308,18 +308,11 @@ public class CSharpBuilder {
         linkFlags.add(String.format(exportsPattern, exportsFile.getAbsolutePath()));
     }
 
-    // The SDKs link Android and Linux with lld, and since 1.13 (Linux: 1.14.2) with --gc-sections,
-    // which drops the __modules section the NativeAOT bootstrapper finds through
-    // __start___modules/__stop___modules. NativeAOT keeps it with this script itself when it links
-    // with lld (Microsoft.NETCore.Native.targets).
-    private static void getSectionsFlags(File buildDir, List<String> linkFlags) throws IOException {
-        File sectionsFile = new File(buildDir, "defold_cs_sections.ld");
-        buildDir.mkdirs();
-        // buildDir is <job>/build
-        JobFiles.writeString(buildDir.getParentFile(), sectionsFile,
-                "OVERWRITE_SECTIONS { __modules : { KEEP(*(__modules)) } }\n", Charset.defaultCharset());
-        linkFlags.add(String.format("-Wl,-T,%s", sectionsFile.getAbsolutePath()));
-    }
+    // The SDKs link Android and Linux with --gc-sections since 1.13 (Linux: 1.14.2), and lld then drops
+    // the __modules section the NativeAOT bootstrapper finds through __start___modules and
+    // __stop___modules. NativeAOT keeps it with a linker script that only lld reads, but SDKs before
+    // 1.12 link Linux with GNU ld; both linkers take this flag, and both default to it without lld.
+    private static final String KEEP_START_STOP_SECTIONS = "-Wl,-z,nostart-stop-gc";
 
     private static void getLinkFlags(String platform, File buildDir, List<String> linkFlags) throws IOException {
         Path aotBase = getNativePath(platform, buildDir);
@@ -379,7 +372,7 @@ public class CSharpBuilder {
 
         if (ExtenderUtil.isAndroidTarget(platform) || platform.endsWith("-linux"))
         {
-            CSharpBuilder.getSectionsFlags(buildDir, linkFlags);
+            linkFlags.add(KEEP_START_STOP_SECTIONS);
         }
 
         // Note: These libraries are specified with full paths, or the linker will link against the dynamic libraries (macOS)
