@@ -4,6 +4,9 @@ ARG WINDOWS_SDK_VERSION=10.0.26100.0
 ARG WINDOWS_MSVC_VERSION=14.44.35207
 ARG WINDOWS_SDK_DIR=${PLATFORMSDK_WIN32}/WindowsKits/10
 ARG WINDOWS_MSVC_DIR="${PLATFORMSDK_WIN32}/MicrosoftVisualStudio2022/VC/Tools/MSVC/${WINDOWS_MSVC_VERSION}"
+# SHA-256 of the archives in DM_PACKAGES_URL
+ARG WINDOWS_MSVC_SHA256=875c8c93e24ec427aa2dcbc348c20438f19c70e34308887043897cc8a0ec0ea3
+ARG WINDOWS_SDK_SHA256=a6e7ab5cb18260833c495631b48d07a3155527ec7c108be539e5233efcdb0592
 
 FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:1.1.0 AS build
 
@@ -12,6 +15,8 @@ ARG WINDOWS_SDK_VERSION
 ARG WINDOWS_MSVC_VERSION
 ARG WINDOWS_SDK_DIR
 ARG WINDOWS_MSVC_DIR
+ARG WINDOWS_MSVC_SHA256
+ARG WINDOWS_SDK_SHA256
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -21,9 +26,15 @@ RUN \
 
 RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   mkdir -p "${PLATFORMSDK_WIN32}/MicrosoftVisualStudio2022" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/Microsoft-Visual-Studio-2022-${WINDOWS_MSVC_VERSION}.tar.gz" | tar xz -C "${PLATFORMSDK_WIN32}/MicrosoftVisualStudio2022" && \
+  wget -q -O /tmp/msvc.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/Microsoft-Visual-Studio-2022-${WINDOWS_MSVC_VERSION}.tar.gz" && \
+  echo "${WINDOWS_MSVC_SHA256}  /tmp/msvc.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/msvc.tar.gz -C "${PLATFORMSDK_WIN32}/MicrosoftVisualStudio2022" && \
+  rm /tmp/msvc.tar.gz && \
   mkdir -p "${PLATFORMSDK_WIN32}/WindowsKits" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/WindowsKits-${WINDOWS_SDK_VERSION}.tar.gz" | tar xz -C "${PLATFORMSDK_WIN32}/WindowsKits"
+  wget -q -O /tmp/winkits.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/WindowsKits-${WINDOWS_SDK_VERSION}.tar.gz" && \
+  echo "${WINDOWS_SDK_SHA256}  /tmp/winkits.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/winkits.tar.gz -C "${PLATFORMSDK_WIN32}/WindowsKits" && \
+  rm /tmp/winkits.tar.gz
 
 COPY winsdk_rename_files.py ${PLATFORMSDK_WIN32}
 
