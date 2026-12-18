@@ -207,6 +207,11 @@ public class AsyncBuilder {
         } finally {
             metricsWriter.measureCounterBuild(platform, sdkVersion, "async", isSuccefull);
 
+            // before the job directory goes: the session's processes still have it open
+            if (extender != null) {
+                extender.close();
+            }
+
             // Delete temporary upload directory
             if (!keepJobDirectory) {
                 LOGGER.info("Deleting job directory");

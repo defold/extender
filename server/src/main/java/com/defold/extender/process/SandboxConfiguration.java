@@ -14,10 +14,11 @@ import org.springframework.stereotype.Component;
  * Both are allowlists: everything a toolchain reads must be under {@code read-only-paths}
  * (or a directory named by one of {@code read-only-env-variables}, the SDK, the job
  * directory, which are added automatically). Image-specific writable state (emscripten cache,
- * wine prefix, ...) is supplied by the Docker image through
- * {@code EXTENDER_SANDBOX_IMAGEREADWRITEPATHS}, a comma separated list, which binds to
- * {@code image-read-write-paths} and is merged with {@code read-write-paths}. Paths that do
- * not exist on a host are skipped, so one list serves every image and the Macs.
+ * ...) is supplied by the Docker image through {@code EXTENDER_SANDBOX_IMAGEREADWRITEPATHS}, a
+ * comma separated list, which binds to {@code image-read-write-paths} and is merged with
+ * {@code read-write-paths}; {@code EXTENDER_SANDBOX_IMAGEREADONLYPATHS} does the same for
+ * {@code read-only-paths}. Paths that do not exist on a host are skipped, so one list serves
+ * every image and the Macs.
  */
 @Component
 @ConfigurationProperties(prefix = "extender.sandbox")
@@ -41,6 +42,29 @@ public class SandboxConfiguration {
     private List<String> readWritePaths = new ArrayList<>();
     private List<String> readWriteExecPaths = new ArrayList<>();
     private List<String> imageReadWritePaths = new ArrayList<>();
+    private List<String> imageReadOnlyPaths = new ArrayList<>();
+    /**
+     * Run the commands of a job through launcher sessions that last for the job instead of one
+     * launcher each, so they share a sandbox (Landlock only). Set by the images whose toolchain
+     * keeps a helper process between commands.
+     */
+    private boolean jobSession = false;
+    /**
+     * {@code NAME=value} for every command of a job session, set after everything else. In a
+     * value, <code>{session}</code> is the session's own directory in the job directory.
+     */
+    private List<String> jobSessionEnv = new ArrayList<>();
+    /**
+     * A command line the image wants run in a session before the first command of a job, with
+     * the session's environment; the job fails when it does. Empty: none.
+     */
+    private String jobSessionSetup = "";
+    /**
+     * A command line run when the job is over and the session has ended, in a sandbox of its
+     * own with the session's environment: removes what the session left outside the job
+     * directory. Empty: none.
+     */
+    private String jobSessionCleanup = "";
     /** Environment variables whose values are directories (or files) granted read-only + execute. */
     private List<String> readOnlyEnvVariables = new ArrayList<>(List.of("DYNAMO_HOME", "MANIFEST_MERGE_TOOL"));
     /** Regexes matched against environment variable names; matching variables are not inherited. */
@@ -276,6 +300,46 @@ public class SandboxConfiguration {
 
     public void setImageReadWritePaths(List<String> imageReadWritePaths) {
         this.imageReadWritePaths = nonNull(imageReadWritePaths);
+    }
+
+    public List<String> getImageReadOnlyPaths() {
+        return imageReadOnlyPaths;
+    }
+
+    public void setImageReadOnlyPaths(List<String> imageReadOnlyPaths) {
+        this.imageReadOnlyPaths = nonNull(imageReadOnlyPaths);
+    }
+
+    public boolean isJobSession() {
+        return jobSession;
+    }
+
+    public void setJobSession(boolean jobSession) {
+        this.jobSession = jobSession;
+    }
+
+    public List<String> getJobSessionEnv() {
+        return jobSessionEnv;
+    }
+
+    public void setJobSessionEnv(List<String> jobSessionEnv) {
+        this.jobSessionEnv = nonNull(jobSessionEnv);
+    }
+
+    public String getJobSessionSetup() {
+        return jobSessionSetup;
+    }
+
+    public void setJobSessionSetup(String jobSessionSetup) {
+        this.jobSessionSetup = jobSessionSetup == null ? "" : jobSessionSetup.strip();
+    }
+
+    public String getJobSessionCleanup() {
+        return jobSessionCleanup;
+    }
+
+    public void setJobSessionCleanup(String jobSessionCleanup) {
+        this.jobSessionCleanup = jobSessionCleanup == null ? "" : jobSessionCleanup.strip();
     }
 
     public List<String> getReadOnlyEnvVariables() {
