@@ -289,6 +289,9 @@ class Extender {
             envContext.put("build_folder", builder.buildDirectory);
             envContext.put("dynamo_home", builder.sdk);
             envContext.put("env.LD_LIBRARY_PATH", "."); // Easier when running a standalone local without such a variable
+            // Every SDK refers to one of these for all platforms, but only the macOS builders have zig
+            envContext.put("env.ZIG_PATH", "");
+            envContext.put("env.ZIG_PATH_0_11", "");
 
             processExecutor.putEnv("DYNAMO_HOME", builder.sdk.getAbsolutePath());
             String java_home = System.getenv("JAVA_HOME");

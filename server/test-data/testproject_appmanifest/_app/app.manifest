@@ -1,3 +1,6 @@
+context:
+    baseVariant: debug
+
 platforms:
     common:
         context:

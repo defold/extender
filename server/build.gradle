@@ -259,9 +259,9 @@ test {
         dependsOn 'bootJar', ':manifestmergetool:mainJar'
     }
     // Opt-in knobs to shrink a local integration test run. All absent in CI, where they are no-ops.
-    //   -PtargetPlatforms=x86_64-linux,js-web   only build these targets, and only boot the
+    //   -PtargetPlatforms=x86_64-linux,wasm-web only build these targets, and only boot the
     //                                           builders they need (see docker-compose.yml profiles)
-    //   -PdefoldVersions=all|ci|latest|1.12.3   which Defold SDK versions to test against
+    //   -PdefoldVersions=all|ci|latest|1.14.2   which Defold SDK versions to test against
     //   -PreuseStack=true                       leave the docker stack running between runs
     //   -PspmE2e=true                           run the network-touching SPM service test on a Mac
     //                                           with Xcode + xcodegen installed
