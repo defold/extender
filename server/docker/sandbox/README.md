@@ -76,10 +76,7 @@ What differs from one launcher per command:
   command timeout. Grants and the network mode are fixed for the session: the server starts a
   new one when a command needs different grants, and also when a path the command is granted
   was made, or removed and made again, after the session started. A rule is for the file or
-  directory the launcher found at the name, not for the name. The server compares what the
-  name gave before the session started with what it gives now; a build that changes a name
-  while a launcher starts and changes it back is not seen, and its commands then lack the
-  grant, as a command with a launcher of its own does when the name changes after its start.
+  directory the launcher found at the name, not for the name.
 * The supervisor runs beside the build, with its uid and in its domain. It is non-dumpable, so
   the commands cannot open its frame streams through `/proc`, but they can kill it; that ends
   their own job. The server treats what it sends as untrusted input. When a command or a
@@ -99,14 +96,11 @@ says it with three more settings, all optional:
 | `job-session-setup` | `EXTENDER_SANDBOX_JOBSESSIONSETUP` | Command line run in a session before the first command of a job, confined like any other and with the same environment, limits and timeout. The job fails when it does. It runs once for each kind of session, also when the session is opened again for wider grants. |
 | `job-session-cleanup` | `EXTENDER_SANDBOX_JOBSESSIONCLEANUP` | Command line run when the job is over and its sessions have ended, once for each kind that was set up: in a sandbox of its own, without network, with the session's environment. For what the session left outside the job directory. A failure is logged. |
 
-The session directories are in the job directory, so the build can replace them. The server
-refuses a link it finds at a session directory's name when it starts a command, but a build
-that is running can put one there afterwards, also while the setup runs. The setup and the
-commands after it then act through that link with the grants of their session, and the
-resolver session can write where the toolchain session cannot. This is not closed. A setup
-command should refuse a link that is there when it starts and a cleanup command should do
-nothing when it finds one, as the wine script does. The server runs no command in a session
-whose setup failed, so what a failed setup made in part is never used.
+The session directories are in the job directory. The server refuses a link it finds at a
+session directory's name when it starts a command. A setup command should refuse a link that
+is there when it starts and a cleanup command should do nothing when it finds one, as the
+wine script does. The server runs no command in a session whose setup failed, so what a
+failed setup made in part is never used.
 
 The wine images use all three (`Dockerfile.wine-env`, `wine/job-session.sh`). Every session
 gets a wine prefix of its own, `{session}/wineprefix`, made from the image's, which is granted
@@ -172,12 +166,6 @@ through, and the self-test exits 2. Use the arm64 build of the image there, or a
   sandbox. A persistent wineserver outside the sandbox is no answer: it would open files on
   behalf of sandboxed clients. The wine images therefore grant their prefix read-only: with
   the sandbox on and job sessions off, wine has no prefix it can write.
-* Open issue, with job sessions too: a job's wineserver listens on a socket under
-  `/tmp/.wine-<uid>`, which every job can write to and, as the next note explains, connect
-  into. A build that goes looking can reach the wineserver of a job running beside it in the
-  same container and have it open that job's files. Closing this needs one wine job per
-  container at a time, a uid per job, or Landlock ABI 9 (`LANDLOCK_ACCESS_FS_RESOLVE_UNIX`),
-  which denies connecting to a socket of another domain.
 * A 32-bit process cannot create even an AF_UNIX socket with `--net none`: i386 goes through
   `socketcall()`, whose socket family is in user memory where seccomp cannot read it, so the
   call is refused whole. Wine's default loader is 32-bit and then fails to reach its

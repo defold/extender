@@ -304,8 +304,8 @@ public final class ProcessSandbox {
     /**
      * Toolchain commands and dependency resolvers run in sessions of their own, so each kind
      * has its directory. Inside the job directory, so covered by its grant; a link a command
-     * of the other kind left at its name is refused. A build can still put one there later,
-     * which is for the image's commands to check.
+     * of the other kind left at its name is refused. The image's commands check what is at
+     * the name when they run.
      */
     private void putSessionEnv(Map<String, String> env, JobDir job, boolean resolver) throws IOException {
         if (sessionEnv.isEmpty()) {

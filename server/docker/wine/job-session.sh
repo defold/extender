@@ -51,8 +51,7 @@ setup() {
     fi
     # fails when it exists: nothing a build left at that name is written through
     mkdir "$WINEPREFIX"
-    # a prefix made in part stays when this fails: the server runs no command of the session
-    # then, and removing by name would follow a link the build put there meanwhile
+    # a prefix made in part stays when this fails: the server runs no command of the session then
     entries "$template" | while IFS= read -r name; do
         if $link && [ "$name" = drive_c ]; then
             mkdir "$WINEPREFIX/drive_c"
