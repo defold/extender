@@ -32,6 +32,10 @@ public class SandboxSessionTest {
     /** More output for command 1 than the session holds for a reader that is not reading. */
     private static final String FLOOD_OF_1 = "for ((i = 0; i < 600; i++)); do printf '\\000\\000\\000\\006O\\000\\000\\000\\001a'; done\n";
 
+    /** As much output for command 1 as the session holds, then its exit. */
+    private static final String FULL_QUEUE_AND_EXIT_0_OF_1 = "for ((i = 0; i < 256; i++)); do printf '\\000\\000\\000\\006O\\000\\000\\000\\001a'; done\n"
+            + "printf '\\000\\000\\000\\011X\\000\\000\\000\\001\\000\\000\\000\\000'\n";
+
     /** A session whose peer sends {@code frames} once the test has started its commands. */
     private static SandboxSession peer(Path dir, String frames) throws IOException {
         Path script = dir.resolve("peer.sh");
@@ -80,6 +84,32 @@ public class SandboxSessionTest {
             Thread.sleep(3000);
             unread.abandon();
             assertTimeoutPreemptively(Duration.ofSeconds(20), () -> assertEquals(0, next.waitFor()));
+        }
+    }
+
+    @Test
+    public void commandWhoseOutputIsNotAllQueuedHasNotExited(@TempDir Path dir) throws Exception {
+        try (SandboxSession session = peer(dir, FULL_QUEUE_AND_EXIT_0_OF_1)) {
+            SandboxSession.Command unread = start(session, dir);
+            Thread.sleep(3000);
+            // still running for a command that needs another session, and no status without all the output
+            assertEquals(1, session.activeCommands());
+            assertFalse(unread.isDone());
+            session.abort();
+            assertTimeoutPreemptively(Duration.ofSeconds(20), () -> assertThrows(IOException.class, unread::waitFor));
+        }
+    }
+
+    @Test
+    public void outputThatFilledTheQueueBeforeTheExitIsReadWhole(@TempDir Path dir) throws Exception {
+        try (SandboxSession session = peer(dir, FULL_QUEUE_AND_EXIT_0_OF_1)) {
+            SandboxSession.Command command = start(session, dir);
+            Thread.sleep(3000);
+            assertTimeoutPreemptively(Duration.ofSeconds(20), () -> {
+                assertEquals(256, command.output().readAllBytes().length);
+                assertEquals(0, command.waitFor());
+            });
+            assertEquals(0, session.activeCommands());
         }
     }
 

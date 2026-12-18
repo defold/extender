@@ -76,7 +76,10 @@ What differs from one launcher per command:
   command timeout. Grants and the network mode are fixed for the session: the server starts a
   new one when a command needs different grants, and also when a path the command is granted
   was made, or removed and made again, after the session started. A rule is for the file or
-  directory the launcher found at the name, not for the name.
+  directory the launcher found at the name, not for the name. The server compares what the
+  name gave before the session started with what it gives now; a build that changes a name
+  while a launcher starts and changes it back is not seen, and its commands then lack the
+  grant, as a command with a launcher of its own does when the name changes after its start.
 * The supervisor runs beside the build, with its uid and in its domain. It is non-dumpable, so
   the commands cannot open its frame streams through `/proc`, but they can kill it; that ends
   their own job. The server treats what it sends as untrusted input. When a command or a

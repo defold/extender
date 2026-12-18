@@ -92,6 +92,13 @@ public final class ProcessSandbox {
         this.sessionEnv = parseSessionEnv(configuration.getJobSessionEnv());
         this.sessionSetup = sessionCommand("job-session-setup", configuration.getJobSessionSetup());
         this.sessionCleanup = sessionCommand("job-session-cleanup", configuration.getJobSessionCleanup());
+        if (configuration.isEnabled()) {
+            requirePaths("read-only-paths", configuration.getReadOnlyPaths());
+            requirePaths("image-read-only-paths", configuration.getImageReadOnlyPaths());
+            requirePaths("read-write-paths", configuration.getReadWritePaths());
+            requirePaths("image-read-write-paths", configuration.getImageReadWritePaths());
+            requirePaths("read-write-exec-paths", configuration.getReadWriteExecPaths());
+        }
         this.inheritedEnv = Map.copyOf(inheritedEnv);
         this.realHome = realHome.toAbsolutePath().normalize();
         List<Pattern> patterns = new ArrayList<>();
@@ -257,6 +264,16 @@ public final class ProcessSandbox {
         return new Launch(buildLandlockArgv(sessionCleanup, job, overlayEnv, policy), env);
     }
 
+    /** A path no command could be granted fails the start of the server, not every build. */
+    private static void requirePaths(String setting, Collection<String> paths) {
+        for (String path : paths) {
+            if (path != null && path.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("extender.sandbox." + setting + ": NUL character in "
+                        + path.replace('\0', '?'));
+            }
+        }
+    }
+
     private static List<String> sessionCommand(String setting, String commandLine) {
         if (commandLine != null && commandLine.indexOf('\0') >= 0) {
             throw new IllegalArgumentException("extender.sandbox." + setting + ": NUL character in the command line");
@@ -314,7 +331,7 @@ public final class ProcessSandbox {
         List<String> argv = new ArrayList<>();
         argv.add(configuration.getLauncherPath());
         argv.add("--session");
-        // before the launcher starts: a path replaced in between then counts as changed
+        // before the launcher starts: a path replaced in between and left so counts as changed
         Map<Path, String> granted = identities(addLandlockGrants(argv, job, overlayEnv, policy));
         if (configuration.isStrict()) {
             argv.add("--strict");

@@ -196,15 +196,15 @@ final class SandboxSession implements AutoCloseable {
             }
         }
 
+        /**
+         * The status only after the end of the output is queued behind all of it: a command
+         * that could not be told the end stays in the session's map and fails with the session.
+         * Out of the map before the status, so its caller finds it gone when it has returned.
+         */
         private void finish(int status) throws InterruptedException, IOException {
+            deliver(END_OF_OUTPUT);
+            commands.remove(id);
             exit.complete(status);
-            try {
-                deliver(END_OF_OUTPUT);
-            } catch (InterruptedException | IOException e) {
-                // it is out of the session's map already, so nothing else ends its output
-                end();
-                throw e;
-            }
         }
 
         /** The session is over: nothing more will come, and the frame reader must not wait. */
@@ -420,8 +420,7 @@ final class SandboxSession implements AutoCloseable {
                         }
                     }
                     case 'X' -> {
-                        // a command taken out of the map here is told nothing more by the end of the session
-                        Command command = payload.length == 4 ? commands.remove(id) : null;
+                        Command command = payload.length == 4 ? commands.get(id) : null;
                         if (command == null) {
                             throw new IOException("malformed exit frame for command " + id);
                         }

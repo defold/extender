@@ -192,6 +192,12 @@ public class ProcessSandboxTest {
         SandboxConfiguration cleanup = jobSession();
         cleanup.setJobSessionCleanup("/opt/tool/session clean\0up");
         assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(cleanup, true, true));
+        SandboxConfiguration imagePath = jobSession();
+        imagePath.setImageReadOnlyPaths(List.of("/opt/tool/state\0"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(imagePath, true, true));
+        SandboxConfiguration writablePath = jobSession();
+        writablePath.setImageReadWritePaths(List.of("/tmp/tool\0"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(writablePath, true, true));
     }
 
     @Test
