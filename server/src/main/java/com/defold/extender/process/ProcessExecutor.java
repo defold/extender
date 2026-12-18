@@ -282,6 +282,9 @@ public class ProcessExecutor implements AutoCloseable {
                     if (slot.session.isAlive() && slot.session.activeCommands() > 0) {
                         throw new IOException(difference + ", and commands are still running in it");
                     }
+                    if (difference != null) {
+                        LOGGER.info("Sandbox session of {} is replaced: {}", cwd, difference);
+                    }
                     slot.session.close();
                     slot.session = null;
                 }
