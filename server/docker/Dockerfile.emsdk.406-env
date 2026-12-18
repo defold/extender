@@ -50,8 +50,7 @@ RUN \
   grep -qF "/node/${NODE_VERSION}/bin/node" "${EMSCRIPTEN_CONFIG}" && \
   EM_CONFIG="${EMSCRIPTEN_CONFIG}" EM_CACHE="${EMSCRIPTEN_CACHE}" python3 "${EMSCRIPTEN_BIN}/embuilder.py" build SYSTEM MINIMAL && \
   rm -fr "${EMSCRIPTEN_TARGET_DIR}/upstream/emscripten/tests" && \
-# The "sed" command below removes the /TEMP_DIR line from the generated configs
-# We replace it with a folder of our own
+# emsdk activate writes no TEMP_DIR line today; the sed keeps a single one if a later emsdk does
   sed -i '/TEMP_DIR =/d' "${EMSCRIPTEN_CONFIG}" && \
   echo TEMP_DIR = \'${EMSCRIPTEN_TEMP_DIR}\' >> ${EMSCRIPTEN_CONFIG} && \
 # here and not in the final stage, where it would store every file a second time

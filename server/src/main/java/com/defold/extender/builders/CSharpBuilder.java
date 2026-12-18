@@ -311,7 +311,8 @@ public class CSharpBuilder {
     // The SDKs link Android and Linux with --gc-sections since 1.13 (Linux: 1.14.2), and lld then drops
     // the __modules section the NativeAOT bootstrapper finds through __start___modules and
     // __stop___modules. NativeAOT keeps it with a linker script that only lld reads, but SDKs before
-    // 1.12 link Linux with GNU ld; both linkers take this flag, and both default to it without lld.
+    // 1.12 link Linux with GNU ld, which rejects that script. Both linkers take this flag, and GNU ld
+    // already behaves this way by default.
     private static final String KEEP_START_STOP_SECTIONS = "-Wl,-z,nostart-stop-gc";
 
     private static void getLinkFlags(String platform, File buildDir, List<String> linkFlags) throws IOException {
