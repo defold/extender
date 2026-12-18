@@ -61,6 +61,36 @@ services:
             default:
                 aliases:
                     - linux-arm64
+    linux_ubuntu2404-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-ubuntu2404-env:latest
+        extends:
+            file: common-services.yml
+            service: remote_builder
+        environment:
+            - INSTANCE_ID=linux-ubuntu2404-local
+        profiles:
+            - all
+            - linux
+        platform: linux/amd64
+        networks:
+            default:
+                aliases:
+                    - linux-ubuntu2404
+    linux-arm64_ubuntu2404-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-ubuntu2404-env:latest
+        extends:
+            file: common-services.yml
+            service: remote_builder
+        environment:
+            - INSTANCE_ID=linux-arm64-ubuntu2404-local
+        profiles:
+            - all
+            - linux
+        platform: linux/arm64
+        networks:
+            default:
+                aliases:
+                    - linux-arm64-ubuntu2404
     android_ndk25_sdk36-dev:
         image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-ndk25_sdk36-env:latest
         extends:
@@ -220,7 +250,7 @@ services:
     # They are purely additive - "test" still selects all of these services.
     #   test-linux   -> x86_64-linux
     #   test-android -> armv7-android, arm64-android, x86_64-android
-    #   test-web     -> js-web, wasm-web
+    #   test-web     -> wasm-web
     #   test-windows -> x86_64-win32
     # Both android builders, and all three winsdk builders, stay grouped together: which one
     # serves a request is decided by that Defold version's platform.sdks.json, not by the test.
@@ -249,7 +279,8 @@ services:
                 aliases:
                     - frontend
     linux-integration-test:
-        image: europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-env:latest
+        # overridable because no released engine asks for the linux-ubuntu2404 builder yet
+        image: ${EXTENDER_TEST_LINUX_IMAGE:-europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-linux-env:latest}
         extends:
             file: common-services.yml
             service: test_remote_builder

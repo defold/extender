@@ -65,7 +65,7 @@ repositories {
 }
 
 dependencies {
-    implementation(platform("com.google.cloud:spring-cloud-gcp-dependencies:8.3.1"))
+    implementation(platform("com.google.cloud:spring-cloud-gcp-dependencies:9.0.0"))
     implementation(platform("tools.jackson:jackson-bom:${jacksonBomVersion}"))
     testImplementation(platform("org.junit:junit-bom:${junitBomVersion}"))
 
@@ -79,8 +79,8 @@ dependencies {
 
     implementation('com.google.cloud:spring-cloud-gcp-starter-storage')
     implementation('com.google.cloud:spring-cloud-gcp-starter-logging')
-    implementation('com.google.cloud:google-cloud-compute:1.113.0')
-    implementation('com.samskivert:jmustache:1.16')
+    implementation('com.google.cloud:google-cloud-compute:1.114.0')
+    implementation('com.samskivert:jmustache:1.17')
     implementation('com.android.tools.build:aapt2-proto:8.13.2-14304508')
     implementation('commons-chain:commons-chain:1.2')
     implementation('tools.jackson.core:jackson-databind')
@@ -259,9 +259,9 @@ test {
         dependsOn 'bootJar', ':manifestmergetool:mainJar'
     }
     // Opt-in knobs to shrink a local integration test run. All absent in CI, where they are no-ops.
-    //   -PtargetPlatforms=x86_64-linux,js-web   only build these targets, and only boot the
+    //   -PtargetPlatforms=x86_64-linux,wasm-web only build these targets, and only boot the
     //                                           builders they need (see docker-compose.yml profiles)
-    //   -PdefoldVersions=all|ci|latest|1.12.3   which Defold SDK versions to test against
+    //   -PdefoldVersions=all|ci|latest|1.14.2   which Defold SDK versions to test against
     //   -PreuseStack=true                       leave the docker stack running between runs
     //   -PspmE2e=true                           run the network-touching SPM service test on a Mac
     //                                           with Xcode + xcodegen installed

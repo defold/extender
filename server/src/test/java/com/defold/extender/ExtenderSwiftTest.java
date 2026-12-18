@@ -1,6 +1,7 @@
 package com.defold.extender;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -68,6 +69,13 @@ public class ExtenderSwiftTest {
             script.append("echo '").append(line).append("'\n");
         }
         write(tool, script.toString());
+        assertTrue(tool.setExecutable(true));
+    }
+
+    // Records one argument per line, so an argument split at a space shows up
+    private void fakeToolRecordingArgv(String name) throws IOException {
+        File tool = new File(toolchain, "usr/bin/" + name);
+        write(tool, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '" + toolArguments.getPath() + "'\n");
         assertTrue(tool.setExecutable(true));
     }
 
@@ -260,6 +268,73 @@ public class ExtenderSwiftTest {
         assertTrue(arguments.contains("-Xcc -fmodule-map-file=/maps/A.modulemap -Xcc -fmodule-map-file=/maps/B.modulemap "), arguments);
         assertTrue(arguments.contains("-I/checkout/B/include "), arguments);
         assertTrue(arguments.contains("-target arm64-apple-macosx"), arguments);
+    }
+
+    // The toolchain package in the layout of Xcode, with the macro plugins of the platforms beside it
+    private File packagedToolchainWithMacroPlugins() throws IOException {
+        return packagedToolchain("XcodeDefault" + env.get("XCODE_VERSION") + ".toolchain/Developer", List.of("iPhoneOS", "MacOSX"));
+    }
+
+    private File packagedToolchain(String developerPath, List<String> pluginPlatformNames) throws IOException {
+        File developerDir = new File(platformSdk, developerPath);
+        File realToolchain = new File(developerDir, "Toolchains/XcodeDefault.xctoolchain");
+        Files.createDirectories(realToolchain.toPath());
+        Files.createSymbolicLink(toolchain.toPath(), realToolchain.toPath());
+        for (String platformName : pluginPlatformNames) {
+            Files.createDirectories(macroPlugins(developerDir, platformName).toPath());
+        }
+        return developerDir.getCanonicalFile();
+    }
+
+    private static File macroPlugins(File developerDir, String platformName) {
+        return new File(developerDir, "Platforms/" + platformName + ".platform/Developer/usr/lib/swift/host/plugins");
+    }
+
+    // Verifies that the Swift compile gets the macro plugins packaged with the toolchain, from the device
+    // platform also for the simulators, as swiftc doesn't find them for an SDK outside of Xcode.app.
+    @Test
+    public void swiftModuleCompileGetsTheMacroPluginsOfTheToolchainPackage() throws Exception {
+        File developerDir = packagedToolchainWithMacroPlugins();
+        Map<String, String> platformNames = Map.of(
+                "arm64-osx", "MacOSX",
+                "x86_64-osx", "MacOSX",
+                "arm64-ios", "iPhoneOS",
+                "arm64_sim-ios", "iPhoneOS",
+                "x86_64-ios", "iPhoneOS");
+        fakeTool("swiftc");
+        for (Map.Entry<String, String> entry : platformNames.entrySet()) {
+            Files.deleteIfExists(toolArguments.toPath());
+            String arguments = compileSwiftModule(extender(entry.getKey()));
+            String expected = "-plugin-path " + macroPlugins(developerDir, entry.getValue()).getPath() + " ";
+            assertTrue(arguments.contains(expected), entry.getKey() + ": " + arguments);
+        }
+    }
+
+    // Verifies that a toolchain package from before the macro plugins still compiles Swift, without them.
+    @Test
+    public void swiftModuleCompileWithoutPackagedMacroPlugins() throws Exception {
+        packagedToolchain("XcodeDefault" + env.get("XCODE_VERSION") + ".toolchain/Developer", List.of("MacOSX"));
+        fakeTool("swiftc");
+        assertFalse(compileSwiftModule(extender("arm64_sim-ios")).contains("-plugin-path"));
+    }
+
+    // Verifies that the plugin folder stays one argument when the real path of the toolchain has a space.
+    @Test
+    public void swiftModuleCompileKeepsAMacroPluginPathWithASpaceInOneArgument() throws Exception {
+        File developerDir = packagedToolchain("Xcode 27.1.app/Contents/Developer", List.of("iPhoneOS"));
+        fakeToolRecordingArgv("swiftc");
+        List<String> arguments = List.of(compileSwiftModule(extender("arm64_sim-ios")).split("\n"));
+        int flag = arguments.indexOf("-plugin-path");
+        assertTrue(flag >= 0, String.join("\n", arguments));
+        assertEquals(macroPlugins(developerDir, "iPhoneOS").getPath(), arguments.get(flag + 1));
+    }
+
+    // Verifies that a toolchain outside of the layout of Xcode gets no plugins from the folders above it.
+    @Test
+    public void swiftModuleCompileTakesNoMacroPluginsFromAboveAToolchainOutsideOfTheXcodeLayout() throws Exception {
+        Files.createDirectories(macroPlugins(toolchain.getParentFile().getParentFile(), "iPhoneOS").toPath());
+        fakeTool("swiftc");
+        assertFalse(compileSwiftModule(extender("arm64_sim-ios")).contains("-plugin-path"));
     }
 
     private File spanLibrary() {

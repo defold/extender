@@ -28,12 +28,12 @@ env:
 
 jobs:
   integration-tests:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
     # the 'test' compose profile pulls 8 builder images; the default runner disk is not enough
     - name: Free Disk Space (Ubuntu)
-      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+      uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
       with:
         preinstalled-runtimes: false
         android: true
@@ -56,6 +56,12 @@ jobs:
     # fails fast on a compile error, before we spend minutes pulling images.
     - name: Build jars
       run: ./gradlew server:bootJar :manifestmergetool:mainJar
+    # wine fails on the Docker 29.4.2 of the runner, its seccomp profile refuses socketcall:
+    # https://github.com/actions/runner-images/issues/14790
+    - name: Set up Docker
+      uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
+      with:
+        version: v29.9.3
     - name: Login to Google Artifact registry (Docker)
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
       with:

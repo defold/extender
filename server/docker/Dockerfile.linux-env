@@ -1,3 +1,5 @@
+# Kept on Ubuntu 22.04: every engine released with ["linux", "latest"] in platform.sdks.json is
+# built here. Dockerfile.linux.ubuntu2404-env is the current Linux builder.
 FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-base-env:1.10.0
 
 ENV CLANG_VERSION=20
