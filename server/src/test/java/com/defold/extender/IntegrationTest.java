@@ -614,6 +614,21 @@ public class IntegrationTest {
     doBuild(sourceFiles, configuration);
   }
 
+  // NativeAOT has no linux-bionic-arm32 runtime, so armv7-android has no C#
+  @ParameterizedTest(name = "[{index}] {displayName} {arguments}")
+  @MethodSource("data")
+  public void buildEngineWithCSharpExtension(TestConfiguration configuration)
+      throws IOException, ExtenderClientException {
+    assumeTrue(Arrays.asList("arm64-android", "x86_64-android", "x86_64-linux").contains(configuration.platform),
+        "C# is linked here for arm64-android, x86_64-android and x86_64-linux");
+    List<ExtenderResource> sourceFiles = Lists.newArrayList(
+        new FileExtenderResource("test-data/ext_csharp/ext.manifest"),
+        new FileExtenderResource("test-data/ext_csharp/src/ext.cs"),
+        new FileExtenderResource("test-data/AndroidManifest.xml", "AndroidManifest.xml"));
+
+    doBuild(sourceFiles, configuration);
+  }
+
   @ParameterizedTest(name = "[{index}] {displayName} {arguments}")
   @MethodSource("data")
   public void buildEngineWithBaseExtension(TestConfiguration configuration)

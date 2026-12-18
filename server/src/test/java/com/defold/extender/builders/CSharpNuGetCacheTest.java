@@ -78,6 +78,27 @@ public class CSharpNuGetCacheTest {
         assertFalse(linkFlagsFor("arm64-android", root).contains("VxsortEnabled"));
     }
 
+    /**
+     * The runtime's System.Native layer (console, file and signal I/O) is its own archive; without
+     * it a Linux link ends in "undefined symbol: SystemNative_Write" and the like.
+     */
+    @Test
+    public void systemNativeIsLinkedOnLinux(@TempDir Path root) throws Exception {
+        assertTrue(linkFlagsFor("x86_64-linux", root).contains("libSystem.Native.a"));
+        assertTrue(linkFlagsFor("arm64-linux", root).contains("libSystem.Native.a"));
+        assertFalse(linkFlagsFor("x86_64-win32", root).contains("System.Native"));
+    }
+
+    @Test
+    public void elfTargetsKeepTheModulesSection(@TempDir Path root) throws Exception {
+        for (String platform : new String[] {"arm64-android", "armv7-android", "x86_64-android", "x86_64-linux", "arm64-linux"}) {
+            assertTrue(linkFlagsFor(platform, root).contains("-Wl,-z,nostart-stop-gc"), platform);
+        }
+        for (String platform : new String[] {"arm64-osx", "x86_64-osx", "arm64-ios", "x86_64-win32"}) {
+            assertFalse(linkFlagsFor(platform, root).contains("nostart-stop-gc"), platform);
+        }
+    }
+
     private static String linkFlagsFor(String platform, Path buildDir) throws Exception {
         java.util.Map<String, Object> context = new java.util.HashMap<>();
         CSharpBuilder.updateContext(platform, buildDir.toFile(), context);
