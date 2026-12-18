@@ -260,8 +260,7 @@ final class SandboxSession implements AutoCloseable {
         AtomicBoolean timedOut = new AtomicBoolean(false);
         ScheduledFuture<?> deadline = timeoutMillis <= 0 ? null : ProcessExecutor.WATCHDOG.schedule(() -> {
             timedOut.set(true);
-            abort();
-            ProcessExecutor.WATCHDOG.schedule(this::abortForcibly, FORCE_KILL_DELAY_SECONDS, TimeUnit.SECONDS);
+            abortThenForce();
         }, timeoutMillis, TimeUnit.MILLISECONDS);
         try {
             send('S', command.id, request);
@@ -291,20 +290,27 @@ final class SandboxSession implements AutoCloseable {
 
     /**
      * Ends the session without waiting for it; running commands fail. A signal, not a request
-     * on the pipe: the launcher acts on it whatever state the build left the supervisor in,
-     * and it never blocks the caller.
+     * on the pipe: the launcher acts on it whatever state the build left the supervisor in.
+     * Only a signal: Process.destroy() also closes the request stream, and that waits for a
+     * writer the supervisor does not read from.
      */
     void abort() {
         aborted = true;
-        process.destroy();
+        process.toHandle().destroy();
     }
 
     /** For a launcher that did not act on {@link #abort()}; its processes may be left running. */
     void abortForcibly() {
         if (process.isAlive()) {
             LOGGER.warn("Sandbox session launcher {} ignored SIGTERM; its processes may be left running", process.pid());
-            process.destroyForcibly();
+            process.toHandle().destroyForcibly();
         }
+    }
+
+    /** What a timeout does: {@link #abort()}, and {@link #abortForcibly()} if that was not enough. */
+    void abortThenForce() {
+        abort();
+        ProcessExecutor.WATCHDOG.schedule(this::abortForcibly, FORCE_KILL_DELAY_SECONDS, TimeUnit.SECONDS);
     }
 
     /**
@@ -329,6 +335,11 @@ final class SandboxSession implements AutoCloseable {
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
+        }
+        if (process.isAlive()) {
+            // closing would wait for a writer the launcher does not read from
+            LOGGER.warn("Sandbox session launcher {} is still running; its request stream is left open", process.pid());
+            return;
         }
         try {
             requests.close();
@@ -424,7 +435,7 @@ final class SandboxSession implements AutoCloseable {
         } catch (IOException | RuntimeException e) {
             failure = e;
             if (!aborted) {
-                // destroying the launcher closes this stream under the reader
+                // an aborted launcher may end in the middle of a frame
                 LOGGER.warn("Sandbox session: {}", e.toString());
             }
         } catch (InterruptedException e) {
@@ -433,7 +444,7 @@ final class SandboxSession implements AutoCloseable {
             ended = true;
             if (failure != null) {
                 // nothing the supervisor says can be trusted any more
-                process.destroy();
+                abort();
             }
             try {
                 diagnosticsReader.join(TimeUnit.SECONDS.toMillis(5));

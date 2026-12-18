@@ -38,11 +38,9 @@ setup() {
         echo "no template prefix at $template" >&2
         exit 66
     fi
-    if $link && [ -d "$template/drive_c" ] && [ ! -L "$template/drive_c" ]; then
-        if ! listable "$template/drive_c" || [ -z "$(entries "$template/drive_c")" ]; then
-            echo "no drive_c to link in $template" >&2
-            exit 66
-        fi
+    if [ -L "$template/drive_c" ] || ! listable "$template/drive_c" || [ -z "$(entries "$template/drive_c")" ]; then
+        echo "no drive_c in $template" >&2
+        exit 66
     fi
 
     # the session directory is the build's to replace, also by a link to where only this
@@ -53,8 +51,10 @@ setup() {
     fi
     # fails when it exists: nothing a build left at that name is written through
     mkdir "$WINEPREFIX"
+    # nor is a prefix made in part left: wine would make the rest from scratch
+    trap 'chmod -R u+rwx "$WINEPREFIX" 2>/dev/null; rm -rf -- "$WINEPREFIX"' EXIT
     entries "$template" | while IFS= read -r name; do
-        if $link && [ "$name" = drive_c ] && [ -d "$template/$name" ] && [ ! -L "$template/$name" ]; then
+        if $link && [ "$name" = drive_c ]; then
             mkdir "$WINEPREFIX/drive_c"
             entries "$template/drive_c" | while IFS= read -r sub; do
                 if [ "$sub" = users ]; then
@@ -68,6 +68,7 @@ setup() {
         fi
     done
     chmod -R u+w "$WINEPREFIX"
+    trap - EXIT
 }
 
 # The server keeps its socket and lock in /tmp/.wine-<uid>/server-<device>-<inode of the prefix>.

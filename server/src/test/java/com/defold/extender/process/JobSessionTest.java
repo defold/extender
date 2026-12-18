@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -327,6 +328,25 @@ public class JobSessionTest {
             }
             assertTimeoutPreemptively(Duration.ofSeconds(30),
                     () -> assertThrows(CommandTimeoutException.class, () -> pe.execute(args)));
+        }
+    }
+
+    @Test
+    public void setupInASessionDeafToSigtermIsTimedOut(@TempDir Path jobDir, @TempDir Path image) throws Exception {
+        // says it is ready, then neither reads a request nor ends when told to
+        Path deaf = image.resolve("deaf-launcher.sh");
+        Files.writeString(deaf, "#!/bin/bash\ntrap '' TERM\n"
+                + "printf '\\000\\000\\000\\011R\\000\\000\\000\\000\\000\\000\\000\\010'\n"
+                + "while :; do /bin/sleep 0.2; done\n");
+        Files.setPosixFilePermissions(deaf, PosixFilePermissions.fromString("rwxr-xr-x"));
+        try (ProcessExecutor pe = executor(jobDir, configuration -> {
+            configuration.setLauncherPath(deaf.toString());
+            configuration.setJobSessionSetup("/bin/true");
+        })) {
+            pe.setCommandTimeout(1000);
+            IOException e = assertTimeoutPreemptively(Duration.ofSeconds(30),
+                    () -> assertThrows(IOException.class, () -> pe.execute(sh("true"))));
+            assertTrue(e.getMessage().contains("timed out after 1000 ms"), e.getMessage());
         }
     }
 

@@ -49,6 +49,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -946,15 +947,16 @@ static void session_reap(struct session *s) {
     }
 }
 
-/* One read of a command's output; closes the pipe at its end. Returns 0 when nothing came. */
-static int session_relay(struct session_cmd *cmd, uint8_t *buf) {
+/* One read of at most max bytes of a command's output; closes the pipe at its end. Returns
+ * the number of bytes that came. */
+static size_t session_relay(struct session_cmd *cmd, uint8_t *buf, size_t max) {
     if (cmd->out_fd < 0) {
         return 0;
     }
-    ssize_t n = read(cmd->out_fd, buf, SESSION_CHUNK);
+    ssize_t n = read(cmd->out_fd, buf, max < SESSION_CHUNK ? max : SESSION_CHUNK);
     if (n > 0) {
         send_frame('O', cmd->id, buf, (uint32_t)n);
-        return 1;
+        return (size_t)n;
     }
     if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
         close(cmd->out_fd);
@@ -1031,28 +1033,34 @@ static int session_run(int abi) {
         }
         fds[0] = (struct pollfd){.fd = STDIN_FILENO, .events = POLLIN};
         fds[1] = (struct pollfd){.fd = sigchld_pipe[0], .events = POLLIN};
+        /* open descriptors only: poll refuses more entries than RLIMIT_NOFILE */
+        size_t nfds = 2;
         for (size_t i = 0; i < polled; i++) {
-            fds[i + 2] = (struct pollfd){.fd = s.cmds[i].out_fd, .events = POLLIN};
+            if (s.cmds[i].out_fd >= 0) {
+                fds[nfds++] = (struct pollfd){.fd = s.cmds[i].out_fd, .events = POLLIN};
+            }
         }
+        size_t first_lingering = nfds;
         for (size_t i = 0; i < lingering; i++) {
-            fds[polled + 2 + i] = (struct pollfd){.fd = s.lingering[i], .events = POLLIN};
+            fds[nfds++] = (struct pollfd){.fd = s.lingering[i], .events = POLLIN};
         }
-        if (poll(fds, polled + lingering + 2, -1) < 0) {
+        if (poll(fds, nfds, -1) < 0) {
             if (errno == EINTR) {
                 continue;
             }
             session_die("poll failed");
         }
 
+        size_t entry = 2;
         for (size_t i = 0; i < polled; i++) {
-            if (fds[i + 2].revents != 0) {
-                session_relay(&s.cmds[i], chunk);
+            if (s.cmds[i].out_fd >= 0 && fds[entry++].revents != 0) {
+                session_relay(&s.cmds[i], chunk, SESSION_CHUNK);
             }
         }
         size_t kept = 0;
         for (size_t i = 0; i < lingering; i++) {
             int fd = s.lingering[i];
-            if (fds[polled + 2 + i].revents != 0) {
+            if (fds[first_lingering + i].revents != 0) {
                 ssize_t n = read(fd, chunk, SESSION_CHUNK);
                 if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
                     close(fd);
@@ -1074,9 +1082,18 @@ static int session_run(int abi) {
                 i++;
                 continue;
             }
-            /* what the command itself wrote is in the pipe by now; anything it left running
-             * may keep the pipe open for good and is not waited for */
-            while (session_relay(cmd, chunk)) {
+            /* what the command itself wrote is in the pipe by now, and no more than that is
+             * read: anything it left running may write to the pipe for good */
+            int pending = 0;
+            if (cmd->out_fd < 0 || ioctl(cmd->out_fd, FIONREAD, &pending) != 0) {
+                pending = 0;
+            }
+            while (pending > 0) {
+                size_t n = session_relay(cmd, chunk, (size_t)pending);
+                if (n == 0) {
+                    break;
+                }
+                pending -= (int)n;
             }
             if (cmd->out_fd >= 0) {
                 session_linger(&s, cmd->out_fd);

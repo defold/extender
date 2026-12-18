@@ -1,6 +1,7 @@
 package com.defold.extender.process;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
@@ -9,8 +10,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
@@ -39,6 +42,23 @@ public class SandboxSessionTest {
 
     private static SandboxSession.Command start(SandboxSession session, Path dir) throws IOException {
         return session.start(List.of("/bin/true"), dir.toFile(), Map.of(), NO_LIMITS, 0);
+    }
+
+    /** A session whose peer reads no request and, on SIGTERM, does what {@code onTerm} says. */
+    private static SandboxSession deafPeer(Path dir, String onTerm) throws IOException {
+        Path script = dir.resolve("deaf-peer.sh");
+        Files.writeString(script, "#!/bin/bash\ntrap '" + onTerm + "' TERM\n" + READY + "while :; do /bin/sleep 0.2; done\n");
+        Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
+        return SandboxSession.open(List.of(script.toString()), dir.toFile(), Map.of());
+    }
+
+    /** More than a pipe holds, so the write of the request waits for the peer. */
+    private static List<String> longCommandLine() {
+        List<String> argv = new ArrayList<>(List.of("/bin/true"));
+        for (int i = 0; i < 300; i++) {
+            argv.add("x".repeat(1000));
+        }
+        return argv;
     }
 
     @Test
@@ -71,6 +91,34 @@ public class SandboxSessionTest {
             Thread.sleep(3000);
             session.abort();
             assertTimeoutPreemptively(Duration.ofSeconds(20), () -> assertThrows(IOException.class, next::waitFor));
+        }
+    }
+
+    @Test
+    public void deadlineOfARequestNotTakenDoesNotHoldTheOtherTimeouts(@TempDir Path dir) throws Exception {
+        // a launcher that takes its time to end, as one with many processes to kill does
+        try (SandboxSession session = deafPeer(dir, "/bin/sleep 3; exit 0")) {
+            Thread caller = new Thread(() -> {
+                try {
+                    session.start(longCommandLine(), dir.toFile(), Map.of(), NO_LIMITS, 500);
+                } catch (IOException e) {
+                    // timed out
+                }
+            });
+            caller.start();
+            Thread.sleep(1200);
+            // every timeout of the server is a task of this one thread
+            ProcessExecutor.WATCHDOG.submit(() -> {}).get(1, TimeUnit.SECONDS);
+            caller.join(20_000);
+            assertFalse(caller.isAlive());
+        }
+    }
+
+    @Test
+    public void peerDeafToSigtermIsKilledAtTheDeadline(@TempDir Path dir) throws Exception {
+        try (SandboxSession session = deafPeer(dir, "")) {
+            assertTimeoutPreemptively(Duration.ofSeconds(20), () -> assertThrows(CommandTimeoutException.class,
+                    () -> session.start(longCommandLine(), dir.toFile(), Map.of(), NO_LIMITS, 500)));
         }
     }
 }

@@ -62,7 +62,8 @@ Every frame is a 4-byte length, a type byte, a 4-byte command id and the payload
 What differs from one launcher per command:
 
 * A command is over when its own process exits, not when its output pipe closes: the
-  wineserver it started holds that pipe for the rest of the job.
+  wineserver it started holds that pipe for the rest of the job. Its output is what the pipe
+  holds at that moment; what is written there later is not the command's.
 * Nothing is killed when a command exits. A kill request reaches the command's process group
   only; the freeze-and-kill sweep over everything the job started runs once, when the session
   ends (stdin closed, the supervisor died, or the launcher got SIGTERM).
@@ -76,7 +77,9 @@ What differs from one launcher per command:
   new one when a command needs different grants.
 * The supervisor runs beside the build, with its uid and in its domain. It is non-dumpable, so
   the commands cannot open its frame streams through `/proc`, but they can kill it; that ends
-  their own job. The server treats what it sends as untrusted input.
+  their own job. The server treats what it sends as untrusted input. When a command or a
+  request is past its timeout and the supervisor does not answer, the server ends the session
+  with a signal to the launcher: SIGTERM, and SIGKILL five seconds later.
 
 The server uses sessions when `extender.sandbox.job-session` is set
 (`EXTENDER_SANDBOX_JOBSESSION`). A build then has up to two at a time: one for its toolchain
@@ -102,7 +105,9 @@ read-only (`EXTENDER_SANDBOX_IMAGEREADONLYPATHS`). The prefix is what a wineserv
 so a shared one would put every job, and both sessions of a job (`dotnet publish` runs
 `wine lib.exe` on the Windows images), on whichever server came first. The registry and
 `drive_c/users` are copied and the rest of `drive_c` is linked to the image's prefix; `setup
---copy` copies all of it. The cleanup removes the server's directory under `/tmp/.wine-<uid>`.
+--copy` copies all of it. A template without a `drive_c` directory of its own with something
+in it is refused, and a prefix that could not be made whole is removed: wine would make the
+missing part from scratch. The cleanup removes the server's directory under `/tmp/.wine-<uid>`.
 
 ## Why not bubblewrap / nsjail / firejail
 

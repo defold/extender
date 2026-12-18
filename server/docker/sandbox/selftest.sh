@@ -230,7 +230,7 @@ case "$out" in
     *"ready "*"closed 0") ;;
     *) fail "session did not start and close cleanly: $out" ;;
 esac
-if echo "$out" | grep -q '^exit 1 3$' && echo "$out" | grep -q '^out 1 one$' && echo "$out" | grep -q '^err$' \
+if echo "$out" | grep -q '^exit 1 3$' && echo "$out" | grep -q '^out 1 one$' && echo "$out" | grep -q -E '^(out 1 )?err$' \
         && echo "$out" | grep -q '^exit 2 1$' && echo "$out" | grep -q '^exit 3 0$'; then
     pass "session: output, exit codes and the filesystem allowlist per command"
 else
@@ -305,7 +305,8 @@ fi
     i=1
     while [ "$i" -le 300 ]; do echo "wait $i"; i=$((i + 1)); done
     echo "sleep 500"
-    echo "spawn 1000 cat /proc/[0-9]*/stat 2>/dev/null | grep -c ') Z ' ; true"
+    # zombies of this session only: its supervisor's and its launcher's
+    echo "spawn 1000 l=\$(sed 's/.*) //' /proc/\$PPID/stat | cut -d' ' -f2); cat /proc/[0-9]*/stat 2>/dev/null | sed 's/.*) //' | grep -c -E \"^Z (\$PPID|\$l) \" ; true"
     echo "wait 1000"
 } > "$tmp/zombies.script"
 out=$(session < "$tmp/zombies.script")
@@ -372,7 +373,67 @@ else
     echo "SKIP session: held output pipes (cannot raise the open file limit)"
 fi
 
-# 24. requests that are not frames end the session; a session takes no command line
+# 24. what a finished command left running writes to its output pipe faster than the frames
+#     are read: the command is over all the same, and so are the ones beside it
+if [ -x /usr/bin/perl ]; then
+    spinner="/usr/bin/perl -e 'use Fcntl; fcntl(STDOUT, F_SETFL, O_WRONLY|O_NONBLOCK); \$b = qq(a) x 65536; while (1) { syswrite(STDOUT, \$b) }'"
+    {
+        echo "spawn 2 sleep 1"
+        echo "spawn 3 sleep 300"
+        echo "spawn 1 ($spinner &) ; (cat /dev/zero &) ; ($spinner &) ; (cat /dev/zero &) ; sleep 0.5"
+        echo "sleep 3000"
+        echo "kill 3"
+        echo "wait 3"
+        echo "wait 1"
+        echo "wait 2"
+    } > "$tmp/flood.script"
+    # half a millisecond a frame: slower than the four writers
+    out=$(session < "$tmp/flood.script" | timeout -s KILL 20 /usr/bin/perl -ne 'select(undef, undef, undef, 0.0005); print if /^(exit|closed)/' | tr '\n' ' ')
+    case "$out" in
+        *"exit 1 0"*) flood_1=yes ;;
+        *) flood_1=no ;;
+    esac
+    case "$flood_1 $out" in
+        yes*"exit 2 0"*) case "$out" in
+            *"exit 3 137"*) pass "session: output left flooding does not hold the exit frames" ;;
+            *) fail "session: a kill request was held by a flooded pipe: $out" ;;
+        esac ;;
+        *) fail "session: exit frames held by a flooded pipe: $out" ;;
+    esac
+else
+    echo "SKIP session: flooded output pipe (no perl)"
+fi
+
+# 25. commands whose output is closed take no descriptor of the supervisor, and none of what
+#     poll accepts: its limit is the open file limit
+{
+    i=1
+    while [ "$i" -le 50 ]; do
+        echo "spawn $i (sleep 300 &)"
+        echo "wait $i"
+        i=$((i + 1))
+    done
+    i=101
+    while [ "$i" -le 114 ]; do
+        echo "spawn $i exec >&- 2>&-; sleep 4; touch '$tmp/quiet-$i'"
+        echo "sleep 150"
+        i=$((i + 1))
+    done
+    i=101
+    while [ "$i" -le 114 ]; do
+        echo "wait $i"
+        i=$((i + 1))
+    done
+} > "$tmp/quiet.script"
+out=$( (ulimit -n 64; session < "$tmp/quiet.script") 2>&1 | grep -a -E '^closed|poll' | tr '\n' ' ')
+quiet=$(find "$tmp" -name 'quiet-*' | wc -l)
+if [ "$quiet" -eq 14 ]; then
+    pass "session: more commands and held pipes than the open file limit"
+else
+    fail "session: $quiet of 14 commands with closed output finished under an open file limit of 64: $out"
+fi
+
+# 26. requests that are not frames end the session; a session takes no command line
 # shellcheck disable=SC2086
 printf 'not a frame' | "$SB" --session $RO --rw "$tmp" $DEV --strict >/dev/null 2>&1; rc=$?
 if [ "$rc" -eq 65 ]; then pass "session: malformed request refused"; else fail "session: malformed request gave exit $rc"; fi

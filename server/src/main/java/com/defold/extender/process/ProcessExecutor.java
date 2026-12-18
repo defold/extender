@@ -341,12 +341,7 @@ public class ProcessExecutor implements AutoCloseable {
                 // supervisor still answers; if the command is not over soon, the session goes
                 WATCHDOG.schedule(() -> {
                     if (!command.isDone()) {
-                        owner.abort();
-                        WATCHDOG.schedule(() -> {
-                            if (!command.isDone()) {
-                                owner.abortForcibly();
-                            }
-                        }, FORCE_KILL_DELAY_SECONDS, TimeUnit.SECONDS);
+                        owner.abortThenForce();
                     }
                 }, FORCE_KILL_DELAY_SECONDS, TimeUnit.SECONDS);
             }
@@ -372,7 +367,7 @@ public class ProcessExecutor implements AutoCloseable {
         AtomicBoolean timedOut = new AtomicBoolean(false);
         ScheduledFuture<?> watchdog = timeout <= 0 ? null : WATCHDOG.schedule(() -> {
             timedOut.set(true);
-            session.abort();
+            session.abortThenForce();
         }, timeout, TimeUnit.MILLISECONDS);
         StringBuilder commandOutput = new StringBuilder();
         int exitValue;
