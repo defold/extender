@@ -179,6 +179,44 @@ public class ProcessSandboxTest {
     }
 
     @Test
+    public void sessionSettingsNoCommandCouldTakeAreRefused() {
+        SandboxConfiguration value = jobSession();
+        value.setJobSessionEnv(List.of("TOOL_STATE=a\0b"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(value, true, true));
+        SandboxConfiguration name = jobSession();
+        name.setJobSessionEnv(List.of("TOOL\0STATE=a"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(name, true, true));
+        SandboxConfiguration setup = jobSession();
+        setup.setJobSessionSetup("/opt/tool/session set\0up");
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(setup, true, true));
+        SandboxConfiguration cleanup = jobSession();
+        cleanup.setJobSessionCleanup("/opt/tool/session clean\0up");
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(cleanup, true, true));
+    }
+
+    @Test
+    public void sessionLaunchTellsAGrantedPathMadeAgain(@TempDir Path jobDir, @TempDir Path caches) throws IOException {
+        Path cache = Files.createDirectory(caches.resolve("cache"));
+        Path later = caches.resolve("later");
+        ProcessSandbox sandbox = new ProcessSandbox(jobSession(), true, true);
+        SandboxPolicy policy = SandboxPolicy.toolchain().withReadOnlyPaths(List.of(cache.toString(), later.toString()));
+        ProcessSandbox.SessionLaunch started = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy);
+        assertNull(sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).differsFrom(started));
+
+        // kept open, as the launcher's rule keeps the directory it was made for
+        try (var held = Files.newDirectoryStream(cache)) {
+            Files.delete(cache);
+            Files.createDirectory(cache);
+            String difference = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).differsFrom(started);
+            assertTrue(difference != null && difference.contains(cache.toString()), difference);
+        }
+        started = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy);
+        Files.createDirectory(later);
+        // by its identity, or by its name where that is resolved through a link once it exists
+        assertTrue(sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).differsFrom(started) != null);
+    }
+
+    @Test
     public void currentDefaultsToDisabled() {
         assertFalse(ProcessSandbox.current().isEnabled());
     }

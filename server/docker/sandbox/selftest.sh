@@ -336,10 +336,10 @@ esac
 (printf 'spawn 1 sleep 300\nwait 1\n' | session > "$tmp/term.out" 2>&1) &
 sleep 1
 for p in /proc/[0-9]*; do
-    if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q "^$SB --session .*$tmp"; then
+    if tr '\0' ' ' 2>/dev/null < "$p/cmdline" | grep -q "^$SB --session .*$tmp"; then
         ppid=$(sed 's/.*) . \([0-9]*\) .*/\1/' "$p/stat" 2>/dev/null)
         # the launcher, not the supervisor it forked
-        if ! tr '\0' ' ' < "/proc/$ppid/cmdline" 2>/dev/null | grep -q "^$SB --session"; then
+        if ! tr '\0' ' ' 2>/dev/null < "/proc/$ppid/cmdline" | grep -q "^$SB --session"; then
             kill -TERM "${p#/proc/}"
         fi
     fi

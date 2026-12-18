@@ -74,7 +74,9 @@ What differs from one launcher per command:
   the wineserver has those of the first wine command of the job, so a CPU limit ends it in the
   middle of a long build. Wine clients do not notice their server dying and wait until the
   command timeout. Grants and the network mode are fixed for the session: the server starts a
-  new one when a command needs different grants.
+  new one when a command needs different grants, and also when a path the command is granted
+  was made, or removed and made again, after the session started. A rule is for the file or
+  directory the launcher found at the name, not for the name.
 * The supervisor runs beside the build, with its uid and in its domain. It is non-dumpable, so
   the commands cannot open its frame streams through `/proc`, but they can kill it; that ends
   their own job. The server treats what it sends as untrusted input. When a command or a
@@ -96,8 +98,12 @@ says it with three more settings, all optional:
 
 The session directories are in the job directory, so the build can replace them. The server
 refuses a link it finds at a session directory's name when it starts a command, but a build
-that is running can put one there afterwards: a setup or cleanup command must not follow a
-link at that name, as the resolver session can write where the toolchain session cannot.
+that is running can put one there afterwards, also while the setup runs. The setup and the
+commands after it then act through that link with the grants of their session, and the
+resolver session can write where the toolchain session cannot. This is not closed. A setup
+command should refuse a link that is there when it starts and a cleanup command should do
+nothing when it finds one, as the wine script does. The server runs no command in a session
+whose setup failed, so what a failed setup made in part is never used.
 
 The wine images use all three (`Dockerfile.wine-env`, `wine/job-session.sh`). Every session
 gets a wine prefix of its own, `{session}/wineprefix`, made from the image's, which is granted
@@ -106,8 +112,9 @@ so a shared one would put every job, and both sessions of a job (`dotnet publish
 `wine lib.exe` on the Windows images), on whichever server came first. The registry and
 `drive_c/users` are copied and the rest of `drive_c` is linked to the image's prefix; `setup
 --copy` copies all of it. A template without a `drive_c` directory of its own with something
-in it is refused, and a prefix that could not be made whole is removed: wine would make the
-missing part from scratch. The cleanup removes the server's directory under `/tmp/.wine-<uid>`.
+in it is refused, and so is one with an entry of `drive_c` that cannot be read: wine would
+make the missing part from scratch. The cleanup removes the server's directory under
+`/tmp/.wine-<uid>`.
 
 ## Why not bubblewrap / nsjail / firejail
 

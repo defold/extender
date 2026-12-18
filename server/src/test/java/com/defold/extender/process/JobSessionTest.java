@@ -184,6 +184,55 @@ public class JobSessionTest {
     }
 
     @Test
+    public void grantedDirectoryMadeAgainBetweenCommandsIsGrantedAgain(@TempDir Path jobDir, @TempDir Path caches)
+            throws Exception {
+        Path cache = Files.createDirectory(caches.resolve("cache"));
+        Files.writeString(cache.resolve("artifact"), "first");
+        Path tools = Files.createDirectory(jobDir.resolve("tools"));
+        try (ProcessExecutor pe = executor(jobDir)) {
+            pe.setPolicy(SandboxPolicy.toolchain().withReadOnlyPaths(List.of(cache.toString()))
+                    .withReadWriteExecPaths(List.of(tools.toString())));
+            String makeTool = "printf '#!/bin/sh\\necho tool-ran\\n' > tools/tool && chmod +x tools/tool";
+            pe.execute(sh(makeTool + " && ./tools/tool && cat " + cache.resolve("artifact")));
+            assertTrue(pe.getOutput().endsWith("first"), pe.getOutput());
+
+            // the rules of the session are for the directories that were there when it started
+            pe.execute(sh("rm -rf tools && mkdir tools && " + makeTool));
+            Files.delete(cache.resolve("artifact"));
+            Files.delete(cache);
+            Files.createDirectory(cache);
+            Files.writeString(cache.resolve("artifact"), "second");
+            pe.execute(sh("./tools/tool && cat " + cache.resolve("artifact")));
+            assertTrue(pe.getOutput().contains("tool-ran"), pe.getOutput());
+            assertTrue(pe.getOutput().endsWith("second"), pe.getOutput());
+        }
+    }
+
+    @Test
+    public void grantedDirectoryMadeAgainBesideARunningCommandFailsTheNext(@TempDir Path jobDir, @TempDir Path caches)
+            throws Exception {
+        Path cache = Files.createDirectory(caches.resolve("cache"));
+        try (ProcessExecutor pe = executor(jobDir)) {
+            pe.setPolicy(SandboxPolicy.toolchain().withReadOnlyPaths(List.of(cache.toString())));
+            Thread running = new Thread(() -> {
+                try {
+                    pe.execute(sh("echo x > started; sleep 5"));
+                } catch (Exception e) {
+                    // ended with the session
+                }
+            });
+            running.start();
+            awaitFile(jobDir.resolve("started"));
+            Files.delete(cache);
+            Files.createDirectory(cache);
+            IOException refused = assertThrows(IOException.class, () -> pe.execute(sh("true")));
+            assertTrue(refused.getMessage().contains(cache.toString()), refused.getMessage());
+            assertTrue(refused.getMessage().contains("still running"), refused.getMessage());
+            running.join(20_000);
+        }
+    }
+
+    @Test
     public void sessionKilledByTheBuildFailsTheCommandAndIsReplaced(@TempDir Path jobDir) throws Exception {
         try (ProcessExecutor pe = executor(jobDir)) {
             IOException failure = assertThrows(IOException.class, () -> pe.execute(sh("kill -9 $PPID; sleep 30")));

@@ -56,7 +56,7 @@ public class ProcessExecutor implements AutoCloseable {
 
     private static final class SessionSlot {
         SandboxSession session;
-        List<String> argv;
+        ProcessSandbox.SessionLaunch started;
         /** The image's setup command has run in a session of this kind; once per job. */
         boolean setUp;
         /** Why it failed: the commands that waited for it fail the same way. */
@@ -277,10 +277,10 @@ public class ProcessExecutor implements AutoCloseable {
                 if (closed) {
                     throw new IOException("the job's sandbox sessions are closed");
                 }
-                if (slot.session != null && !(slot.session.isAlive() && launch.sessionArgv().equals(slot.argv))) {
+                String difference = slot.session == null ? null : launch.differsFrom(slot.started);
+                if (slot.session != null && !(slot.session.isAlive() && difference == null)) {
                     if (slot.session.isAlive() && slot.session.activeCommands() > 0) {
-                        throw new IOException("its sandbox grants differ from those of the commands still running "
-                                + "in the job's sandbox session");
+                        throw new IOException(difference + ", and commands are still running in it");
                     }
                     slot.session.close();
                     slot.session = null;
@@ -304,7 +304,7 @@ public class ProcessExecutor implements AutoCloseable {
                         slot.setUp = true;
                     }
                     slot.session = opened;
-                    slot.argv = launch.sessionArgv();
+                    slot.started = launch;
                 }
                 owner = slot.session;
             }

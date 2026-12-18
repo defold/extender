@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -89,8 +90,8 @@ public final class ProcessSandbox {
         this.jobSessions = configuration.isEnabled() && configuration.isJobSession() && launcherSessions
                 && backend == SandboxConfiguration.Backend.LANDLOCK;
         this.sessionEnv = parseSessionEnv(configuration.getJobSessionEnv());
-        this.sessionSetup = List.copyOf(CommandLineTokenizer.parse(configuration.getJobSessionSetup()));
-        this.sessionCleanup = List.copyOf(CommandLineTokenizer.parse(configuration.getJobSessionCleanup()));
+        this.sessionSetup = sessionCommand("job-session-setup", configuration.getJobSessionSetup());
+        this.sessionCleanup = sessionCommand("job-session-cleanup", configuration.getJobSessionCleanup());
         this.inheritedEnv = Map.copyOf(inheritedEnv);
         this.realHome = realHome.toAbsolutePath().normalize();
         List<Pattern> patterns = new ArrayList<>();
@@ -191,11 +192,47 @@ public final class ProcessSandbox {
     /**
      * What a command needs to run in a job session.
      *
-     * @param sessionArgv the launcher invocation of the session the command belongs in; two
-     *                    commands can share a session exactly when these are equal
+     * @param sessionArgv the launcher invocation of the session the command belongs in
      * @param env         the command's complete environment
+     * @param granted     what each granted path named when this was prepared: the launcher's
+     *                    rule is for the file or directory it finds at the name, not for the
+     *                    name, so one made again since is not granted in a running session
      */
-    record SessionLaunch(List<String> sessionArgv, Map<String, String> env, SandboxSession.Limits limits) {}
+    record SessionLaunch(List<String> sessionArgv, Map<String, String> env, SandboxSession.Limits limits,
+            Map<Path, String> granted) {
+        /**
+         * Why a command with this launch does not belong in a session started with
+         * {@code started}; null when it does.
+         */
+        String differsFrom(SessionLaunch started) {
+            if (!sessionArgv.equals(started.sessionArgv)) {
+                return "its sandbox grants differ from those the session was started with";
+            }
+            for (Map.Entry<Path, String> grant : granted.entrySet()) {
+                if (!grant.getValue().equals(started.granted.get(grant.getKey()))) {
+                    return grant.getKey() + ", which it is granted, was made or made again after the session started";
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final String ABSENT = "absent";
+
+    /** The launcher skips a path that is not there, so that is an identity too. */
+    private static Map<Path, String> identities(List<Path> paths) {
+        Map<Path, String> identities = new LinkedHashMap<>();
+        for (Path path : paths) {
+            String identity;
+            try {
+                identity = String.valueOf(Files.readAttributes(path, BasicFileAttributes.class).fileKey());
+            } catch (IOException e) {
+                identity = ABSENT;
+            }
+            identities.put(path, identity);
+        }
+        return Collections.unmodifiableMap(identities);
+    }
 
     /** The image's command to run in a session before the job's first command; empty: none. */
     List<String> sessionSetup() {
@@ -220,6 +257,13 @@ public final class ProcessSandbox {
         return new Launch(buildLandlockArgv(sessionCleanup, job, overlayEnv, policy), env);
     }
 
+    private static List<String> sessionCommand(String setting, String commandLine) {
+        if (commandLine != null && commandLine.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("extender.sandbox." + setting + ": NUL character in the command line");
+        }
+        return List.copyOf(CommandLineTokenizer.parse(commandLine));
+    }
+
     private static Map<String, String> parseSessionEnv(List<String> entries) {
         Map<String, String> parsed = new LinkedHashMap<>();
         for (String raw : entries) {
@@ -230,6 +274,10 @@ public final class ProcessSandbox {
             int separator = entry.indexOf('=');
             if (separator <= 0) {
                 throw new IllegalArgumentException("extender.sandbox.job-session-env: expected NAME=value, got " + entry);
+            }
+            if (entry.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("extender.sandbox.job-session-env: NUL character in the entry of "
+                        + entry.substring(0, separator).replace('\0', '?'));
             }
             parsed.put(entry.substring(0, separator), entry.substring(separator + 1));
         }
@@ -266,7 +314,8 @@ public final class ProcessSandbox {
         List<String> argv = new ArrayList<>();
         argv.add(configuration.getLauncherPath());
         argv.add("--session");
-        addLandlockGrants(argv, job, overlayEnv, policy);
+        // before the launcher starts: a path replaced in between then counts as changed
+        Map<Path, String> granted = identities(addLandlockGrants(argv, job, overlayEnv, policy));
         if (configuration.isStrict()) {
             argv.add("--strict");
         }
@@ -277,7 +326,7 @@ public final class ProcessSandbox {
         putSessionEnv(env, job, policy.isResolver());
         return new SessionLaunch(List.copyOf(argv), env,
                 new SandboxSession.Limits(limits.getCpuSeconds(), limits.getMaxProcesses(), maxFileSize,
-                        limits.getMaxOpenFiles()));
+                        limits.getMaxOpenFiles()), granted);
     }
 
     /** The job directory as the backend names it, as given, and with every link resolved. */
@@ -375,9 +424,15 @@ public final class ProcessSandbox {
         return argv;
     }
 
-    private void addLandlockGrants(List<String> argv, JobDir job, Map<String, String> overlayEnv, SandboxPolicy policy)
+    /** Returns the paths granted. */
+    private List<Path> addLandlockGrants(List<String> argv, JobDir job, Map<String, String> overlayEnv, SandboxPolicy policy)
             throws IOException {
         PathGrants grants = collectPaths(job, overlayEnv, policy);
+        List<Path> granted = new ArrayList<>();
+        granted.add(job.path());
+        granted.addAll(grants.readOnly());
+        granted.addAll(grants.readWrite());
+        granted.addAll(grants.readWriteExec());
         // the launcher re-checks the writable grants inside it on the descriptors it grants,
         // since a parallel command of the same job can swap a directory for a link meanwhile
         argv.add("--job");
@@ -396,6 +451,7 @@ public final class ProcessSandbox {
         }
         argv.add("--net");
         argv.add(policy.network() == SandboxPolicy.Network.ALL ? "all" : "none");
+        return granted;
     }
 
     List<String> buildSeatbeltArgv(List<String> args, JobDir job, Path home, Map<String, String> overlayEnv,

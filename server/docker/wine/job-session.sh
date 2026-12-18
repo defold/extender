@@ -51,14 +51,17 @@ setup() {
     fi
     # fails when it exists: nothing a build left at that name is written through
     mkdir "$WINEPREFIX"
-    # nor is a prefix made in part left: wine would make the rest from scratch
-    trap 'chmod -R u+rwx "$WINEPREFIX" 2>/dev/null; rm -rf -- "$WINEPREFIX"' EXIT
+    # a prefix made in part stays when this fails: the server runs no command of the session
+    # then, and removing by name would follow a link the build put there meanwhile
     entries "$template" | while IFS= read -r name; do
         if $link && [ "$name" = drive_c ]; then
             mkdir "$WINEPREFIX/drive_c"
             entries "$template/drive_c" | while IFS= read -r sub; do
                 if [ "$sub" = users ]; then
                     cp -R -P "$template/drive_c/$sub" "$WINEPREFIX/drive_c/$sub"
+                elif [ ! -r "$template/drive_c/$sub" ] || { [ -d "$template/drive_c/$sub" ] && [ ! -x "$template/drive_c/$sub" ]; }; then
+                    echo "$template/drive_c/$sub cannot be read" >&2
+                    exit 66
                 else
                     ln -s "$template/drive_c/$sub" "$WINEPREFIX/drive_c/$sub"
                 fi
@@ -68,7 +71,6 @@ setup() {
         fi
     done
     chmod -R u+w "$WINEPREFIX"
-    trap - EXIT
 }
 
 # The server keeps its socket and lock in /tmp/.wine-<uid>/server-<device>-<inode of the prefix>.

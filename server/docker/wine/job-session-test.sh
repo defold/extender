@@ -94,12 +94,17 @@ if [ "$(id -u)" != 0 ]; then
     echo registry > "$work/image/part/system.reg"
     echo profile > "$work/image/part/drive_c/users/extender/ntuser.ini"
     chmod 000 "$work/image/part/drive_c/users/extender/ntuser.ini"
+    WINEPREFIX=$work/job/session/part1
     check "a template with a profile that cannot be read is refused" fails sh "$script" setup "$work/image/part"
-    check "and the prefix made in part is not left" test ! -e "$WINEPREFIX"
     chmod 644 "$work/image/part/drive_c/users/extender/ntuser.ini"
     chmod 000 "$work/image/part/system.reg"
+    WINEPREFIX=$work/job/session/part2
     check "a template with a registry that cannot be read is refused" fails sh "$script" setup "$work/image/part"
-    check "and the prefix made in part is not left" test ! -e "$WINEPREFIX"
+    chmod 644 "$work/image/part/system.reg"
+    chmod 000 "$work/image/part/drive_c/windows"
+    WINEPREFIX=$work/job/session/part3
+    check "a template with a Windows directory that cannot be read is refused" fails sh "$script" setup "$work/image/part"
+    WINEPREFIX=$work/job/session/relative
 else
     echo "skip the unreadable template: root reads everything"
 fi
