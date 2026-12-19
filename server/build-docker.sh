@@ -51,7 +51,7 @@ for request in $REQUESTED; do
             INSTALL="wine winsdk-2022_144435207 winsdk-2026_145136231"
             ;;
         xbox)
-            INSTALL="wine winsdk-2026_145136231 xbox-251002"
+            INSTALL="wine winsdk-2026_145136231 xbox-251002 xbox-261000"
             ;;
         linux)
             # Dockerfile.linux-env stays at its published Ubuntu 22.04 version for the engines

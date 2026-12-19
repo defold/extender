@@ -227,6 +227,21 @@ services:
             default:
                 aliases:
                     - xbox-251002
+    xbox_261000-dev:
+        image: europe-west1-docker.pkg.dev/extender-426409/extender-xbox-private-registry/extender-xbox-261000-env:latest
+        extends:
+            file: common-services.yml
+            service: remote_builder
+        environment:
+            - INSTANCE_ID=xbox-261000-local
+        profiles:
+            - all
+            - consoles
+            - xbox
+        networks:
+            default:
+                aliases:
+                    - xbox-261000
 
     # services for integration testing
     #
