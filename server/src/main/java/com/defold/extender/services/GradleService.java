@@ -2,9 +2,13 @@ package com.defold.extender.services;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import com.defold.extender.ExtenderBuildState;
@@ -16,7 +20,10 @@ import io.micrometer.core.instrument.binder.BaseUnits;
 
 @Service
 public class GradleService {
+    private static final Logger LOGGER = LoggerFactory.getLogger(GradleService.class);
+
     private final GradleServiceInterface gradleService;
+    private volatile long cacheSize;
 
     public GradleService(GradleServiceInterface service,
                         MeterRegistry registry) {
@@ -34,10 +41,17 @@ public class GradleService {
     }
 
     public long getCacheSize() {
+        return cacheSize;
+    }
+
+    // Measuring walks the whole Gradle home, which is too slow to do on every metrics scrape
+    @Scheduled(fixedDelayString="${extender.gradle.cache-size-update-interval:300000}")
+    public void updateCacheSize() {
         try {
-            return gradleService.getCacheSize();
-        } catch (IOException exc) {
-            return 0;
+            cacheSize = gradleService.getCacheSize();
+        } catch (IOException | UncheckedIOException exc) {
+            // a running build can delete files during the walk
+            LOGGER.warn("Failed to measure the Gradle cache size, keeping the previous value", exc);
         }
     }
 }
