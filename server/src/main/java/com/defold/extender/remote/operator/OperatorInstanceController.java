@@ -214,7 +214,7 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         }
         Touch touch = touch(instanceId);
         if (touch.response() instanceof Ok ok) {
-            return ok.state().warm();
+            return ok.state().warm() && !knownNotWarm(instanceId);
         }
         Failure failure = (Failure) touch.response();
         if (!failure.kind().transientFailure()) {

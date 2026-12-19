@@ -6,6 +6,8 @@ import static com.defold.extender.remote.operator.StubOperator.state;
 import static com.defold.extender.remote.operator.StubOperator.waking;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -316,6 +318,18 @@ class OperatorInstanceControllerTest {
         assertThat(c.tryTouchInstance(BUILDER)).isTrue();
         assertThat(c.tryTouchInstance("mac-external")).isTrue();
         assertThat(operator.count("POST")).isEqualTo(2);
+    }
+
+    @Test
+    void lateReadyDoesNotOverrideANewerWaking() {
+        TouchApiClient client = mock(TouchApiClient.class);
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, sleeps::add);
+        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+            now++;
+            c.keepInstanceAlive(BUILDER); // sent later, answered earlier
+            return new TouchApiResponse.Ok(new BuilderState(Phase.READY, false));
+        }).thenReturn(new TouchApiResponse.Ok(new BuilderState(Phase.WAKING, false)));
+        assertThat(c.tryTouchInstance(BUILDER)).isFalse();
     }
 
     // --- shared polling ---

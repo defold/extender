@@ -67,6 +67,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -188,26 +189,36 @@ public class RemoteEngineBuilder {
 
         Thread.currentThread().setName(String.format("remote-build-wait-%s", jobDirectory.getName()));
         String instanceId = remoteInstanceConfig.getInstanceId();
-        // Whoever sets it first owns the outcome of the job: the build or the interrupted wait.
+        // Whoever sets it first owns the outcome of the job: the build or the failed wait.
         AtomicBoolean claimed = new AtomicBoolean();
+        AtomicLong wakeTime = new AtomicLong();
         Timer wakeTimer = new Timer();
-        long wakeTime = 0;
         try {
             for (int attempt = 1; ; ++attempt) {
                 wakeTimer.start();
                 boolean ready = touchInstance(instanceId);
-                wakeTime += wakeTimer.start();
+                wakeTime.addAndGet(wakeTimer.start());
 
                 // The instance can leave the ready state while the build is queued, so it's checked again
                 // on the build thread. Not endlessly: an instance that keeps restarting must not hold the build.
                 boolean checkAgain = ready && attempt < MAX_WAKE_ATTEMPTS;
-                long totalWakeTime = wakeTime;
                 FutureTask<Boolean> build = new FutureTask<>(() -> {
-                    if (checkAgain && !tryTouchInstance(instanceId)) {
-                        return false;
+                    if (checkAgain) {
+                        Timer checkTimer = new Timer();
+                        checkTimer.start();
+                        boolean stillReady = tryTouchInstance(instanceId);
+                        wakeTime.addAndGet(checkTimer.start());
+                        if (!stillReady) {
+                            return false;
+                        }
                     }
                     if (claimed.compareAndSet(false, true)) {
-                        build(remoteInstanceConfig, projectDirectory, platform, sdkVersion, jobDirectory, metricsWriter, totalWakeTime);
+                        try {
+                            build(remoteInstanceConfig, projectDirectory, platform, sdkVersion, jobDirectory, metricsWriter, wakeTime.get());
+                        } catch (Throwable e) {
+                            // reported here, because an interrupted wait doesn't look at the build anymore
+                            failBuild(jobDirectory, "Failed to build remotely.", e);
+                        }
                     }
                     return true;
                 });
@@ -226,9 +237,10 @@ public class RemoteEngineBuilder {
             if (claimed.compareAndSet(false, true)) {
                 failBuild(jobDirectory, "Extender service is shutting down.", null);
             }
-        } catch (ExecutionException e) {
-            LOGGER.error(Markers.SERVER_ERROR, "Remote build failed", e.getCause());
-            failBuild(jobDirectory, "Failed to build remotely.", e.getCause());
+        } catch (Throwable e) {
+            if (claimed.compareAndSet(false, true)) {
+                failBuild(jobDirectory, "Failed to build remotely.", e);
+            }
         }
     }
 
@@ -246,22 +258,28 @@ public class RemoteEngineBuilder {
         }
     }
 
-    // For a job that ends outside of build(), which reports its own failures.
+    // For a failure that build() hasn't reported. A result that is already there stays as it is.
     private void failBuild(File jobDirectory, String message, Throwable cause) {
         String jobName = jobDirectory.getName();
+        if (cause != null) {
+            LOGGER.error(Markers.SERVER_ERROR, String.format("Remote build of job %s failed", jobName), cause);
+        }
         File resultDir = new File(jobResultLocation.getAbsolutePath(), jobName);
         resultDir.mkdirs();
-        try {
-            writeErrorFile(resultDir, writer -> {
-                writer.println(message);
-                if (cause != null) {
-                    cause.printStackTrace(writer);
-                }
-            });
-        } catch (IOException e) {
-            LOGGER.error(Markers.SERVER_ERROR, String.format("Could not write error file of job %s", jobName), e);
+        boolean successful = new File(resultDir, BuilderConstants.BUILD_RESULT_FILENAME).exists();
+        if (!successful && !new File(resultDir, BuilderConstants.BUILD_ERROR_FILENAME).exists()) {
+            try {
+                writeErrorFile(resultDir, writer -> {
+                    writer.println(message);
+                    if (cause != null) {
+                        cause.printStackTrace(writer);
+                    }
+                });
+            } catch (IOException e) {
+                LOGGER.error(Markers.SERVER_ERROR, String.format("Could not write error file of job %s", jobName), e);
+            }
         }
-        buildProgressService.reporterFor(jobName).terminal(false, message);
+        buildProgressService.reporterFor(jobName).terminal(successful, successful ? "Build succeeded" : message);
         deleteJobDirectory(jobDirectory);
     }
 
@@ -510,10 +528,12 @@ public class RemoteEngineBuilder {
         return true;
     }
 
-    private boolean tryTouchInstance(String instanceId) {
+    private boolean tryTouchInstance(String instanceId) throws InterruptedException {
         if (instanceService != null) {
             try {
                 return instanceService.tryTouchInstance(instanceId);
+            } catch(InterruptedException exc) {
+                throw exc;
             } catch(Exception exc) {
                 LOGGER.error(Markers.INSTANCE_MANAGER_ERROR, String.format("Exception during touch instance '%s'", instanceId), exc);
             }
@@ -521,10 +541,12 @@ public class RemoteEngineBuilder {
         return true;
     }
 
-    private void keepInstanceAlive(String instanceId) {
+    private void keepInstanceAlive(String instanceId) throws InterruptedException {
         if (instanceService != null) {
             try {
                 instanceService.keepInstanceAlive(instanceId);
+            } catch(InterruptedException exc) {
+                throw exc;
             } catch(Exception exc) {
                 LOGGER.error(Markers.INSTANCE_MANAGER_ERROR, String.format("Exception during keep alive of instance '%s'", instanceId), exc);
             }

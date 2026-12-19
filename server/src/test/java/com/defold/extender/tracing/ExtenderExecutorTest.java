@@ -9,6 +9,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -69,5 +71,25 @@ public class ExtenderExecutorTest {
 
         // The context is closed: the interrupted build reported its failure before close() returned.
         assertThat(tmpDir.resolve("results").resolve("job").resolve("error.txt")).content().contains("shutting down");
+    }
+
+    @Test
+    @Timeout(60)
+    public void waitExecutorGivesInterruptedBuildsTimeToReport() throws Exception {
+        ExtenderExecutor.RemoteBuildWaitExecutor executor = new ExtenderExecutor.RemoteBuildWaitExecutor();
+        CountDownLatch waiting = new CountDownLatch(1);
+        AtomicBoolean reported = new AtomicBoolean();
+        executor.execute(() -> {
+            try {
+                waiting.countDown();
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(500));
+                reported.set(true);
+            }
+        });
+        waiting.await();
+        executor.destroy();
+        assertThat(reported).isTrue();
     }
 }
