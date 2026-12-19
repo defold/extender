@@ -1,5 +1,6 @@
 package com.defold.extender.cache;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -22,6 +23,12 @@ public class ExtensionCompileFingerprintTest {
 
     @TempDir
     Path directory;
+
+    // The temporary directory of macOS is behind a link, and dependencies behind links are declined.
+    @BeforeEach
+    public void resolveLinks() throws IOException {
+        directory = directory.toRealPath();
+    }
 
     @Test
     public void identicalJobsIgnoreObjectNamesAndUploadMetadata() throws IOException {
