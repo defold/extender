@@ -7,6 +7,8 @@ import static com.defold.extender.remote.operator.StubOperator.waking;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -30,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
@@ -351,8 +354,8 @@ class OperatorInstanceControllerTest {
     private OperatorInstanceController lookupDuringTouch(String touch, String lookup) {
         TouchApiClient client = mock(TouchApiClient.class);
         OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, sleeps::add);
-        when(client.state(BUILDER)).thenReturn(answer(lookup));
-        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+        when(client.state(eq(BUILDER), any())).thenReturn(answer(lookup));
+        when(client.touch(eq(BUILDER), any())).thenAnswer(invocation -> {
             now++;
             c.getInstanceState(BUILDER);
             return answer(touch);
@@ -377,8 +380,8 @@ class OperatorInstanceControllerTest {
     void lateLookupAnswerDoesNotEraseANewerReady() {
         TouchApiClient client = mock(TouchApiClient.class);
         OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, sleeps::add);
-        when(client.touch(BUILDER)).thenReturn(answer("READY"));
-        when(client.state(BUILDER)).thenAnswer(invocation -> {
+        when(client.touch(eq(BUILDER), any())).thenReturn(answer("READY"));
+        when(client.state(eq(BUILDER), any())).thenAnswer(invocation -> {
             now++;
             c.keepInstanceAlive(BUILDER);
             return answer("404");
@@ -506,7 +509,7 @@ class OperatorInstanceControllerTest {
             TouchApiClient client = new TouchApiClient(URI.create("http://127.0.0.1:" + server.getLocalPort()), tokens,
                     Duration.ofMillis(500), Duration.ofMillis(500));
             clients.add(client);
-            TouchApiResponse answer = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> client.touch(BUILDER));
+            TouchApiResponse answer = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> client.touch(BUILDER, () -> { }));
             assertThat(((TouchApiResponse.Failure) answer).kind()).isEqualTo(TouchApiResponse.Kind.UNREACHABLE);
         }
     }
@@ -558,11 +561,11 @@ class OperatorInstanceControllerTest {
     void newerReadyReleasesABuildWhoseTouchHangs() throws Exception {
         CountDownLatch released = new CountDownLatch(1);
         TouchApiClient client = mock(TouchApiClient.class);
-        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+        when(client.touch(eq(BUILDER), any())).thenAnswer(invocation -> {
             released.await();
             return answer("WAKING");
         });
-        when(client.state(BUILDER)).thenReturn(answer("READY"));
+        when(client.state(eq(BUILDER), any())).thenReturn(answer("READY"));
         OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER),
                 new OperatorInstanceController.Timing(Duration.ofSeconds(20), Duration.ofMillis(100), Duration.ofSeconds(10)));
         try (ExecutorService builds = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -586,11 +589,11 @@ class OperatorInstanceControllerTest {
     void buildThatJoinsAHungTouchSeesTheNewerReady(boolean wait) throws Exception {
         CountDownLatch released = new CountDownLatch(1);
         TouchApiClient client = mock(TouchApiClient.class);
-        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+        when(client.touch(eq(BUILDER), any())).thenAnswer(invocation -> {
             released.await();
             return answer("WAKING");
         });
-        when(client.state(BUILDER)).thenReturn(answer("READY"));
+        when(client.state(eq(BUILDER), any())).thenReturn(answer("READY"));
         OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER),
                 new OperatorInstanceController.Timing(Duration.ofSeconds(20), Duration.ofMillis(100), Duration.ofSeconds(10)));
         c.keepInstanceAlive(BUILDER);
@@ -615,11 +618,11 @@ class OperatorInstanceControllerTest {
     void readySeenBetweenTwoTouchesReleasesTheBuildBeforeTheNextOneEnds() throws Exception {
         CountDownLatch released = new CountDownLatch(1);
         TouchApiClient client = mock(TouchApiClient.class);
-        when(client.touch(BUILDER)).thenReturn(answer("WAKING")).thenAnswer(invocation -> {
+        when(client.touch(eq(BUILDER), any())).thenReturn(answer("WAKING")).thenAnswer(invocation -> {
             released.await();
             return answer("WAKING");
         });
-        when(client.state(BUILDER)).thenReturn(answer("READY"));
+        when(client.state(eq(BUILDER), any())).thenReturn(answer("READY"));
         AtomicReference<OperatorInstanceController> c = new AtomicReference<>();
         c.set(new OperatorInstanceController(client, Set.of(BUILDER),
                 new OperatorInstanceController.Timing(Duration.ofMinutes(1), Duration.ofSeconds(20), Duration.ofNanos(1)),
@@ -632,6 +635,58 @@ class OperatorInstanceControllerTest {
         } finally {
             released.countDown();
         }
+    }
+
+    private OperatorInstanceController controllerWithSynchronousTouches(TouchApiClient client) {
+        return new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, d -> now += d.toNanos(), Runnable::run);
+    }
+
+    @Test
+    void touchIsNewerThanALookupThatOvertookItsConnect() throws Exception {
+        TouchApiClient client = mock(TouchApiClient.class);
+        OperatorInstanceController c = controllerWithSynchronousTouches(client);
+        when(client.state(eq(BUILDER), any())).thenReturn(answer("READY"));
+        when(client.touch(eq(BUILDER), any())).thenAnswer(invocation -> {
+            advance(Duration.ofSeconds(1));
+            c.getInstanceState(BUILDER);
+            advance(Duration.ofSeconds(1));
+            invocation.<Runnable>getArgument(1).run();
+            return answer("WAKING");
+        });
+        assertThat(c.tryTouchInstance(BUILDER)).isFalse();
+    }
+
+    @Test
+    void lookupIsNewerThanATouchThatOvertookItsConnect() throws Exception {
+        TouchApiClient client = mock(TouchApiClient.class);
+        OperatorInstanceController c = controllerWithSynchronousTouches(client);
+        when(client.touch(eq(BUILDER), any())).thenReturn(answer("WAKING"));
+        when(client.state(eq(BUILDER), any())).thenAnswer(invocation -> {
+            advance(Duration.ofSeconds(1));
+            c.keepInstanceAlive(BUILDER);
+            advance(Duration.ofSeconds(1));
+            invocation.<Runnable>getArgument(1).run();
+            return answer("READY");
+        });
+        assertThat(c.getInstanceState(BUILDER)).isEqualTo(InstanceState.RUNNING);
+    }
+
+    @Test
+    void clientReportsTheSendingOnlyOfRequestsWithAConnection() throws Exception {
+        operator.onTouch(ready());
+        AtomicInteger sent = new AtomicInteger();
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        client.touch(BUILDER, sent::incrementAndGet);
+        assertThat(sent).hasValue(1);
+        URI closed;
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            closed = URI.create("http://127.0.0.1:" + server.getLocalPort());
+        }
+        TouchApiClient refused = new TouchApiClient(closed, tokens);
+        clients.add(refused);
+        refused.touch(BUILDER, sent::incrementAndGet);
+        assertThat(sent).hasValue(1);
     }
 
     @Test
@@ -704,8 +759,8 @@ class OperatorInstanceControllerTest {
     void shortWaitTimeoutFailsOpenWhileTheTouchHangs(String phase, boolean proceeds) throws Exception {
         CountDownLatch released = new CountDownLatch(1);
         TouchApiClient client = mock(TouchApiClient.class);
-        when(client.state(BUILDER)).thenReturn(answer(phase));
-        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+        when(client.state(eq(BUILDER), any())).thenReturn(answer(phase));
+        when(client.touch(eq(BUILDER), any())).thenAnswer(invocation -> {
             released.await();
             return answer(phase);
         });
@@ -954,7 +1009,7 @@ class OperatorInstanceControllerTest {
         assertThatThrownBy(() -> new OperatorInstanceController(client, Set.of("../admin"), TIMING))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("not a DNS-1123 label");
-        assertThatThrownBy(() -> client.touch("Bad_Name")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.touch("Bad_Name", () -> { })).isInstanceOf(IllegalArgumentException.class);
         assertThat(client.toString()).doesNotContain(TOKEN);
         assertThat(new OperatorInstanceController(client, Set.of(BUILDER), TIMING).toString()).doesNotContain(TOKEN);
     }

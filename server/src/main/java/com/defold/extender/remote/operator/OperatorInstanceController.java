@@ -11,6 +11,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
@@ -76,7 +77,7 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
 
     /**
      * The newest definite answer about one builder, from a touch or a state lookup: its state, or null if
-     * the operator has no such builder. {@code seenAt} and {@code answeredAt} are the start and end of the request.
+     * the operator has no such builder. {@code seenAt} and {@code answeredAt} say when the request was sent and answered.
      */
     private record Entry(BuilderState state, long seenAt, long answeredAt) {
     }
@@ -223,8 +224,8 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
     }
 
     /**
-     * The touch that is in flight, the last one if the next isn't due yet, or a new one. It is sent in the
-     * background, so that the end of one build doesn't end the touch that other builds wait for.
+     * The touch that is in flight, the last one if the builder wasn't warm and the next isn't due yet, or a
+     * new one. It is sent in the background, so that the end of one build doesn't end the touch that other builds wait for.
      */
     private PendingTouch touch(String instanceId) {
         long start = nanoTime.getAsLong();
@@ -242,14 +243,15 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         }
         try {
             touchExecutor.execute(() -> {
-                long sent = nanoTime.getAsLong(); // a state lookup may have overtaken the start of this thread
+                // A state lookup can overtake a touch that is still connecting.
+                AtomicLong sent = new AtomicLong(start);
                 TouchApiResponse response;
                 try {
-                    response = client.touch(instanceId);
+                    response = client.touch(instanceId, () -> sent.set(nanoTime.getAsLong()));
                 } catch (RuntimeException | Error e) {
                     response = notSent(e);
                 }
-                end(instanceId, touch, sent, response);
+                end(instanceId, touch, sent.get(), response);
             });
         } catch (RuntimeException | Error e) {
             end(instanceId, touch, start, notSent(e));
@@ -350,8 +352,9 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
     }
 
     private void lookup(String instanceId, long start) {
-        TouchApiResponse response = client.state(instanceId);
-        remember(instanceId, response, start);
+        AtomicLong sent = new AtomicLong(start);
+        TouchApiResponse response = client.state(instanceId, () -> sent.set(nanoTime.getAsLong()));
+        remember(instanceId, response, sent.get());
         if (response instanceof Failure failure) {
             if (failure.kind() == Kind.UNKNOWN_BUILDER) {
                 logFailure(instanceId, failure, "the health report shows it as unreachable");
@@ -370,10 +373,10 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
     }
 
     /** Records a definite answer. The last request wins, not the last reply. */
-    private void remember(String instanceId, TouchApiResponse response, long requestStart) {
+    private void remember(String instanceId, TouchApiResponse response, long sent) {
         BuilderState state = response instanceof Ok ok ? ok.state() : null;
         if (state != null || ((Failure) response).kind() == Kind.UNKNOWN_BUILDER) {
-            entries.merge(instanceId, new Entry(state, requestStart, nanoTime.getAsLong()),
+            entries.merge(instanceId, new Entry(state, sent, nanoTime.getAsLong()),
                     (old, fresh) -> fresh.seenAt() - old.seenAt() < 0 ? old : fresh);
         }
     }

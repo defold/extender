@@ -12,7 +12,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 import org.apache.http.Header;
+import org.apache.http.HttpClientConnection;
 import org.apache.http.HttpEntity;
+import org.apache.http.HttpException;
+import org.apache.http.HttpRequest;
+import org.apache.http.HttpResponse;
 import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
@@ -21,6 +25,9 @@ import org.apache.http.client.methods.HttpRequestBase;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.impl.conn.PoolingHttpClientConnectionManager;
+import org.apache.http.protocol.BasicHttpContext;
+import org.apache.http.protocol.HttpContext;
+import org.apache.http.protocol.HttpRequestExecutor;
 
 import com.defold.extender.remote.operator.TouchApiResponse.Failure;
 import com.defold.extender.remote.operator.TouchApiResponse.Kind;
@@ -47,6 +54,7 @@ public final class TouchApiClient implements AutoCloseable {
     static final int MAX_BODY_BYTES = 4096;
     static final Duration MAX_RETRY_AFTER = Duration.ofSeconds(60);
     static final Duration MAX_CONNECTION_AGE = Duration.ofSeconds(30);
+    private static final String ON_SEND = "extender.on-send";
     private static final Pattern BUILDER_NAME = Pattern.compile("[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?");
     private static final Pattern ERROR_CODE = Pattern.compile("[a-z_]{1,40}");
 
@@ -80,6 +88,14 @@ public final class TouchApiClient implements AutoCloseable {
         pool.setValidateAfterInactivity(2_000);
         this.http = HttpClients.custom()
                 .setConnectionManager(pool)
+                .setRequestExecutor(new HttpRequestExecutor() {
+                    @Override
+                    public HttpResponse execute(HttpRequest request, HttpClientConnection connection, HttpContext context)
+                            throws IOException, HttpException {
+                        ((Runnable) context.getAttribute(ON_SEND)).run();
+                        return super.execute(request, connection, context);
+                    }
+                })
                 .setDefaultRequestConfig(config)
                 .evictExpiredConnections()
                 .disableAutomaticRetries()
@@ -89,14 +105,17 @@ public final class TouchApiClient implements AutoCloseable {
                 .build();
     }
 
-    /** {@code POST /v1/builders/{name}/touch}: heartbeat + "ensure at least one replica". */
-    public TouchApiResponse touch(String name) {
-        return call(new HttpPost(uri(name, "touch")));
+    /**
+     * {@code POST /v1/builders/{name}/touch}: heartbeat + "ensure at least one replica". {@code onSend} runs once
+     * the connection is there, right before the request goes out.
+     */
+    public TouchApiResponse touch(String name, Runnable onSend) {
+        return call(new HttpPost(uri(name, "touch")), onSend);
     }
 
-    /** {@code GET /v1/builders/{name}/state}. */
-    public TouchApiResponse state(String name) {
-        return call(new HttpGet(uri(name, "state")));
+    /** {@code GET /v1/builders/{name}/state}; {@code onSend} as in {@link #touch}. */
+    public TouchApiResponse state(String name, Runnable onSend) {
+        return call(new HttpGet(uri(name, "state")), onSend);
     }
 
     /** Whether {@code name} can be an ExtenderBuilder name (DNS-1123 label), i.e. safe in the path. */
@@ -115,8 +134,8 @@ public final class TouchApiClient implements AutoCloseable {
      * Bounds the whole request: the read timeout starts over with every byte, and nothing interrupts a name
      * lookup, so that one is left behind on its own thread.
      */
-    private TouchApiResponse call(HttpRequestBase request) {
-        FutureTask<TouchApiResponse> answer = new FutureTask<>(() -> execute(request));
+    private TouchApiResponse call(HttpRequestBase request, Runnable onSend) {
+        FutureTask<TouchApiResponse> answer = new FutureTask<>(() -> execute(request, onSend));
         Thread.startVirtualThread(answer);
         try {
             return answer.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
@@ -132,10 +151,12 @@ public final class TouchApiClient implements AutoCloseable {
         }
     }
 
-    private TouchApiResponse execute(HttpRequestBase request) {
+    private TouchApiResponse execute(HttpRequestBase request, Runnable onSend) {
+        HttpContext context = new BasicHttpContext();
+        context.setAttribute(ON_SEND, onSend);
         request.setHeader("Authorization", "Bearer " + tokens.token());
         request.setHeader("Accept", "application/json");
-        try (CloseableHttpResponse response = http.execute(request)) {
+        try (CloseableHttpResponse response = http.execute(request, context)) {
             int status = response.getStatusLine().getStatusCode();
             byte[] body = read(response.getEntity());
             if (body.length > MAX_BODY_BYTES) {
