@@ -158,12 +158,11 @@ public class HealthReporterService {
 
     // if instance is currently suspended, suspending or starting - it's 'operational'; empty if it's running and has to be probed
     private Optional<Boolean> statusWithoutProbe(String instanceId) {
-        if (instanceService.isInstanceSuspended(instanceId)
-            || instanceService.isInstanceSuspending(instanceId)
-            || instanceService.isInstanceStarting(instanceId)) {
-            return Optional.of(Boolean.TRUE);
-        }
-        return instanceService.isInstanceRunning(instanceId) ? Optional.empty() : Optional.of(Boolean.FALSE);
+        return switch (instanceService.getInstanceState(instanceId)) {
+            case SUSPENDED, SUSPENDING, STARTING -> Optional.of(Boolean.TRUE);
+            case RUNNING -> Optional.empty();
+            case UNKNOWN -> Optional.of(Boolean.FALSE);
+        };
     }
 
     private String getPlatform(String hostId) {

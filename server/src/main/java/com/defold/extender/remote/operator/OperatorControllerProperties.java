@@ -30,6 +30,7 @@ import org.springframework.boot.convert.DurationUnit;
  * cold Android builder that needs a new node and a large image pull). Ids that match no controlled
  * builder are logged as a WARN at startup. Clients give up 20 minutes after submitting a build by default
  * ({@code com.defold.extender.client.build-wait-timeout}), so the wait and the build have to fit into that.
+ * A builder that stops being ready while the build is queued for a thread is waited for again, at most twice.
  */
 @ConfigurationProperties(OperatorControllerProperties.PREFIX)
 public record OperatorControllerProperties(

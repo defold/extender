@@ -26,8 +26,8 @@ public interface RemoteInstanceController {
 
     /**
      * Like {@link #touchInstance}, but for a build that holds a build thread already: makes one attempt
-     * instead of waiting. Returns false if the instance is known not to be ready, so that the build
-     * gives the thread back and waits with {@link #touchInstance}. The default waits and returns true.
+     * instead of waiting. Returns false if the build should give the thread back and wait with
+     * {@link #touchInstance}. The default waits and returns true.
      */
     default boolean tryTouchInstance(String instanceId) throws InterruptedException, ExecutionException, TimeoutException {
         touchInstance(instanceId);
@@ -50,4 +50,18 @@ public interface RemoteInstanceController {
     boolean isInstanceSuspending(String instanceId);
 
     boolean isInstanceStarting(String instanceId);
+
+    enum InstanceState { RUNNING, SUSPENDED, SUSPENDING, STARTING, UNKNOWN }
+
+    /**
+     * State of the instance for the health report. The default asks one question after another, so a change
+     * in between can look like UNKNOWN; override it if one request answers them all.
+     */
+    default InstanceState getInstanceState(String instanceId) {
+        return isInstanceSuspended(instanceId) ? InstanceState.SUSPENDED
+            : isInstanceSuspending(instanceId) ? InstanceState.SUSPENDING
+            : isInstanceStarting(instanceId) ? InstanceState.STARTING
+            : isInstanceRunning(instanceId) ? InstanceState.RUNNING
+            : InstanceState.UNKNOWN;
+    }
 }

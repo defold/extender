@@ -8,12 +8,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.List;
 import java.util.function.LongSupplier;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class TokenProviderTest {
 
@@ -111,6 +118,27 @@ class TokenProviderTest {
         Files.writeString(f, "fresh");
         clock.advance(REFRESH);
         assertThat(p.token()).isEqualTo("fresh");
+    }
+
+    @Test
+    void failedRereadIsLoggedOncePerMinute() throws IOException {
+        Path f = write("logged-token", "good");
+        TokenProvider p = new TokenProvider(f, clock, REFRESH);
+        Files.delete(f);
+        Logger logger = (Logger) LoggerFactory.getLogger(TokenProvider.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            for (Duration d = Duration.ZERO; d.compareTo(Duration.ofMinutes(3)) < 0; d = d.plus(REFRESH)) {
+                clock.advance(REFRESH);
+                p.token();
+            }
+        } finally {
+            logger.detachAppender(logs);
+        }
+        assertThat(List.copyOf(logs.list)).filteredOn(e -> e.getFormattedMessage().contains(f.toString()))
+                .extracting(ILoggingEvent::getLevel).containsExactly(Level.WARN, Level.WARN, Level.ERROR);
     }
 
     @Test

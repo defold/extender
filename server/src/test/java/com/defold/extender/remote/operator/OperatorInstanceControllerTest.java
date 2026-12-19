@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.AfterEach;
@@ -32,8 +33,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 
+import com.defold.extender.remote.RemoteInstanceController.InstanceState;
 import com.defold.extender.remote.operator.StubOperator.Seen;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 class OperatorInstanceControllerTest {
 
@@ -256,6 +264,8 @@ class OperatorInstanceControllerTest {
                 error(429, "rate_limited", Map.of("Retry-After", "7")), error(404, "unknown_builder"))) {
             operator.onTouch(reply);
             c.keepInstanceAlive(BUILDER);
+            c.keepInstanceAlive(BUILDER); // within the poll interval: the activity is recorded already
+            advance(TIMING.pollInterval());
         }
         c.keepInstanceAlive("mac-external");
         assertThat(operator.seen()).hasSize(6).allMatch(s -> s.path().equals("/v1/builders/linux-latest/touch"));
@@ -293,6 +303,7 @@ class OperatorInstanceControllerTest {
         assertThat(background).hasSize(1);
         background.remove(0).run();
         assertThat(operator.count("POST")).isEqualTo(1);
+        advance(TIMING.pollInterval());
         c.keepInstanceAlive(BUILDER);
         assertThat(background).hasSize(1);
     }
@@ -302,7 +313,7 @@ class OperatorInstanceControllerTest {
     @ParameterizedTest(name = "{0} {1}")
     @CsvSource({"200, Ready, true", "202, Waking, false", "200, Cold, false", "503, not_leader, false",
             "404, unknown_builder, true"})
-    void tryTouchAsksOnceAndTellsWhetherABuildCanBeSent(int status, String answer, boolean canBeSent) {
+    void tryTouchAsksOnceAndTellsWhetherABuildCanBeSent(int status, String answer, boolean canBeSent) throws Exception {
         operator.onTouch(status < 300 ? new StubOperator.Reply(status, "{\"phase\":\"" + answer + "\"}", Map.of())
                 : error(status, answer));
         assertThat(controller().tryTouchInstance(BUILDER)).isEqualTo(canBeSent);
@@ -311,7 +322,7 @@ class OperatorInstanceControllerTest {
     }
 
     @Test
-    void tryTouchFailsOpenForARecentlyWarmBuilder() {
+    void tryTouchFailsOpenForARecentlyWarmBuilder() throws Exception {
         operator.onTouch(ready(), error(503, "not_leader"));
         OperatorInstanceController c = controller();
         assertThat(c.tryTouchInstance(BUILDER)).isTrue();
@@ -320,27 +331,95 @@ class OperatorInstanceControllerTest {
         assertThat(operator.count("POST")).isEqualTo(2);
     }
 
-    @Test
-    void lateReadyDoesNotOverrideANewerWaking() {
+    // --- late answers: the request sent last wins ---
+
+    private static TouchApiResponse answer(String phase) {
+        return phase.equals("404") ? TouchApiResponse.Failure.of(TouchApiResponse.Kind.UNKNOWN_BUILDER, 404, "unknown_builder")
+                : new TouchApiResponse.Ok(new BuilderState(Phase.valueOf(phase), false));
+    }
+
+    /** A touch answered with {@code touch}, after a state lookup that was sent later. */
+    private OperatorInstanceController lookupDuringTouch(String touch, String lookup) {
         TouchApiClient client = mock(TouchApiClient.class);
         OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, sleeps::add);
+        when(client.state(BUILDER)).thenReturn(answer(lookup));
         when(client.touch(BUILDER)).thenAnswer(invocation -> {
             now++;
-            c.keepInstanceAlive(BUILDER); // sent later, answered earlier
-            return new TouchApiResponse.Ok(new BuilderState(Phase.READY, false));
-        }).thenReturn(new TouchApiResponse.Ok(new BuilderState(Phase.WAKING, false)));
+            c.getInstanceState(BUILDER);
+            return answer(touch);
+        });
+        return c;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"READY, WAKING, false", "404, WAKING, false", "WAKING, READY, true", "READY, 404, true"})
+    void lateTouchAnswerDoesNotOverrideANewerLookup(String touch, String lookup, boolean canBeSent) throws Exception {
+        assertThat(lookupDuringTouch(touch, lookup).tryTouchInstance(BUILDER)).isEqualTo(canBeSent);
+    }
+
+    @Test
+    void lateReadyDoesNotBringBackAnUnknownBuilder() throws Exception {
+        OperatorInstanceController c = lookupDuringTouch("READY", "404");
+        c.tryTouchInstance(BUILDER);
+        assertThat(c.getInstanceState(BUILDER)).isEqualTo(InstanceState.UNKNOWN);
+    }
+
+    @Test
+    void lateLookupAnswerDoesNotEraseANewerReady() {
+        TouchApiClient client = mock(TouchApiClient.class);
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, sleeps::add);
+        when(client.touch(BUILDER)).thenReturn(answer("READY"));
+        when(client.state(BUILDER)).thenAnswer(invocation -> {
+            now++;
+            c.keepInstanceAlive(BUILDER);
+            return answer("404");
+        });
+        assertThat(c.getInstanceState(BUILDER)).isEqualTo(InstanceState.RUNNING);
+    }
+
+    @Test
+    void unknownBuilderAnswerToATouchEndsFailOpen() throws Exception {
+        operator.onTouch(ready(), error(404, "unknown_builder"), error(503, "not_leader"));
+        OperatorInstanceController c = controller();
+        c.touchInstance(BUILDER);
+        advance(Duration.ofSeconds(30));
+        c.touchInstance(BUILDER);
+        advance(Duration.ofSeconds(30));
         assertThat(c.tryTouchInstance(BUILDER)).isFalse();
+    }
+
+    // --- log texts ---
+
+    @ParameterizedTest
+    @CsvSource({"404, unknown_builder, has no builder", "400, bad_request, Unexpected answer", "503, not_leader, answer for builder"})
+    void failuresAreLoggedByKind(int status, String code, String text) throws Exception {
+        String builder = "log-" + status;
+        operator.onTouch(error(status, code));
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        Logger logger = (Logger) LoggerFactory.getLogger(OperatorInstanceController.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            new OperatorInstanceController(client, Set.of(builder), TIMING).tryTouchInstance(builder);
+        } finally {
+            logger.detachAppender(logs);
+        }
+        assertThat(List.copyOf(logs.list)).extracting(ILoggingEvent::getFormattedMessage)
+                .filteredOn(message -> message.contains(builder)).singleElement().asString().contains(text);
     }
 
     // --- shared polling ---
 
-    @Test
-    void buildsWaitingForOneBuilderSharePolling() throws Exception {
-        operator.onTouch(waking());
+    @ParameterizedTest(name = "answer after {0}ms")
+    @ValueSource(ints = {0, 500})
+    void buildsWaitingForOneBuilderSharePolling(int latency) throws Exception {
+        operator.onTouch(waking()).hang(Duration.ofMillis(latency));
         TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
         clients.add(client);
         OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER),
-                new OperatorInstanceController.Timing(Duration.ofSeconds(2), Duration.ofMillis(200), Duration.ofSeconds(10)));
+                new OperatorInstanceController.Timing(Duration.ofSeconds(3), Duration.ofMillis(200), Duration.ofSeconds(10)));
         int builds = 20;
         try (ExecutorService waiting = Executors.newFixedThreadPool(builds)) {
             waiting.invokeAll(Collections.nCopies(builds, () -> {
@@ -348,8 +427,58 @@ class OperatorInstanceControllerTest {
                 return null;
             }));
         }
-        // one request each to start with, then about one per 200ms for all of them; 220 if each polled alone
-        assertThat(operator.count("POST")).isBetween((long) builds, builds + 60L);
+        // at most one request each to start with, then one per 200ms + latency for all of them together
+        assertThat(operator.count("POST")).isBetween(3L, builds + 2 * 3_000L / (200 + latency));
+    }
+
+    @Test
+    void hungOperatorGetsOneTouchPerBuilder() throws Exception {
+        operator.onTouch(ready()).hang(Duration.ofSeconds(1));
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING);
+        try (ExecutorService builds = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<Boolean>> sent = builds.invokeAll(Collections.nCopies(150, () -> {
+                c.keepInstanceAlive(BUILDER);
+                return c.tryTouchInstance(BUILDER);
+            }));
+            for (Future<Boolean> build : sent) {
+                assertThat(build.get()).isTrue();
+            }
+        }
+        assertThat(operator.count("POST")).isLessThanOrEqualTo(2);
+    }
+
+    @Test
+    void retryAfterOfAnotherBuildCountsFromItsAnswer() throws Exception {
+        StubOperator.Reply limited = error(429, "rate_limited", Map.of("Retry-After", "7"));
+        operator.onTouch(limited, limited, ready());
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        OperatorInstanceController[] c = new OperatorInstanceController[1];
+        c[0] = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, d -> {
+            sleeps.add(d);
+            if (sleeps.size() == 1) {
+                now += Duration.ofSeconds(5).toNanos();
+                c[0].keepInstanceAlive(BUILDER);
+                now += Duration.ofSeconds(2).toNanos();
+            } else {
+                now += d.toNanos();
+            }
+        });
+        c[0].touchInstance(BUILDER);
+        assertThat(sleeps).containsExactly(Duration.ofSeconds(7), Duration.ofSeconds(5));
+    }
+
+    @Test
+    void keepAliveThatCannotStartDoesNotBlockLaterTouches() throws Exception {
+        operator.onTouch(ready());
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now,
+                sleeps::add, task -> { throw new RejectedExecutionException("no thread"); });
+        assertThatThrownBy(() -> c.keepInstanceAlive(BUILDER)).isInstanceOf(RejectedExecutionException.class);
+        assertThat(c.tryTouchInstance(BUILDER)).isTrue();
     }
 
     // --- fail-open ---
@@ -558,19 +687,6 @@ class OperatorInstanceControllerTest {
         assertThat(c.isInstanceSuspended(BUILDER)).isTrue();
         advance(TIMING.stateCacheTtl());
         assertThat(c.isInstanceSuspended(BUILDER)).isFalse();
-    }
-
-    @Test
-    void answerDoesNotChangeBetweenTheQuestionsOfOneReport() {
-        operator.onState(state("Draining", false), state("Cold", false));
-        OperatorInstanceController c = controller();
-        assertThat(c.isInstanceSuspending(BUILDER)).isTrue();
-        advance(TIMING.stateCacheTtl().minusMillis(1));
-        assertThat(c.isInstanceSuspended(BUILDER)).isFalse();
-        advance(Duration.ofMillis(1)); // the cached answer expires here
-        assertThat(c.isInstanceSuspending(BUILDER)).isTrue();
-        advance(OperatorInstanceController.SAME_REPORT);
-        assertThat(c.isInstanceSuspended(BUILDER)).isTrue();
     }
 
     @Test

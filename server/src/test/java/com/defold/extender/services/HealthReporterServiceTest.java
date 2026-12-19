@@ -5,6 +5,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -215,12 +216,33 @@ public class HealthReporterServiceTest {
         return controlled;
     }
 
+    private static RemoteInstanceController mockController() {
+        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        doCallRealMethod().when(controller).getInstanceState(anyString());
+        return controller;
+    }
+
+    // The state can change between two questions, so a controller that knows it at once is asked once.
+    @Test
+    public void testControllerIsAskedForTheStateOnce() {
+        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        when(controller.isInstanceControlled("linux-latest")).thenReturn(true);
+        when(controller.getInstanceState("linux-latest")).thenReturn(RemoteInstanceController.InstanceState.SUSPENDING);
+
+        serviceWith(controller).collectHealthReport(true, Map.of(
+            "linux-latest", new RemoteInstanceConfig(NO_LISTENER_URL, "linux-latest", false)));
+
+        verify(controller).isInstanceControlled("linux-latest");
+        verify(controller).getInstanceState("linux-latest");
+        verifyNoMoreInteractions(controller);
+    }
+
     // A controlled instance that is cold or on its way up is reported operational without probing:
     // the next build touches it awake.
     @ParameterizedTest
     @ValueSource(strings = {"suspended", "suspending", "starting"})
     public void testControlledInstanceNotRunningYetIsOperationalWithoutProbe(String state) {
-        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        RemoteInstanceController controller = mockController();
         when(controller.isInstanceControlled("linux-latest")).thenReturn(true);
         when(controller.isInstanceSuspended("linux-latest")).thenReturn(state.equals("suspended"));
         when(controller.isInstanceSuspending("linux-latest")).thenReturn(state.equals("suspending"));
@@ -237,7 +259,7 @@ public class HealthReporterServiceTest {
     // Points at the healthy mock on purpose: a probe would turn this into Operational.
     @Test
     public void testControlledInstanceInUnknownStateIsUnreachableWithoutProbe() {
-        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        RemoteInstanceController controller = mockController();
         when(controller.isInstanceControlled("linux-latest")).thenReturn(true);
         Map<String, RemoteInstanceConfig> conf = Map.of(
             "linux-latest", new RemoteInstanceConfig("http://localhost:9678", "linux-latest", false)
@@ -251,7 +273,7 @@ public class HealthReporterServiceTest {
 
     @Test
     public void testControlledRunningInstanceIsProbed() {
-        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        RemoteInstanceController controller = mockController();
         when(controller.isInstanceControlled("linux-latest")).thenReturn(true);
         when(controller.isInstanceRunning("linux-latest")).thenReturn(true);
         Map<String, RemoteInstanceConfig> conf = Map.of(
@@ -265,7 +287,7 @@ public class HealthReporterServiceTest {
 
     @Test
     public void testUncontrolledInstanceIsProbedWithoutConsultingController() {
-        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        RemoteInstanceController controller = mockController();
         Map<String, RemoteInstanceConfig> conf = Map.of(
             "linux-latest", new RemoteInstanceConfig("http://localhost:9678", "linux-latest", true)
         );
@@ -282,7 +304,7 @@ public class HealthReporterServiceTest {
     public void testControllerIsAskedAboutInstancesInParallel() throws Exception {
         int count = 5;
         CountDownLatch allAsked = new CountDownLatch(count);
-        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        RemoteInstanceController controller = mockController();
         when(controller.isInstanceControlled(anyString())).thenReturn(true);
         when(controller.isInstanceSuspended(anyString())).thenAnswer(invocation -> {
             allAsked.countDown();
@@ -301,7 +323,7 @@ public class HealthReporterServiceTest {
     // The connection timeout bounds the probe, not the controller's answer.
     @Test
     public void testSlowControllerAnswerIsNotCutOffByTheProbeTimeout() {
-        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        RemoteInstanceController controller = mockController();
         when(controller.isInstanceControlled("linux-latest")).thenReturn(true);
         when(controller.isInstanceSuspended("linux-latest")).thenAnswer(invocation -> {
             Thread.sleep(500);

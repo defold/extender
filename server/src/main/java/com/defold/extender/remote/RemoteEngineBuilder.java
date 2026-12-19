@@ -231,7 +231,7 @@ public class RemoteEngineBuilder {
                 if (awaitBuild(build, claimed, instanceId)) {
                     return;
                 }
-                LOGGER.info("Instance '{}' is not ready anymore, waiting for it again", instanceId);
+                LOGGER.info("Instance '{}' may be not ready anymore, waiting for it again", instanceId);
             }
         } catch (InterruptedException e) {
             if (claimed.compareAndSet(false, true)) {

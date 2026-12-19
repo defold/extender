@@ -32,6 +32,8 @@ public final class TokenProvider {
     static final Duration REFRESH_INTERVAL = Duration.ofSeconds(10);
     /** How long the operator keeps accepting the previous token after a rotation. */
     static final Duration OPERATOR_GRACE = Duration.ofMinutes(2);
+    /** Failures are logged at most this often. */
+    static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
     static final int MAX_BYTES = 8 * 1024;
     private static final Pattern B64TOKEN = Pattern.compile("[A-Za-z0-9\\-._~+/]+=*");
     private static final Logger log = LoggerFactory.getLogger(TokenProvider.class);
@@ -41,6 +43,8 @@ public final class TokenProvider {
     private final long refreshNanos;
     private final Object lock = new Object();
     private volatile Snapshot snapshot;
+    /** Time of the last logged failure; guarded by {@link #lock}. */
+    private Long loggedAt;
 
     public TokenProvider(Path file) {
         this(file, System::nanoTime, REFRESH_INTERVAL);
@@ -75,11 +79,15 @@ public final class TokenProvider {
                 snapshot = new Snapshot(read(), now, now);
             } catch (IOException e) {
                 Duration stale = Duration.ofNanos(now - current.readAt);
-                if (stale.compareTo(OPERATOR_GRACE) > 0) {
-                    log.error("Cannot re-read operator token from {} ({}) for {}s; the operator likely rejects the kept token",
-                            file, e.getMessage(), stale.toSeconds());
-                } else {
-                    log.warn("Cannot re-read operator token from {} ({}); keeping the previous token", file, e.getMessage());
+                boolean expired = stale.compareTo(OPERATOR_GRACE) > 0;
+                if (loggedAt == null || now - loggedAt >= LOG_INTERVAL.toNanos()) {
+                    loggedAt = now;
+                    if (expired) {
+                        log.error("Cannot re-read operator token from {} ({}) for {}s; the operator likely rejects the kept token",
+                                file, e.getMessage(), stale.toSeconds());
+                    } else {
+                        log.warn("Cannot re-read operator token from {} ({}); keeping the previous token", file, e.getMessage());
+                    }
                 }
                 snapshot = new Snapshot(current.token, current.readAt, now);
             }
