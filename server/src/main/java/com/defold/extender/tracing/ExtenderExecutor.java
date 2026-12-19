@@ -82,4 +82,13 @@ class ExtenderExecutor {
         threadPoolTaskScheduler.initialize();
         return threadPoolTaskScheduler;
     }
+
+    /**
+     * For remote builds that wait for their instance to wake up. Not limited by
+     * extender.tasks.executor.pool-size: a wait can take minutes and must not hold up other builds.
+     */
+    @Bean(name = "remoteBuildWaitExecutor", destroyMethod = "shutdownNow")
+    ExecutorService remoteBuildWaitExecutor() {
+        return ContextExecutorService.wrap(Executors.newVirtualThreadPerTaskExecutor(), SNAPSHOT_FACTORY);
+    }
 }

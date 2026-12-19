@@ -15,9 +15,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.AfterEach;
@@ -186,12 +190,20 @@ class OperatorInstanceControllerTest {
     }
 
     @ParameterizedTest(name = "{0} {1}")
-    @CsvSource({"503, not_leader", "503, store_timeout", "500, internal"})
+    @CsvSource({"503, not_leader", "503, store_timeout", "500, internal", "520, unexpected response"})
     void transientServerErrorsAreRetriedForColdBuilders(int status, String code) throws Exception {
         operator.onTouch(error(status, code), error(status, code), ready());
         controller().touchInstance(BUILDER);
         assertThat(operator.count("POST")).isEqualTo(3);
         assertThat(sleeps).containsExactly(Duration.ofSeconds(2), Duration.ofSeconds(2));
+    }
+
+    @Test
+    void rejectionWithAnOversizedBodyIsStillARejection() throws Exception {
+        operator.onTouch(new StubOperator.Reply(404, "x".repeat(2 * TouchApiClient.MAX_BODY_BYTES), Map.of()));
+        controller().touchInstance(BUILDER);
+        assertThat(operator.count("POST")).isEqualTo(1);
+        assertThat(sleeps).isEmpty();
     }
 
     @Test
@@ -231,6 +243,38 @@ class OperatorInstanceControllerTest {
             throw new InterruptedException("stop");
         });
         assertThatThrownBy(() -> c.touchInstance(BUILDER)).isInstanceOf(InterruptedException.class);
+    }
+
+    // --- keep alive ---
+
+    @Test
+    void keepAliveSendsOneTouchAndNeverWaits() throws Exception {
+        OperatorInstanceController c = controller();
+        for (StubOperator.Reply reply : List.of(ready(), waking(), error(503, "not_leader"), error(401, "unauthorized"),
+                error(429, "rate_limited", Map.of("Retry-After", "7")), error(404, "unknown_builder"))) {
+            operator.onTouch(reply);
+            c.keepInstanceAlive(BUILDER);
+        }
+        c.keepInstanceAlive("mac-external");
+        assertThat(operator.seen()).hasSize(6).allMatch(s -> s.path().equals("/v1/builders/linux-latest/touch"));
+        assertThat(sleeps).isEmpty();
+    }
+
+    @Test
+    void keepAliveDoesNotWaitForAnUnreachableOperator() throws Exception {
+        OperatorInstanceController c = controller(closedPort(), TIMING);
+        c.keepInstanceAlive(BUILDER);
+        assertThat(sleeps).isEmpty();
+    }
+
+    @Test
+    void keepAliveAnswerCountsAsWarmKnowledge() throws Exception {
+        operator.onTouch(ready());
+        OperatorInstanceController c = controller();
+        c.keepInstanceAlive(BUILDER);
+        operator.onTouch(error(503, "not_leader"));
+        c.touchInstance(BUILDER); // fail-open
+        assertThat(sleeps).isEmpty();
     }
 
     // --- fail-open ---
@@ -378,6 +422,58 @@ class OperatorInstanceControllerTest {
         c.touchInstance(BUILDER); // the operator is back
         assertThat(c.isInstanceSuspended("android")).isTrue();
         assertThat(operator.count("GET")).isEqualTo(2);
+    }
+
+    @Test
+    void anyHttpAnswerEndsTheUnreachableWindowEarly() throws Exception {
+        operator.hang(Duration.ofSeconds(5));
+        OperatorInstanceController c = controller(operator.uri(), TIMING, Duration.ofMillis(200));
+        assertThat(c.isInstanceRunning(BUILDER)).isFalse();
+        assertThat(c.isInstanceRunning("android")).isFalse(); // skipped, not remembered as a failed lookup
+        operator.hang(null).onTouch(error(404, "unknown_builder")).onState(state("Cold", false));
+        c.touchInstance(BUILDER);
+        assertThat(c.isInstanceSuspended("android")).isTrue();
+    }
+
+    @Test
+    void failedTouchesDoNotPostponeStateLookups() throws Exception {
+        operator.onTouch(error(503, "store_timeout")).onState(state("Waking", false));
+        OperatorInstanceController c = controller();
+        c.keepInstanceAlive(BUILDER);
+        assertThat(c.isInstanceStarting(BUILDER)).isTrue();
+
+        operator.hang(Duration.ofSeconds(5));
+        OperatorInstanceController slow = controller(operator.uri(), TIMING, Duration.ofMillis(200));
+        slow.keepInstanceAlive(BUILDER); // no answer at all
+        operator.hang(null);
+        assertThat(slow.isInstanceStarting("android")).isTrue();
+    }
+
+    @Test
+    void failedLookupIsCachedFromItsEnd() throws Exception {
+        // A lookup may take longer than state-cache-ttl; counted from its start it would never be cached.
+        operator.hang(Duration.ofSeconds(5));
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens, Duration.ofMillis(500), Duration.ofMillis(1200));
+        clients.add(client);
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER, "android"),
+                new OperatorInstanceController.Timing(Duration.ofMinutes(5), Duration.ofSeconds(2), Duration.ofSeconds(1)));
+        assertThat(c.isInstanceSuspended(BUILDER)).isFalse();
+        assertThat(c.isInstanceRunning(BUILDER)).isFalse();
+        assertThat(c.isInstanceRunning("android")).isFalse();
+        assertThat(operator.count("GET")).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentReportsShareOneLookup() throws Exception {
+        operator.onState(state("Cold", false)).hang(Duration.ofMillis(200));
+        OperatorInstanceController c = controller();
+        try (ExecutorService reports = Executors.newFixedThreadPool(5)) {
+            List<Future<Boolean>> answers = reports.invokeAll(Collections.nCopies(5, () -> c.isInstanceSuspended(BUILDER)));
+            for (Future<Boolean> answer : answers) {
+                assertThat(answer.get()).isTrue();
+            }
+        }
+        assertThat(operator.count("GET")).isEqualTo(1);
     }
 
     @Test
