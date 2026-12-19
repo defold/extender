@@ -675,6 +675,30 @@ class OperatorInstanceControllerTest {
         assertThat(sleeps).hasSize(3);
     }
 
+    @ParameterizedTest
+    @CsvSource({"READY, true", "WAKING, false"})
+    void shortWaitTimeoutFailsOpenWhileTheTouchHangs(String phase, boolean proceeds) throws Exception {
+        CountDownLatch released = new CountDownLatch(1);
+        TouchApiClient client = mock(TouchApiClient.class);
+        when(client.state(BUILDER)).thenReturn(answer(phase));
+        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+            released.await();
+            return answer(phase);
+        });
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER),
+                new OperatorInstanceController.Timing(Duration.ofMillis(300), Duration.ofMillis(100), Duration.ofSeconds(10)));
+        c.getInstanceState(BUILDER);
+        try {
+            if (proceeds) {
+                c.touchInstance(BUILDER);
+            } else {
+                assertThatThrownBy(() -> c.touchInstance(BUILDER)).isInstanceOf(TimeoutException.class);
+            }
+        } finally {
+            released.countDown();
+        }
+    }
+
     @Test
     void notWarmAnswerCancelsFailOpen() throws Exception {
         // Ready moments ago, but the builder restarts: once the operator says Waking, a later 503

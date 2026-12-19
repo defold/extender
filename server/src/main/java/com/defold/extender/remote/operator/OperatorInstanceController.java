@@ -37,8 +37,8 @@ import com.defold.extender.remote.operator.TouchApiResponse.Ok;
  * a slow operator gets no pile of requests and the polling rate doesn't grow with the number of builds.
  *
  * <p>Fail-open: if the operator can't answer (unreachable, 5xx, 429, 401) and the builder was seen
- * warm within {@link #FAIL_OPEN_MAX_AGE} (and no newer answer said otherwise), the build proceeds with a
- * WARN. Older knowledge doesn't count — the builder may have idled to zero since — so the build waits
+ * warm within {@link #FAIL_OPEN_MAX_AGE} (and no newer answer said otherwise), the build proceeds
+ * and the failure is logged. Older knowledge doesn't count — the builder may have idled to zero since — so the build waits
  * like a cold one.
  */
 public final class OperatorInstanceController implements RemoteInstanceController {
@@ -163,6 +163,11 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
             }
             long now = nanoTime.getAsLong();
             if (now - deadline >= 0) {
+                if (recentlyWarm(entries.get(instanceId))) {
+                    logFailure(instanceId, Failure.of(Kind.UNREACHABLE, 0, "no answer within the wait timeout"),
+                            "it was warm, proceeding (fail-open)");
+                    return;
+                }
                 throw new TimeoutException("builder '" + instanceId + "' not ready after "
                         + Duration.ofNanos(now - start).toSeconds() + "s (" + lastSeen(instanceId, touch.response()) + ")");
             }

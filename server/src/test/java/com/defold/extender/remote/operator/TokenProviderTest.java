@@ -142,6 +142,25 @@ class TokenProviderTest {
     }
 
     @Test
+    void firstFailedRereadAfterAnIdleTimeIsAWarning() throws IOException {
+        Path f = write("idle-token", "good");
+        TokenProvider p = new TokenProvider(f, clock, REFRESH);
+        Files.delete(f);
+        Logger logger = (Logger) LoggerFactory.getLogger(TokenProvider.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try {
+            clock.advance(Duration.ofHours(1));
+            p.token();
+        } finally {
+            logger.detachAppender(logs);
+        }
+        assertThat(List.copyOf(logs.list)).filteredOn(e -> e.getFormattedMessage().contains(f.toString()))
+                .extracting(ILoggingEvent::getLevel).containsExactly(Level.WARN);
+    }
+
+    @Test
     void failedRereadIsNotRetriedOnEveryCall() throws IOException {
         Path f = write("token", "good");
         TokenProvider p = new TokenProvider(f, clock, REFRESH);
