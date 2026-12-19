@@ -199,19 +199,17 @@ public class RemoteEngineBuilder {
                 boolean ready = touchInstance(instanceId);
                 wakeTime.addAndGet(wakeTimer.start());
 
-                // The instance can leave the ready state while the build is queued, so it's checked again
-                // on the build thread. Not endlessly: an instance that keeps restarting must not hold the build.
-                boolean checkAgain = ready && attempt < MAX_WAKE_ATTEMPTS;
+                // The instance can change its state while the build is queued, so it's touched again on the
+                // build thread. An instance that keeps restarting must not hold the build endlessly.
+                boolean canWaitAgain = ready && attempt < MAX_WAKE_ATTEMPTS;
                 FutureTask<Boolean> build = new FutureTask<>(() -> {
                     Thread.currentThread().setName(String.format("async-build-%s", jobDirectory.getName()));
-                    if (checkAgain) {
-                        Timer checkTimer = new Timer();
-                        checkTimer.start();
-                        boolean stillReady = tryTouchInstance(instanceId);
-                        wakeTime.addAndGet(checkTimer.start());
-                        if (!stillReady) {
-                            return false;
-                        }
+                    Timer checkTimer = new Timer();
+                    checkTimer.start();
+                    boolean stillReady = tryTouchInstance(instanceId);
+                    wakeTime.addAndGet(checkTimer.start());
+                    if (!stillReady && canWaitAgain) {
+                        return false;
                     }
                     if (claimed.compareAndSet(false, true)) {
                         try {

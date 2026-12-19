@@ -749,6 +749,18 @@ public class RemoteEngineBuilderTest {
 
     @Test
     @Timeout(60)
+    public void instanceIsTouchedAgainBeforeTheBuildAfterAFailedWait() throws Exception {
+        stubSuccessfulJobPipeline("failed-wait");
+        stubResult();
+        RemoteInstanceController instanceService = mock(RemoteInstanceController.class); // tryTouchInstance: false
+        doThrow(new TimeoutException("no capacity")).when(instanceService).touchInstance(anyString());
+        assertTrue(resultAppears(submitBuild(createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT), "failed-wait")));
+        verify(instanceService).touchInstance(anyString());
+        verify(instanceService).tryTouchInstance(anyString());
+    }
+
+    @Test
+    @Timeout(60)
     public void waitThreadGetsItsNameBackAfterARejectedBuild() throws Exception {
         stubSuccessfulJobPipeline("wait-name");
         stubResult();
