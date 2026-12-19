@@ -45,6 +45,8 @@ extender:
     gradle:
         enabled: false
         location: /tmp/.gradle
+        # how often the size of the Gradle home is measured for the metrics, ms
+        cache-size-update-interval: 300000
     # Sandbox around every build subprocess (compilers, linkers, emcc, gradle, dotnet, R8,
     # manifest merge tool, pod, xcodebuild): Landlock/seccomp/rlimits inside the Docker images
     # (launcher built by Dockerfile.base-env), Seatbelt/sandbox-exec on the macOS standalone
