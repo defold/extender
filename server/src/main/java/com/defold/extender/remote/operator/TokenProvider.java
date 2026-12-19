@@ -19,7 +19,7 @@ import org.slf4j.LoggerFactory;
  * <p>Kubernetes rotates a mounted Secret by swapping a symlink, so a plain periodic re-read picks
  * up the new value; the operator keeps accepting the previous token for {@link #OPERATOR_GRACE},
  * far longer than the refresh interval. If a re-read fails the last good token is
- * kept; once re-reads have failed for the grace period the operator may reject it, so that is logged as ERROR.
+ * kept; if it was read longer ago than the grace period the operator may reject it, so that is logged as ERROR.
  * Ages use a monotonic clock, so wall-clock steps (NTP, VM resume) can't stall refreshes.
  *
  * <p>Application Security Requirement: the token never appears in {@link #toString()}, exceptions
@@ -56,7 +56,7 @@ public final class TokenProvider {
         this.refreshNanos = Objects.requireNonNull(refreshInterval, "refreshInterval").toNanos();
         try {
             long now = nanoTime.getAsLong();
-            this.snapshot = new Snapshot(read(), null, now);
+            this.snapshot = new Snapshot(read(), now, now);
         } catch (IOException e) {
             // Fail fast at startup; the message names the file and the problem, never the content.
             throw new IllegalStateException("cannot read operator token from " + file + ": " + e, e);
@@ -76,22 +76,19 @@ public final class TokenProvider {
                 return current.token;
             }
             try {
-                snapshot = new Snapshot(read(), null, now);
+                snapshot = new Snapshot(read(), now, now);
             } catch (IOException e) {
-                // A failure before a long time without reads says nothing about that time.
-                boolean continued = current.failingSince != null && now - current.checkedAt < OPERATOR_GRACE.toNanos();
-                long failingSince = continued ? current.failingSince : now;
-                Duration failing = Duration.ofNanos(now - failingSince);
+                Duration age = Duration.ofNanos(now - current.readAt);
                 if (loggedAt == null || now - loggedAt >= LOG_INTERVAL.toNanos()) {
                     loggedAt = now;
-                    if (failing.compareTo(OPERATOR_GRACE) >= 0) {
-                        log.error("Cannot re-read operator token from {} ({}) for {}s; the operator may reject the kept token",
-                                file, e.toString(), failing.toSeconds());
+                    if (age.compareTo(OPERATOR_GRACE) > 0) {
+                        log.error("Cannot re-read operator token from {} ({}); the operator may reject the previous one, read {}s ago",
+                                file, e.toString(), age.toSeconds());
                     } else {
                         log.warn("Cannot re-read operator token from {} ({}); keeping the previous token", file, e.toString());
                     }
                 }
-                snapshot = new Snapshot(current.token, failingSince, now);
+                snapshot = new Snapshot(current.token, current.readAt, now);
             }
             return snapshot.token;
         }
@@ -123,14 +120,14 @@ public final class TokenProvider {
     /** Holder without a revealing toString (a record would print the token). */
     private static final class Snapshot {
         private final String token;
-        /** When re-reads began to fail; null if the last one succeeded. */
-        private final Long failingSince;
+        /** When {@link #token} was last read successfully. */
+        private final long readAt;
         /** When the file was last tried. */
         private final long checkedAt;
 
-        private Snapshot(String token, Long failingSince, long checkedAt) {
+        private Snapshot(String token, long readAt, long checkedAt) {
             this.token = token;
-            this.failingSince = failingSince;
+            this.readAt = readAt;
             this.checkedAt = checkedAt;
         }
 

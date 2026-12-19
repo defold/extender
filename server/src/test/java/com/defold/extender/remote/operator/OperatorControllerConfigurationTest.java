@@ -70,8 +70,16 @@ class OperatorControllerConfigurationTest {
     void mutuallyExclusiveWithGcpController() {
         runner.withPropertyValues(enabled("extender.gcp.controller.enabled=true")).run(ctx -> {
             assertThat(ctx).hasFailed();
-            assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("mutually exclusive");
+            assertThat(ctx.getStartupFailure()).hasMessageContaining("mutually exclusive");
         });
+    }
+
+    // E.g. the GCP controller without credentials.
+    @Test
+    void gcpConflictIsReportedBeforeOtherBeansFail() {
+        runner.withPropertyValues(enabled("extender.gcp.controller.enabled=true"))
+                .withBean(String.class, () -> { throw new IllegalStateException("no credentials"); })
+                .run(ctx -> assertThat(ctx.getStartupFailure()).hasMessageContaining("mutually exclusive"));
     }
 
     // The GCP controller is active for "true" only.

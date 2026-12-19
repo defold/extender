@@ -141,16 +141,11 @@ class TokenProviderTest {
                 .extracting(ILoggingEvent::getLevel).containsExactly(Level.WARN, Level.WARN, Level.ERROR);
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void failedRereadAfterAnIdleTimeIsAWarning(boolean failedBefore) throws IOException {
+    @Test
+    void failedRereadTellsTheAgeOfTheToken() throws IOException {
         Path f = write("idle-token", "good");
         TokenProvider p = new TokenProvider(f, clock, REFRESH);
         Files.delete(f);
-        if (failedBefore) {
-            clock.advance(REFRESH);
-            p.token();
-        }
         Logger logger = (Logger) LoggerFactory.getLogger(TokenProvider.class);
         ListAppender<ILoggingEvent> logs = new ListAppender<>();
         logs.start();
@@ -162,7 +157,10 @@ class TokenProviderTest {
             logger.detachAppender(logs);
         }
         assertThat(List.copyOf(logs.list)).filteredOn(e -> e.getFormattedMessage().contains(f.toString()))
-                .extracting(ILoggingEvent::getLevel).containsExactly(Level.WARN);
+                .singleElement().satisfies(e -> {
+                    assertThat(e.getLevel()).isEqualTo(Level.ERROR);
+                    assertThat(e.getFormattedMessage()).contains("read 3600s ago");
+                });
     }
 
     @Test

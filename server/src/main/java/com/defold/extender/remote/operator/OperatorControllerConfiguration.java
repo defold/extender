@@ -6,6 +6,7 @@ import java.util.TreeSet;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -34,13 +35,15 @@ public class OperatorControllerConfiguration {
     static final String GCP_CONTROLLER_PROPERTY = "extender.gcp.controller.enabled";
     private static final Logger log = LoggerFactory.getLogger(OperatorControllerConfiguration.class);
 
-    public OperatorControllerConfiguration(Environment environment) {
-        // Two RemoteInstanceController beans would break the router's Optional injection with an
-        // obscure error; say what is wrong instead.
-        if ("true".equalsIgnoreCase(environment.getProperty(GCP_CONTROLLER_PROPERTY))) {
-            throw new IllegalStateException(GCP_CONTROLLER_PROPERTY + " and " + OperatorControllerProperties.PREFIX
-                    + ".enabled are mutually exclusive: both provide the router's RemoteInstanceController");
-        }
+    // The GCP controller would silently win. A post-processor, so that this comes before any error of its setup.
+    @Bean
+    static BeanFactoryPostProcessor singleRemoteInstanceController(Environment environment) {
+        return beanFactory -> {
+            if ("true".equalsIgnoreCase(environment.getProperty(GCP_CONTROLLER_PROPERTY))) {
+                throw new IllegalStateException(GCP_CONTROLLER_PROPERTY + " and " + OperatorControllerProperties.PREFIX
+                        + ".enabled are mutually exclusive: both provide the router's RemoteInstanceController");
+            }
+        };
     }
 
     @Bean
