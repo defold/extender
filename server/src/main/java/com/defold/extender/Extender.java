@@ -1437,7 +1437,7 @@ class Extender {
             return false;
         }
         JobFiles.requireWithin(buildState.jobDir, archive.getParentFile());
-        if (extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath())) {
+        if (extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath()).isPresent()) {
             reportRestoredSources(extensionName, commands.size());
             logExtensionCache(extensionName, "direct hit", start);
             return true;
@@ -1454,17 +1454,21 @@ class Extender {
         // Large Web extensions can exceed the probe budget. Their normal compile can still
         // seed an exact-input hit if the compiler confirms all dependencies are covered.
         try {
-            boolean restored = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(), effectiveKey,
+            ExtensionCompileCache.Result result = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(), effectiveKey,
                     archive.toPath(), () -> {
                         if (directOnly) {
                             return compileWithDependencyCheck(extensionName, commands, plan.objects(), keys, archive, archiveContext);
                         }
                         return compileAndArchive(extensionName, commands, plan.objects(), archive, archiveContext);
                     });
-            if (restored) {
+            if (result.restored()) {
                 reportRestoredSources(extensionName, commands.size());
             }
-            logExtensionCache(extensionName, restored ? (directOnly ? "direct hit" : "effective hit") : "compiled", start);
+            logExtensionCache(extensionName, switch (result.outcome()) {
+                case DIRECT_HIT -> "direct hit";
+                case EFFECTIVE_HIT -> "effective hit";
+                case STORED, NOT_STORED -> "compiled";
+            }, start);
             return true;
         } catch (IOException e) {
             if (directOnly && e.getMessage() != null && e.getMessage().contains("[-Werror,-Wdate-time]")) {
