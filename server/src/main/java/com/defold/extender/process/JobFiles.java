@@ -61,6 +61,15 @@ public final class JobFiles {
         write(jobDir.toPath(), file.toPath(), content.getBytes(charset));
     }
 
+    /**
+     * Removes whatever is at the name {@code file}, a link rather than what it points at. The
+     * directory it is in must resolve inside {@code jobDir}.
+     */
+    public static void deleteIfExists(File jobDir, File file) throws IOException {
+        requireWithin(jobDir.toPath(), file.toPath().toAbsolutePath().getParent());
+        Files.deleteIfExists(file.toPath());
+    }
+
     /** The real path of {@code path}, which must lie inside the real path of {@code jobDir}. */
     public static Path requireWithin(Path jobDir, Path path) throws IOException {
         Path real = path.toRealPath();

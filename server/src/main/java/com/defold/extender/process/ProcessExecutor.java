@@ -40,6 +40,8 @@ public class ProcessExecutor implements AutoCloseable {
 
     static final int MAX_FAILURE_COMMAND_LENGTH = 4 * 1024;
     static final int MAX_FAILURE_OUTPUT_LENGTH = 16 * 1024;
+    /** In the message of a failure that does not hold all the output of the command. */
+    public static final String OUTPUT_TRUNCATED = "chars of output truncated";
 
     private final StringBuffer output = new StringBuffer();
     private final Map<String, String> env = new HashMap<>();
@@ -517,7 +519,7 @@ public class ProcessExecutor implements AutoCloseable {
         StringBuilder message = new StringBuilder();
         message.append(header);
         if (truncated > 0) {
-            message.append(String.format("(%d chars of output truncated)\n", truncated));
+            message.append(String.format("(%d %s)\n", truncated, OUTPUT_TRUNCATED));
         }
         message.append(tail);
         return message.toString();
@@ -580,6 +582,13 @@ public class ProcessExecutor implements AutoCloseable {
 
     public ProcessSandbox getSandbox() {
         return sandbox;
+    }
+
+    /** Drops what was logged after the first {@code length} characters. */
+    public void truncateLog(int length) {
+        synchronized (output) {
+            output.setLength(Math.min(length, output.length()));
+        }
     }
 
     public void putLog(String msg) {
