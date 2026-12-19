@@ -78,7 +78,9 @@ public final class TokenProvider {
             try {
                 snapshot = new Snapshot(read(), null, now);
             } catch (IOException e) {
-                long failingSince = current.failingSince == null ? now : current.failingSince;
+                // A failure before a long time without reads says nothing about that time.
+                boolean continued = current.failingSince != null && now - current.checkedAt < OPERATOR_GRACE.toNanos();
+                long failingSince = continued ? current.failingSince : now;
                 Duration failing = Duration.ofNanos(now - failingSince);
                 if (loggedAt == null || now - loggedAt >= LOG_INTERVAL.toNanos()) {
                     loggedAt = now;

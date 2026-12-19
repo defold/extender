@@ -26,6 +26,9 @@ import org.springframework.boot.convert.DurationUnit;
  * callers can append {@code /v1/...}. Plain http is allowed: the touch API is plain HTTP on 8090 (the
  * operator's default). Durations without a unit are seconds.
  *
+ * <p>{@code poll-interval} also limits how often a builder in use is touched, so it has to stay well below the
+ * idle time after which the operator scales a builder down.
+ *
  * <p>{@code wait-timeouts.<instanceId>} overrides {@code wait-timeout} for single builders (e.g. a
  * cold Android builder that needs a new node and a large image pull). Ids that match no controlled
  * builder are logged as a WARN at startup. Clients give up 20 minutes after submitting a build by default

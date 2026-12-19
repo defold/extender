@@ -30,6 +30,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -607,6 +608,29 @@ class OperatorInstanceControllerTest {
             } finally {
                 released.countDown(); // before close(), which waits for the build
             }
+        }
+    }
+
+    @Test
+    void readySeenBetweenTwoTouchesReleasesTheBuildBeforeTheNextOneEnds() throws Exception {
+        CountDownLatch released = new CountDownLatch(1);
+        TouchApiClient client = mock(TouchApiClient.class);
+        when(client.touch(BUILDER)).thenReturn(answer("WAKING")).thenAnswer(invocation -> {
+            released.await();
+            return answer("WAKING");
+        });
+        when(client.state(BUILDER)).thenReturn(answer("READY"));
+        AtomicReference<OperatorInstanceController> c = new AtomicReference<>();
+        c.set(new OperatorInstanceController(client, Set.of(BUILDER),
+                new OperatorInstanceController.Timing(Duration.ofMinutes(1), Duration.ofSeconds(20), Duration.ofNanos(1)),
+                () -> now, d -> {
+                    now += d.toNanos();
+                    c.get().getInstanceState(BUILDER);
+                }, Thread::startVirtualThread));
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(10), () -> c.get().touchInstance(BUILDER));
+        } finally {
+            released.countDown();
         }
     }
 

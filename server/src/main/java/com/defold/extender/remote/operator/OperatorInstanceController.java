@@ -154,6 +154,9 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
             // In steps, because another request can bring a newer answer during a slow touch or a long Retry-After.
             long step = Math.min(timing.pollInterval().toNanos(), deadline - nanoTime.getAsLong());
             PendingTouch next = touch(instanceId);
+            if (touch != null && canSend(instanceId, touch)) {
+                return;
+            }
             boolean ended = ended(next, step);
             if (ended || touch == null) {
                 touch = ended ? next.join() : next.unanswered;
@@ -285,7 +288,7 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         boolean failOpen = !answered && failure.kind().transientFailure() && recentlyWarm(known);
         // Not transient: retrying can't help, and an exception would only be logged with a stack trace.
         boolean send = ready || failOpen || !failure.kind().transientFailure();
-        logFailure(instanceId, failure, !send ? "waiting for it"
+        logFailure(instanceId, failure, !send ? "it isn't known to be ready"
                 : failOpen ? "it was warm, proceeding (fail-open)" : "builds are sent to it without waiting");
         return send;
     }

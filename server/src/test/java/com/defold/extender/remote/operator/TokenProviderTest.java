@@ -141,11 +141,16 @@ class TokenProviderTest {
                 .extracting(ILoggingEvent::getLevel).containsExactly(Level.WARN, Level.WARN, Level.ERROR);
     }
 
-    @Test
-    void firstFailedRereadAfterAnIdleTimeIsAWarning() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedRereadAfterAnIdleTimeIsAWarning(boolean failedBefore) throws IOException {
         Path f = write("idle-token", "good");
         TokenProvider p = new TokenProvider(f, clock, REFRESH);
         Files.delete(f);
+        if (failedBefore) {
+            clock.advance(REFRESH);
+            p.token();
+        }
         Logger logger = (Logger) LoggerFactory.getLogger(TokenProvider.class);
         ListAppender<ILoggingEvent> logs = new ListAppender<>();
         logs.start();
