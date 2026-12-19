@@ -1,6 +1,7 @@
 package com.defold.extender.services;
 
 import com.defold.extender.ExtenderException;
+import com.defold.extender.SandboxedPath;
 import com.defold.extender.cache.CacheEntry;
 import com.defold.extender.cache.DataCacheFactory;
 import com.defold.extender.cache.info.CacheInfoFileParser;
@@ -24,6 +25,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 
 @Service
 public class DataCacheService {
@@ -33,6 +35,9 @@ public class DataCacheService {
     public static final String FILE_CACHE_INFO_FILE = "ne-cache-info.json";
     static final String FILE_CACHE_INFO_HASH_TYPE = "sha256";
     static final int    FILE_CACHE_INFO_VERSION = 1;
+
+    // SHA-256 as written by CacheKeyGenerator, which drops leading zeros
+    private static final Pattern CACHE_KEY_RE = Pattern.compile("[0-9a-f]{2,64}");
 
     private final CacheKeyGenerator cacheKeyGenerator;
     private final CacheInfoFileParser cacheInfoFileParser;
@@ -143,7 +148,7 @@ public class DataCacheService {
 
             verifyCacheEntry(entry);
 
-            File destination = new File(directory, entry.getPath());
+            File destination = SandboxedPath.resolve(directory, entry.getPath());
             makeParentDirectories(destination);
             result.cachedFileSize.addAndGet(downloadFile(entry, destination));
 
@@ -167,6 +172,9 @@ public class DataCacheService {
         }
         if (StringUtils.isBlank(entry.getKey())) {
             throw new ExtenderException("Corrupt cache info JSON file, missing 'key' field");
+        }
+        if (! CACHE_KEY_RE.matcher(entry.getKey()).matches()) {
+            throw new ExtenderException(String.format("Corrupt cache info JSON file, invalid key '%s'", entry.getKey()));
         }
     }
 
