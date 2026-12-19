@@ -1,7 +1,9 @@
 package com.defold.extender.cache;
 
+import com.defold.extender.cache.NotCacheableException.Reason;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -14,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ExtensionCompileFingerprintTest {
@@ -31,7 +33,7 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void identicalJobsIgnoreObjectNamesAndUploadMetadata() throws IOException {
+    public void identicalJobsIgnoreObjectNamesAndUploadMetadata() throws IOException, NotCacheableException {
         Path first = job("first");
         Path second = job("second");
         Files.writeString(first.resolve("upload/ne-cache-info.json"), "first cached upload manifest");
@@ -49,7 +51,7 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void changedPeerSourcesRequireProbeButCanReuseEffectiveResult() throws IOException {
+    public void changedPeerSourcesRequireProbeButCanReuseEffectiveResult() throws IOException, NotCacheableException {
         Path first = job("first");
         Path second = job("second");
         Files.createDirectories(first.resolve("upload/B/src"));
@@ -75,7 +77,7 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void sourceFlagsAndVisibleHeaderChangesInvalidateCache() throws IOException {
+    public void sourceFlagsAndVisibleHeaderChangesInvalidateCache() throws IOException, NotCacheableException {
         Path job = job("job");
         ExtensionCompileFingerprint.Keys original = keys(job, 0, "-DVALUE=1");
         assertNotEquals(original.family(), keys(job, 0, "-DVALUE=2").family());
@@ -90,7 +92,7 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void compilerDependenciesMustBeCoveredBeforePublishingDirectHits() throws IOException {
+    public void compilerDependenciesMustBeCoveredBeforePublishingDirectHits() throws IOException, NotCacheableException {
         Path job = job("job");
         ExtensionCompileFingerprint fingerprint = fingerprint(job);
         ExtensionCompileFingerprint.Keys keys = keys(fingerprint, job, 0, "-DVALUE=1");
@@ -109,16 +111,16 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void unsupportedAndTimeDependentInputsBypassCache() throws IOException {
+    public void unsupportedAndTimeDependentInputsBypassCache() throws IOException, NotCacheableException {
         Path job = job("job");
-        assertNull(keys(job, 0, "-fmodules"));
-        assertNull(keys(job, 0, "@compile.rsp"));
+        assertNotCacheable(Reason.FLAG, () -> keys(job, 0, "-fmodules"));
+        assertNotCacheable(Reason.FLAG, () -> keys(job, 0, "@compile.rsp"));
         Files.writeString(job.resolve("upload/A/src/main.cpp"), "const char *time = __TIME__;\n");
-        assertNull(keys(job, 0, "-DVALUE=1"));
+        assertNotCacheable(Reason.TIME_OR_INCLUDE_MARKER, () -> keys(job, 0, "-DVALUE=1"));
     }
 
     @Test
-    public void preservesBackslashesInDefinesAndPreprocessedLiterals() throws IOException {
+    public void preservesBackslashesInDefinesAndPreprocessedLiterals() throws IOException, NotCacheableException {
         Path job = job("job");
         assertNotEquals(keys(job, 0, "-DVALUE=C:\\\\literal").family(),
             keys(job, 0, "-DVALUE=C:/literal").family());
@@ -131,7 +133,7 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void supportsWebCompilerSettingsAndProducesPreprocessorCommands() throws IOException {
+    public void supportsWebCompilerSettingsAndProducesPreprocessorCommands() throws IOException, NotCacheableException {
         Path job = job("web");
         ExtensionCompileFingerprint fingerprint = webFingerprint(job, "wasm-web", Map.of());
         ExtensionCompileFingerprint.Keys separated = webKeys(fingerprint, job,
@@ -149,7 +151,7 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void webPlatformCompilerSettingsAndEnvironmentSeparateArtifacts() throws IOException {
+    public void webPlatformCompilerSettingsAndEnvironmentSeparateArtifacts() throws IOException, NotCacheableException {
         Path job = job("web");
         ExtensionCompileFingerprint.Keys original = webKeys(webFingerprint(job, "wasm-web", Map.of()), job,
             "-s DISABLE_EXCEPTION_CATCHING=1");
@@ -167,7 +169,7 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void webConfigurationContentsInvalidateArtifacts() throws IOException {
+    public void webConfigurationContentsInvalidateArtifacts() throws IOException, NotCacheableException {
         Path job = job("web");
         Path configuration = Files.writeString(directory.resolve("emscripten.config"), "LLVM_ROOT = '/tools/llvm'\n");
         Map<String, String> environment = Map.of("EM_CONFIG", configuration.toString());
@@ -179,19 +181,23 @@ public class ExtensionCompileFingerprintTest {
     }
 
     @Test
-    public void webPortsCustomSettingsAndCompilerOverridesBypassCache() throws IOException {
+    public void webPortsCustomSettingsAndCompilerOverridesBypassCache() throws IOException, NotCacheableException {
         Path job = job("web");
         ExtensionCompileFingerprint fingerprint = webFingerprint(job, "wasm-web", Map.of());
-        assertNull(webKeys(fingerprint, job, "-s DISABLE_EXCEPTION_CATCHING=1 --use-port=custom.py"));
-        assertNull(webKeys(fingerprint, job, "-s EXPORTED_FUNCTIONS=@functions.json"));
-        assertNull(webKeys(fingerprint, job, "-s UNKNOWN_SETTING=1"));
-        assertNull(webKeys(webFingerprint(job, "wasm-web", Map.of("EMCC_CFLAGS", "-include extra.h")), job,
+        assertNotCacheable(Reason.FLAG, () -> webKeys(fingerprint, job, "-s DISABLE_EXCEPTION_CATCHING=1 --use-port=custom.py"));
+        assertNotCacheable(Reason.FLAG, () -> webKeys(fingerprint, job, "-s EXPORTED_FUNCTIONS=@functions.json"));
+        assertNotCacheable(Reason.FLAG, () -> webKeys(fingerprint, job, "-s UNKNOWN_SETTING=1"));
+        assertNotCacheable(Reason.ENVIRONMENT, () -> webKeys(webFingerprint(job, "wasm-web", Map.of("EMCC_CFLAGS", "-include extra.h")), job,
             "-s DISABLE_EXCEPTION_CATCHING=1"));
-        assertNull(webKeys(webFingerprint(job, "wasm-web", Map.of("EM_COMPILER_WRAPPER", "custom-wrapper")), job,
+        assertNotCacheable(Reason.ENVIRONMENT, () -> webKeys(webFingerprint(job, "wasm-web", Map.of("EM_COMPILER_WRAPPER", "custom-wrapper")), job,
             "-s DISABLE_EXCEPTION_CATCHING=1"));
         assertTrue(ExtensionCompileFingerprint.isWebPlatform("wasm-web"));
         assertTrue(ExtensionCompileFingerprint.isWebPlatform("wasm_pthread-web"));
         assertFalse(ExtensionCompileFingerprint.isWebPlatform("arm64-android"));
+    }
+
+    private static void assertNotCacheable(Reason reason, Executable keys) {
+        assertEquals(reason, assertThrows(NotCacheableException.class, keys).reason());
     }
 
     private Path job(String name) throws IOException {
@@ -215,12 +221,12 @@ public class ExtensionCompileFingerprintTest {
         return new ExtensionCompileFingerprint(job, job.resolve("upload"), sdk, SDK, "emscripten-test-v1", environment, platform);
     }
 
-    private ExtensionCompileFingerprint.Keys webKeys(ExtensionCompileFingerprint fingerprint, Path job, String flags) throws IOException {
+    private ExtensionCompileFingerprint.Keys webKeys(ExtensionCompileFingerprint fingerprint, Path job, String flags) throws IOException, NotCacheableException {
         return webKeys(fingerprint, job, flags, "em++");
     }
 
     private ExtensionCompileFingerprint.Keys webKeys(ExtensionCompileFingerprint fingerprint, Path job, String flags,
-            String compilerName) throws IOException {
+            String compilerName) throws IOException, NotCacheableException {
         Path compiler = directory.resolve("toolchain").resolve(compilerName);
         Files.createDirectories(compiler.getParent());
         Files.writeString(compiler, "test Emscripten compiler");
@@ -233,12 +239,12 @@ public class ExtensionCompileFingerprintTest {
             List.of(job.resolve("upload/A/src/main.cpp")), "emar rcs {{tgt}} {{#objs}}{{.}} {{/objs}}");
     }
 
-    private ExtensionCompileFingerprint.Keys keys(Path job, int counter, String flags) throws IOException {
+    private ExtensionCompileFingerprint.Keys keys(Path job, int counter, String flags) throws IOException, NotCacheableException {
         return keys(fingerprint(job), job, counter, flags);
     }
 
     private ExtensionCompileFingerprint.Keys keys(ExtensionCompileFingerprint fingerprint, Path job,
-            int counter, String flags) throws IOException {
+            int counter, String flags) throws IOException, NotCacheableException {
         Path compiler = directory.resolve("toolchain/clang++");
         Files.createDirectories(compiler.getParent());
         Files.writeString(compiler, "test compiler identity");

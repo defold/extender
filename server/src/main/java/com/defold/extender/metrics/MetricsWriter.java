@@ -88,6 +88,14 @@ public class MetricsWriter {
         metricsSummary(this.registry, "extender.job.cache.downloadCount", downloadCount);
     }
 
+    public void measureExtensionCacheRequest(String platform, String result, String reason, long millis) {
+        metricsTimer(this.registry, "extender.service.extensionCache.request", millis, "platform", platform, "result", result, "reason", reason);
+    }
+
+    public void measureExtensionCacheSaved(String platform, long millis) {
+        metricsTimer(this.registry, "extender.service.extensionCache.saved", millis, "platform", platform);
+    }
+
     public void measureCounterBuild(String platform, String sdk, String buildType, Boolean isSuccessfull) {
         measureCounterBuild("platform", platform, "sdk", sdk, "type", buildType, "success", isSuccessfull.toString());
     }

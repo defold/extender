@@ -2,6 +2,7 @@ package com.defold.extender.cache;
 
 import com.defold.extender.ExtenderConst;
 import com.defold.extender.Version;
+import com.defold.extender.cache.NotCacheableException.Reason;
 import com.defold.extender.process.CommandLineTokenizer;
 import com.defold.extender.process.ProcessSandbox;
 import com.defold.extender.services.DataCacheService;
@@ -98,19 +99,19 @@ public final class ExtensionCompileFingerprint {
     }
 
     public Keys keys(String extension, List<String> compileCommands, List<String> objectPaths,
-            List<Path> sources, String archiveTemplate) throws IOException {
+            List<Path> sources, String archiveTemplate) throws IOException, NotCacheableException {
         if (toolchainId == null || toolchainId.isBlank() || sdkVersion == null || !sdkVersion.matches("[0-9a-fA-F]{40}") || compileCommands.isEmpty()
                 || compileCommands.size() != objectPaths.size() || compileCommands.size() != sources.size()) {
-            return null;
+            throw new NotCacheableException(Reason.COMMAND, "no compile commands for a released SDK");
         }
         if (UNSUPPORTED_ENVIRONMENT.stream().anyMatch(environment::containsKey)
                 || isWebPlatform(platform) && UNSUPPORTED_WEB_ENVIRONMENT.stream()
                         .anyMatch(name -> !environment.getOrDefault(name, "").isBlank())) {
-            return null;
+            throw new NotCacheableException(Reason.ENVIRONMENT, "a variable that changes the compiler search paths or flags");
         }
         if (isWebPlatform(platform) && !hasOnlyCaches(ProcessSandbox.jobHome(job))) {
             // em++ and emar run in Python, which loads modules that a job has in its HOME.
-            return null;
+            throw new NotCacheableException(Reason.HOME, "files in HOME");
         }
         MessageDigest family = digest();
         add(family, "extension-compile-v2");
@@ -129,7 +130,7 @@ public final class ExtensionCompileFingerprint {
         if (isWebPlatform(platform) && environment.containsKey("EM_CONFIG")) {
             Path configuration = absolute(Path.of(environment.get("EM_CONFIG")));
             if (!Files.isRegularFile(configuration, LinkOption.NOFOLLOW_LINKS)) {
-                return null;
+                throw new NotCacheableException(Reason.ENVIRONMENT, "EM_CONFIG");
             }
             add(family, fileDigest(configuration).hash());
         }
@@ -143,26 +144,26 @@ public final class ExtensionCompileFingerprint {
             try {
                 args = CommandLineTokenizer.parse(compileCommands.get(index));
             } catch (IllegalArgumentException e) {
-                return null;
+                throw new NotCacheableException(Reason.COMMAND, "unreadable compile command");
             }
             if (args.isEmpty() || !(isWebPlatform(platform)
                     ? args.getFirst().matches("(?:.*[/\\\\])?(?:em\\+\\+|emcc)(?:\\.bat|\\.py|\\.exe)?")
                     : args.getFirst().matches(".*(?:clang\\+\\+|clang|g\\+\\+|gcc)(?:\\.exe)?"))) {
-                return null;
+                throw new NotCacheableException(Reason.COMMAND, "compiler");
             }
             Path compiler = resolveExecutable(args.getFirst());
             if (compiler == null) {
-                return null;
+                throw new NotCacheableException(Reason.COMMAND, "compiler not found");
             }
             add(family, args.getFirst());
             add(family, pathName(compiler));
             Path source = absolute(sources.get(index));
             if (!source.startsWith(job) || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
-                return null;
+                throw new NotCacheableException(Reason.FILE, pathName(source));
             }
             FileDigest sourceDigest = fileDigest(source);
             if (sourceDigest.unsafe()) {
-                return null;
+                throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, pathName(source));
             }
             add(family, pathName(source));
             add(family, sourceDigest.hash());
@@ -175,7 +176,7 @@ public final class ExtensionCompileFingerprint {
             for (int i = 1; i < args.size(); i++) {
                 String argument = args.get(i);
                 if (argument.startsWith("@")) {
-                    return null;
+                    throw new NotCacheableException(Reason.FLAG, argument);
                 }
                 if (argument.equals("-c")) {
                     compile = true;
@@ -184,7 +185,7 @@ public final class ExtensionCompileFingerprint {
                 if (isWebPlatform(platform) && (argument.equals("-s") || argument.matches("-s[A-Z_].*"))) {
                     String setting = argument.equals("-s") ? ++i < args.size() ? args.get(i) : "" : argument.substring(2);
                     if (!setting.matches("DISABLE_EXCEPTION_CATCHING=[01]")) {
-                        return null;
+                        throw new NotCacheableException(Reason.FLAG, "-s " + setting);
                     }
                     add(family, "-s" + setting);
                     probe.add("-s");
@@ -194,7 +195,7 @@ public final class ExtensionCompileFingerprint {
                 if (argument.equals("-o") || argument.startsWith("-o")) {
                     String target = argument.equals("-o") ? ++i < args.size() ? args.get(i) : "" : argument.substring(2);
                     if (!absolute(Path.of(target)).equals(absolute(Path.of(objectPaths.get(index))))) {
-                        return null;
+                        throw new NotCacheableException(Reason.COMMAND, "unexpected output");
                     }
                     output = true;
                     continue;
@@ -203,7 +204,7 @@ public final class ExtensionCompileFingerprint {
                 if (searchOption != null) {
                     String location = argument.equals(searchOption) ? ++i < args.size() ? args.get(i) : "" : argument.substring(searchOption.length());
                     if (location.isEmpty()) {
-                        return null;
+                        throw new NotCacheableException(Reason.FLAG, argument);
                     }
                     add(search, searchOption);
                     Path directory = absolute(Path.of(location));
@@ -216,16 +217,16 @@ public final class ExtensionCompileFingerprint {
                 if (argument.equals("-include") || argument.equals("-imacros")) {
                     // These may be resolved through search paths. The conservative direct tree covers job inputs.
                     if (++i >= args.size()) {
-                        return null;
+                        throw new NotCacheableException(Reason.FLAG, argument);
                     }
                     String location = args.get(i);
                     Path forced = absolute(Path.of(location));
                     if (!Files.isRegularFile(forced) || !forced.startsWith(job)) {
-                        return null;
+                        throw new NotCacheableException(Reason.FILE, pathName(forced));
                     }
                     FileDigest forcedDigest = fileDigest(forced);
                     if (forcedDigest.unsafe()) {
-                        return null;
+                        throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, pathName(forced));
                     }
                     add(family, argument);
                     add(family, pathName(forced));
@@ -239,24 +240,24 @@ public final class ExtensionCompileFingerprint {
                         || argument.equals("-ffile-prefix-map=" + job.toString().replace('\\', '/') + "=.")) {
                     add(family, "-ffile-prefix-map=$JOB=.");
                 } else if (argument.startsWith("-ffile-prefix-map=")) {
-                    return null;
+                    throw new NotCacheableException(Reason.FLAG, argument);
                 } else if (!argument.startsWith("-")) {
                     if (!absolute(Path.of(argument)).equals(source)) {
                         // Separate operands such as -x c and --sysroot PATH are declined conservatively.
-                        return null;
+                        throw new NotCacheableException(Reason.FLAG, argument);
                     }
                     input = true;
                     add(family, pathName(source));
                 } else {
                     if (!supportedCompileFlag(argument)) {
-                        return null;
+                        throw new NotCacheableException(Reason.FLAG, argument);
                     }
                     add(family, argument);
                 }
                 probe.add(argument);
             }
             if (!compile || !output || !input) {
-                return null;
+                throw new NotCacheableException(Reason.COMMAND, "no input, output or -c");
             }
             probe.add("-E");
             probes.add(List.copyOf(probe));
@@ -267,11 +268,7 @@ public final class ExtensionCompileFingerprint {
                 // Defold SDK content is identified by its immutable SHA.
                 continue;
             }
-            String tree = directoryDigest(directory);
-            if (tree == null) {
-                return null;
-            }
-            add(search, tree);
+            add(search, directoryDigest(directory));
         }
         String familyKey = hex(family);
         add(search, familyKey);
@@ -339,18 +336,18 @@ public final class ExtensionCompileFingerprint {
         return hex(result);
     }
 
-    private String directoryDigest(Path directory) throws IOException {
+    private String directoryDigest(Path directory) throws IOException, NotCacheableException {
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
             return "missing";
         }
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-            return null;
+            throw new NotCacheableException(Reason.FILE, pathName(directory));
         }
         MessageDigest result = digest();
         try (Stream<Path> entries = Files.walk(directory)) {
             for (Path path : entries.sorted(Comparator.comparing(p -> directory.relativize(p).toString())).toList()) {
                 if (Files.isSymbolicLink(path)) {
-                    return null;
+                    throw new NotCacheableException(Reason.FILE, pathName(path));
                 }
                 if (path.equals(upload.resolve(DataCacheService.FILE_CACHE_INFO_FILE))
                         || path.equals(upload.resolve(ExtenderConst.SOURCE_CODE_ARCHIVE_MAGIC_NAME))) {
@@ -362,11 +359,11 @@ public final class ExtensionCompileFingerprint {
                 } else if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
                     FileDigest file = fileDigest(path);
                     if (file.unsafe()) {
-                        return null;
+                        throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, pathName(path));
                     }
                     add(result, file.hash());
                 } else {
-                    return null;
+                    throw new NotCacheableException(Reason.FILE, pathName(path));
                 }
             }
         }

@@ -34,6 +34,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.Arrays;
+import java.util.Locale;
+import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -61,6 +63,8 @@ import com.defold.extender.utils.VersionUtil;
 import com.defold.extender.builders.CSharpBuilder;
 import com.defold.extender.cache.ExtensionCompileCache;
 import com.defold.extender.cache.ExtensionCompileFingerprint;
+import com.defold.extender.cache.NotCacheableException;
+import com.defold.extender.cache.NotCacheableException.Reason;
 import com.defold.extender.log.LogSanitizer;
 import com.defold.extender.log.Markers;
 import com.defold.extender.metrics.MetricsWriter;
@@ -1410,15 +1414,15 @@ class Extender {
         try {
             archiveArgs = CommandLineTokenizer.parse(templateExecutor.execute(platformConfig.libCmd, archiveContext));
         } catch (IllegalArgumentException e) {
-            return false;
+            return bypassExtensionCache(extensionName, Reason.COMMAND, "unreadable archive command", start);
         }
         // Thin archives or custom archive commands can keep references to task-local objects.
         String archiver = ExtensionCompileFingerprint.isWebPlatform(buildState.fullPlatform)
                 ? "(?:.*/)?emar" : "(?:.*/)?(?:[A-Za-z0-9_]+-)*ar";
         if (archiveArgs.size() != plan.objects().size() + 3 || !archiveArgs.getFirst().matches(archiver)
                 || !archiveArgs.get(1).equals("rcs") || !archiveArgs.get(2).equals(archive.toString())
-                || !archiveArgs.subList(3, archiveArgs.size()).equals(plan.objects())) {
-            return false;
+                || !archiveArgs.subList(3, archiveArgs.size()).equals(plan.objects()) || !archive.getName().endsWith(".a")) {
+            return bypassExtensionCache(extensionName, Reason.COMMAND, "archive command", start);
         }
         // Route debug and macro paths consistently through the temporary job-directory boundary.
         String prefix = CommandLineTokenizer.escapeWhitespace(buildState.jobDir.getAbsolutePath());
@@ -1429,26 +1433,25 @@ class Extender {
         try {
             keys = extensionCompileFingerprint.keys(extensionName, commands, plan.objects(),
                     sources.stream().map(File::toPath).toList(), archiveArgs.getFirst() + " rcs");
+        } catch (NotCacheableException e) {
+            return bypassExtensionCache(extensionName, e.reason(), e.getMessage(), start);
         } catch (IOException e) {
             LOGGER.debug("Could not fingerprint native extension {}", extensionName, e);
-            return false;
-        }
-        if (keys == null) {
-            return false;
+            return bypassExtensionCache(extensionName, Reason.IO_ERROR, null, start);
         }
         JobFiles.requireWithin(buildState.jobDir, archive.getParentFile());
-        if (extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath()).isPresent()) {
-            reportRestoredSources(extensionName, commands.size());
-            logExtensionCache(extensionName, "direct hit", start);
+        OptionalLong compileMillis = extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath());
+        if (compileMillis.isPresent()) {
+            reportCachedExtension(extensionName, commands.size(), new ExtensionCompileCache.Result(
+                    ExtensionCompileCache.Outcome.DIRECT_HIT, compileMillis.getAsLong()), start);
             return true;
         }
 
         ExtensionProbe probe = preprocessExtension(keys);
         String effectiveKey = probe.key();
-        boolean directOnly = probe.outOfBudget() && ExtensionCompileFingerprint.isWebPlatform(buildState.fullPlatform);
-        if ((effectiveKey == null && !directOnly) || !archive.getName().endsWith(".a")) {
-            logExtensionCache(extensionName, "probe skipped", start);
-            return false;
+        boolean directOnly = probe.failure() == Reason.PROBE_TIMEOUT && ExtensionCompileFingerprint.isWebPlatform(buildState.fullPlatform);
+        if (effectiveKey == null && !directOnly) {
+            return bypassExtensionCache(extensionName, probe.failure(), null, start);
         }
 
         // Large Web extensions can exceed the probe budget. Their normal compile can still
@@ -1461,29 +1464,41 @@ class Extender {
                         }
                         return compileAndArchive(extensionName, commands, plan.objects(), archive, archiveContext);
                     });
-            if (result.restored()) {
-                reportRestoredSources(extensionName, commands.size());
-            }
-            logExtensionCache(extensionName, switch (result.outcome()) {
-                case DIRECT_HIT -> "direct hit";
-                case EFFECTIVE_HIT -> "effective hit";
-                case STORED, NOT_STORED -> "compiled";
-            }, start);
+            reportCachedExtension(extensionName, commands.size(), result, start);
             return true;
         } catch (IOException e) {
             if (directOnly && e.getMessage() != null && e.getMessage().contains("[-Werror,-Wdate-time]")) {
-                logExtensionCache(extensionName, "time-dependent source", start);
-                return false;
+                return bypassExtensionCache(extensionName, Reason.TIME_OR_INCLUDE_MARKER, "time-dependent source", start);
             }
             throw e;
         }
     }
 
-    private void reportRestoredSources(String extensionName, int count) {
-        progressReporter.compileBatchBegin(extensionName, count);
-        for (int i = 0; i < count; i++) {
-            progressReporter.fileCompiled(extensionName);
+    private void reportCachedExtension(String extensionName, int sourceCount, ExtensionCompileCache.Result result, long start) {
+        // What the cache cost the job: the compilation it ran would have taken place anyway.
+        long overhead = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) - (result.restored() ? 0 : result.compileMillis());
+        if (result.restored()) {
+            progressReporter.compileBatchBegin(extensionName, sourceCount);
+            for (int i = 0; i < sourceCount; i++) {
+                progressReporter.fileCompiled(extensionName);
+            }
+            metricsWriter.measureExtensionCacheSaved(buildState.fullPlatform, result.compileMillis());
         }
+        logExtensionCache(extensionName, switch (result.outcome()) {
+            case DIRECT_HIT -> "direct hit";
+            case EFFECTIVE_HIT -> "effective hit";
+            case STORED, NOT_STORED -> "compiled";
+        }, start);
+        metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, result.outcome().name().toLowerCase(Locale.ROOT), "none", overhead);
+    }
+
+    /** Returns false: the extension takes the regular compilation path. */
+    private boolean bypassExtensionCache(String extensionName, Reason reason, String detail, long start) {
+        logExtensionCache(extensionName, "not cached, " + reason.label()
+                + (detail == null ? "" : ": " + LogSanitizer.sanitize(detail)), start);
+        metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, "bypass", reason.label(),
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        return false;
     }
 
     // An entry may depend only on what its key covers, so nothing that an earlier command of the job
@@ -1531,15 +1546,15 @@ class Extender {
         processExecutor.putLog(message + "\n");
     }
 
-    private record ExtensionProbe(String key, boolean outOfBudget) {}
+    private record ExtensionProbe(String key, Reason failure) {}
 
     private ExtensionProbe preprocessExtension(ExtensionCompileFingerprint.Keys keys) throws InterruptedException {
         long timeout = extensionCompileCache.probeTimeoutMillis();
         if (timeout <= 0) {
-            return new ExtensionProbe(null, true);
+            return new ExtensionProbe(null, Reason.PROBE_TIMEOUT);
         }
         if (keys.probes().isEmpty()) {
-            return new ExtensionProbe(null, false);
+            return new ExtensionProbe(null, Reason.PROBE_FAILED);
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         List<Path> outputs = new ArrayList<>();
@@ -1577,19 +1592,20 @@ class Extender {
                 }
             }
             if (System.nanoTime() >= deadline) {
-                return new ExtensionProbe(null, true);
+                return new ExtensionProbe(null, Reason.PROBE_TIMEOUT);
             }
             if (!dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path))) {
-                return new ExtensionProbe(null, false);
+                return new ExtensionProbe(null, Reason.UNCOVERED_HEADER);
             }
-            return new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs), false);
+            return new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs), Reason.TIME_OR_INCLUDE_MARKER);
         } catch (ExecutionException e) {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
             Throwable cause = e.getCause();
-            return new ExtensionProbe(null, cause instanceof CommandTimeoutException || cause instanceof TimeoutException);
+            return new ExtensionProbe(null, cause instanceof CommandTimeoutException || cause instanceof TimeoutException
+                    ? Reason.PROBE_TIMEOUT : Reason.PROBE_FAILED);
         } catch (IOException e) {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
-            return new ExtensionProbe(null, false);
+            return new ExtensionProbe(null, Reason.IO_ERROR);
         } finally {
             dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
             for (Path output : outputs) {

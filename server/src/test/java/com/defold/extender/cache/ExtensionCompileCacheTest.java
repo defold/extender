@@ -1,6 +1,7 @@
 package com.defold.extender.cache;
 
 import com.defold.extender.ExtenderException;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -39,10 +40,12 @@ public class ExtensionCompileCacheTest {
     @TempDir
     Path temporary;
 
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
     @Test
     public void requiresAnExplicitSwitchForEachPlatform() {
         MockEnvironment environment = new MockEnvironment();
-        ExtensionCompileCache cache = new ExtensionCompileCache(temporary.toString(), "toolchain", 1024, 168, 1000, environment);
+        ExtensionCompileCache cache = new ExtensionCompileCache(registry, temporary.toString(), "toolchain", 1024, 168, 1000, environment);
         assertFalse(cache.enabledForPlatform("arm64-android"));
         assertFalse(cache.enabledForPlatform("wasm-web"));
         assertFalse(cache.enabledForPlatform("wasm_pthread-web"));
@@ -135,6 +138,10 @@ public class ExtensionCompileCacheTest {
         Path second = temporary.resolve("second.a");
         cache.buildOrRestore(FAMILY, EFFECTIVE, null, second, () -> writeArchive(second, "abcdefgh"));
         cache.cleanup();
+        try (Stream<Path> files = Files.list(cachedFirst.getParent())) {
+            assertEquals(files.mapToLong(file -> file.toFile().length()).sum(),
+                    registry.get("extender.service.extensionCache.size").gauge().value());
+        }
         assertFalse(cache.restore(FAMILY, DIRECT, temporary.resolve("old.a")).isPresent());
         assertTrue(cache.restore(FAMILY, EFFECTIVE, temporary.resolve("new.a")).isPresent());
     }
@@ -215,7 +222,7 @@ public class ExtensionCompileCacheTest {
     @Test
     public void disabledAndOversizedCachesStillProduceTheRequestedArchive() throws Exception {
         MockEnvironment environment = new MockEnvironment().withProperty("extender.extension-cache.platforms.arm64-android", "true");
-        ExtensionCompileCache disabled = new ExtensionCompileCache("", "toolchain", 1024, 168, 1000, environment);
+        ExtensionCompileCache disabled = new ExtensionCompileCache(registry, "", "toolchain", 1024, 168, 1000, environment);
         assertFalse(disabled.enabledForPlatform("arm64-android"));
         Path output = temporary.resolve("disabled.a");
         assertFalse(disabled.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive")).restored());
@@ -265,6 +272,7 @@ public class ExtensionCompileCacheTest {
         Path second = temporary.resolve("second.a");
         assertFalse(cache.restore(FAMILY, DIRECT, second).isPresent());
         assertFalse(Files.exists(second));
+        assertEquals(1, registry.get("extender.service.extensionCache.error").tag("operation", "checksum").counter().count());
         try (Stream<Path> files = Files.list(entries)) {
             assertEquals(List.of(), files.toList());
         }
@@ -279,7 +287,7 @@ public class ExtensionCompileCacheTest {
     }
 
     private ExtensionCompileCache cache(long size) {
-        return new ExtensionCompileCache(temporary.resolve("cache").toString(), "android-ndk25", size, 168, 1000,
+        return new ExtensionCompileCache(registry, temporary.resolve("cache").toString(), "android-ndk25", size, 168, 1000,
                 new MockEnvironment());
     }
 }

@@ -3,6 +3,7 @@ package com.defold.extender;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -15,6 +16,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +33,7 @@ import com.defold.extender.metrics.MetricsWriter;
 import com.defold.extender.process.ProcessSandbox;
 import com.defold.extender.process.SandboxConfiguration;
 
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
 /**
@@ -52,6 +55,7 @@ public class ExtensionCacheArchiveTest {
     private Path root;
     private Path tools;
     private Path cacheDirectory;
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
 
     @BeforeEach
     void createTools() throws IOException {
@@ -177,8 +181,8 @@ public class ExtensionCacheArchiveTest {
                 .setUploadDirectory(job.resolve("upload").toFile())
                 .setBuildDirectory(job.resolve("build").toFile())
                 .setEnv(target.env())
-                .setMetricsWriter(new MetricsWriter(new SimpleMeterRegistry()))
-                .setExtensionCompileCache(new ExtensionCompileCache(cacheDirectory.toString(), "toolchain", 1 << 30, 168,
+                .setMetricsWriter(new MetricsWriter(registry))
+                .setExtensionCompileCache(new ExtensionCompileCache(registry, cacheDirectory.toString(), "toolchain", 1 << 30, 168,
                         target.probeTimeout(), environment), SDK_VERSION)
                 .build();
         extender.build();
@@ -378,6 +382,54 @@ public class ExtensionCacheArchiveTest {
         } finally {
             ProcessSandbox.install(ProcessSandbox.disabled());
         }
+    }
+
+    private long requests(String result, String reason) {
+        Timer timer = registry.find("extender.service.extensionCache.request")
+                .tags("platform", "wasm-web", "result", result, "reason", reason).timer();
+        return timer == null ? 0 : timer.count();
+    }
+
+    @Test
+    public void everyRequestIsCountedWithItsOutcome() throws Exception {
+        Target target = web("ar", PROBE);
+        build(target, job(target, "job", "first"));
+        assertEquals(1, requests("stored", "none"));
+        assertNull(registry.find("extender.service.extensionCache.saved").timer());
+
+        build(target, job(target, "same", "first"));
+        assertEquals(1, requests("direct_hit", "none"));
+        build(target, job(target, "another", "first", "second"));
+        assertEquals(1, requests("effective_hit", "none"));
+        assertEquals(2, requests("stored", "none"));
+        Timer saved = registry.get("extender.service.extensionCache.saved").tag("platform", "wasm-web").timer();
+        assertEquals(2, saved.count());
+        assertTrue(saved.totalTime(TimeUnit.MILLISECONDS) > 0);
+
+        Path flag = job(target, "flag", "first");
+        Files.writeString(flag.resolve("upload/first/ext.manifest"),
+                "name: first\nplatforms:\n    wasm-web:\n        context:\n            flags: [\"-w\"]\n");
+        String log = build(target, flag);
+        assertTrue(log.contains("Native extension cache: first not cached, flag: -w"), log);
+        assertEquals(1, requests("bypass", "flag"));
+
+        Path marker = job(target, "marker", "first");
+        Files.writeString(marker.resolve("upload/first/README.md"), "The log prints __DATE__.\n");
+        log = build(target, marker);
+        assertTrue(log.contains("not cached, time_or_include_marker: $JOB/upload/first/README.md"), log);
+        assertEquals(1, requests("bypass", "time_or_include_marker"));
+    }
+
+    @Test
+    public void aRequestLeavesTheCompilationOutOfItsTime() throws Exception {
+        Target target = web("ar", PROBE);
+        Path job = job(target, "job", "first");
+        Files.writeString(job.resolve("before-compile.sh"), "case \"$*\" in *' -E '*) ;; *first_extension.cpp*) sleep 2;; esac\n");
+        build(target, job);
+        Timer request = registry.get("extender.service.extensionCache.request").tag("result", "stored").timer();
+        assertTrue(request.totalTime(TimeUnit.MILLISECONDS) < 2000, request.totalTime(TimeUnit.MILLISECONDS) + " ms");
+        build(target, job(target, "same", "first"));
+        assertTrue(registry.get("extender.service.extensionCache.saved").timer().totalTime(TimeUnit.MILLISECONDS) >= 2000);
     }
 
     @ParameterizedTest

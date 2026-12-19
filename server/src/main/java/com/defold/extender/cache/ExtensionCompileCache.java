@@ -1,6 +1,7 @@
 package com.defold.extender.cache;
 
 import com.defold.extender.ExtenderException;
+import com.defold.extender.metrics.MetricsWriter;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
@@ -34,6 +35,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.binder.BaseUnits;
+
 import org.apache.commons.compress.archivers.ar.ArArchiveEntry;
 import org.apache.commons.compress.archivers.ar.ArArchiveInputStream;
 import org.slf4j.Logger;
@@ -59,9 +64,13 @@ public class ExtensionCompileCache {
     private final long ttlMillis;
     private final long probeTimeoutMillis;
     private final Environment environment;
+    private final MeterRegistry registry;
     private final ConcurrentHashMap<String, BuildLock> builds = new ConcurrentHashMap<>();
 
+    private volatile long size;
+
     public ExtensionCompileCache(
+            MeterRegistry registry,
             @Value("${extender.extension-cache.directory:}") String directory,
             @Value("${extender.extension-cache.toolchain-id:}") String toolchainId,
             @Value("${extender.extension-cache.max-size-bytes:5368709120}") long maxSizeBytes,
@@ -74,6 +83,8 @@ public class ExtensionCompileCache {
         this.ttlMillis = TimeUnit.HOURS.toMillis(ttlHours);
         this.probeTimeoutMillis = probeTimeoutMillis;
         this.environment = environment;
+        this.registry = registry;
+        Gauge.builder("extender.service.extensionCache.size", this, cache -> cache.size).baseUnit(BaseUnits.BYTES).register(registry);
     }
 
     public boolean enabledForPlatform(String platform) {
@@ -122,6 +133,7 @@ public class ExtensionCompileCache {
             Meta expected = readMeta(meta);
             if (!expected.checksum().equals(copy(artifact, output, expected.checksum()))) {
                 LOGGER.warn("Removing the damaged extension cache entry {}", artifact);
+                countError("checksum");
                 Files.deleteIfExists(artifact);
                 Files.deleteIfExists(meta);
                 return OptionalLong.empty();
@@ -136,6 +148,7 @@ public class ExtensionCompileCache {
             return OptionalLong.empty();
         } catch (IOException | SecurityException e) {
             LOGGER.warn("Could not restore extension cache {}, continuing with compilation", family, e);
+            countError("restore");
             return OptionalLong.empty();
         }
     }
@@ -236,6 +249,7 @@ public class ExtensionCompileCache {
             return true;
         } catch (IOException | SecurityException e) {
             LOGGER.warn("Could not store extension cache {}", family, e);
+            countError("store");
             return false;
         }
     }
@@ -256,6 +270,7 @@ public class ExtensionCompileCache {
             publish(alias(family, directKey), artifactKey);
         } catch (IOException | SecurityException e) {
             LOGGER.warn("Could not publish extension cache alias {}", family, e);
+            countError("store");
         }
     }
 
@@ -300,7 +315,7 @@ public class ExtensionCompileCache {
                     throw e;
                 }
             });
-            removeUnused(entries, unusedSince, now - TEMPORARY_TTL_MILLIS);
+            size = removeUnused(entries, unusedSince, now - TEMPORARY_TTL_MILLIS);
             for (Path family : unusedFamilies) {
                 try {
                     Files.deleteIfExists(family);
@@ -310,18 +325,24 @@ public class ExtensionCompileCache {
             }
         } catch (IOException | SecurityException e) {
             LOGGER.warn("Could not clean the extension cache", e);
+            countError("cleanup");
         }
     }
 
-    private void removeUnused(List<Entry> entries, long unusedSince, long abandonedSince) throws IOException {
+    private void countError(String operation) {
+        MetricsWriter.metricsCounterIncrement(registry, "extender.service.extensionCache.error", "operation", operation);
+    }
+
+    /** Returns the size of what is left. */
+    private long removeUnused(List<Entry> entries, long unusedSince, long abandonedSince) throws IOException {
         Map<Path, Long> sizes = new HashMap<>();
         entries.forEach(entry -> sizes.put(entry.path(), entry.size()));
-        long size = entries.stream().mapToLong(Entry::size).sum();
+        long left = entries.stream().mapToLong(Entry::size).sum();
         entries.sort(Comparator.comparingLong(Entry::lastUsed));
         for (Entry entry : entries) {
             String name = entry.path().getFileName().toString();
             boolean temporary = name.endsWith(".tmp");
-            if (entry.lastUsed() >= (temporary ? abandonedSince : unusedSince) && (temporary || size <= maxSizeBytes)) {
+            if (entry.lastUsed() >= (temporary ? abandonedSince : unusedSince) && (temporary || left <= maxSizeBytes)) {
                 continue;
             }
             List<Path> removed = new ArrayList<>(List.of(entry.path()));
@@ -333,9 +354,10 @@ public class ExtensionCompileCache {
             for (Path path : removed) {
                 Files.deleteIfExists(path);
                 Long freed = sizes.remove(path);
-                size -= freed == null ? 0 : freed;
+                left -= freed == null ? 0 : freed;
             }
         }
+        return left;
     }
 
     private Path familyDirectory(String family) {
