@@ -85,7 +85,7 @@ public class ExtensionCompileCache {
             @Value("${extender.extension-cache.toolchain-id:}") String toolchainId,
             @Value("${extender.extension-cache.max-size-bytes:5368709120}") long maxSizeBytes,
             @Value("${extender.extension-cache.ttl-hours:168}") long ttlHours,
-            @Value("${extender.extension-cache.probe-timeout-millis:1000}") long probeTimeoutMillis,
+            @Value("${extender.extension-cache.probe-timeout-millis:0}") long probeTimeoutMillis,
             Environment environment) {
         this.directory = directory.isBlank() ? null : Path.of(directory).toAbsolutePath().normalize().resolve("native-archives-v1");
         this.toolchainId = toolchainId;

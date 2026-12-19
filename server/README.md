@@ -128,7 +128,7 @@ if docker compose was run in detached mode (e.g. '-d' flag was passed to `docker
 
 ## Native extension compilation cache
 
-Android and Web builders can reuse static libraries built from extension C and C++ sources across Bob projects. Enable the cache in each builder's Spring configuration and mount its directory on a persistent volume outside the job directory. Use the same `toolchain-id` across restarts of the same immutable builder environment. Change it when the compiler, system headers, or toolchain environment changes. On Web builders include the Emscripten version and the immutable SDK image/configuration in this ID.
+Android and Web builders can keep the static libraries built from extension C and C++ sources and reuse them when the same upload is built again. Enable the cache in each builder's Spring configuration and mount its directory on a persistent volume outside the job directory. Use the same `toolchain-id` across restarts of the same immutable builder environment. Change it when the compiler, system headers, or toolchain environment changes. On Web builders include the Emscripten version and the immutable SDK image/configuration in this ID.
 
 ```yaml
 extender:
@@ -138,7 +138,7 @@ extender:
         max-size-bytes: 5368709120
         ttl-hours: 168
         cleanup-interval: 300000
-        probe-timeout-millis: 1000
+        probe-timeout-millis: 0
         platforms:
             arm64-android: true
             wasm-web: false
@@ -147,7 +147,7 @@ extender:
 
 Each `platforms` switch defaults to `false`. Set `extender.extension-cache.platforms.<target>` to `true` to enable caching for that exact target. Configuring `directory` and `toolchain-id` also remains necessary. The Android, regular Web, and threaded Web switches operate independently.
 
-The cache applies to `arm64-android`, `wasm-web`, and `wasm_pthread-web` builds using a Defold SDK SHA and supported compiler and archive commands. Regular and threaded Web builds have separate cache keys. Commands using Emscripten ports, include directories outside the job, the SDK and the NDK, or other unsupported inputs use the regular compilation path. A direct hit copies the cached `.a` into the current job. An extension in another project finds the archive when the preprocessor gives the same text for it and reads files with the same content; the match is remembered for the next request. If the preprocessor takes longer than `probe-timeout-millis`, or that is 0, the archive is stored for builds with exactly the same upload only. The direct key conservatively covers files visible to the compiler, including the upload root. An archive is stored only when its members are exactly the objects compiled for it; otherwise the job keeps the archive and the log says why it was not stored. A Web job whose sandboxed `HOME` holds anything but caches uses the regular compilation path. Each job still links its own engine and processes any platform resources.
+The cache applies to `arm64-android`, `wasm-web`, and `wasm_pthread-web` builds using a Defold SDK SHA and supported compiler and archive commands. Regular and threaded Web builds have separate cache keys. Commands using Emscripten ports, include directories outside the job, the SDK and the NDK, or other unsupported inputs use the regular compilation path. A hit copies the cached `.a` into the current job. The key covers all files visible to the compiler, including the whole upload, so a change in one extension compiles the others again too. With `probe-timeout-millis` above its default of 0 the builder also runs the preprocessor, for at most that long per extension. An extension in another upload then finds the archive when the preprocessor gives the same text for it and reads files with the same content, and the match is remembered for the next request. An extension that takes longer is stored for the same upload only. An archive is stored only when its members are exactly the objects compiled for it; otherwise the job keeps the archive and the log says why it was not stored. A Web job whose sandboxed `HOME` holds anything but caches uses the regular compilation path. Each job still links its own engine and processes any platform resources.
 
 Enable the cache only together with the process sandbox (`extender.sandbox.enabled`), which keeps the commands of a job out of the cache directory. Keep one builder process per cache volume. Concurrent requests for the same artifact share a compilation. Every archive is stored with its SHA-256, and an entry that does not match is removed and built again. Every `cleanup-interval` milliseconds the builder removes the entries no job used for `ttl-hours`, then the least recently used ones until the cache fits `max-size-bytes`. The cache can grow past that size between two cleanups, so leave some room on the volume. The `Native extension cache:` log lines show per-extension outcomes and elapsed time, and for an extension that was not cached the reason, such as the compiler flag. The metrics are in [README_METRICS.md](README_METRICS.md).
 
