@@ -5,6 +5,7 @@ import com.defold.extender.TestUtils;
 import com.defold.extender.cache.CacheEntry;
 import com.defold.extender.cache.DataCache;
 import com.defold.extender.cache.DataCacheFactory;
+import com.defold.extender.cache.LocalDiskDataCache;
 import com.defold.extender.cache.info.CacheInfoFileParser;
 import com.defold.extender.cache.info.CacheInfoFileWriter;
 import com.defold.extender.cache.info.CacheInfoWrapper;
@@ -12,12 +13,15 @@ import com.defold.extender.services.DataCacheService.DataCacheServiceInfo;
 import com.defold.extender.cache.CacheKeyGenerator;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -29,6 +33,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -39,9 +44,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public class DataCacheServiceTest {
 
@@ -260,5 +267,128 @@ public class DataCacheServiceTest {
         assertEquals(TestUtils.CACHE_ENTRIES[1].getKey(), entry2.getKey());
         assertFalse(entry2.isCached());
     }
-}
 
+    // The SHA-256 of this content starts with two zeros, which the key format drops
+    private static final String SHORT_KEY_CONTENT = "path/to/file318";
+    private static final String SHORT_KEY = "833e4e867124cc0722aec5080a02bf54d077034c1b9ce472ae52e4ce27ddd6";
+
+    @TempDir
+    private Path tempDir;
+
+    private DataCacheService createLocalCacheService() throws IOException {
+        Files.createDirectories(tempDir.resolve("cache"));
+        Files.createDirectories(tempDir.resolve("upload"));
+        return new DataCacheService(
+                new CacheKeyGenerator(),
+                new CacheInfoFileParser(),
+                new CacheInfoFileWriter(),
+                new DataCacheFactory(true, "LOCAL", "", tempDir.resolve("cache").toString(), ""),
+                true,
+                fileThreshold);
+    }
+
+    private void cacheShortKeyContent(DataCacheService dataCacheService) throws IOException {
+        Path sources = Files.createDirectories(tempDir.resolve("sources"));
+        Files.writeString(sources.resolve("source.cpp"), SHORT_KEY_CONTENT);
+        dataCacheService.cacheFiles(sources.toFile());
+    }
+
+    private byte[] cacheInfoJson(String key, String path) throws IOException {
+        ByteArrayOutputStream json = new ByteArrayOutputStream();
+        new CacheInfoFileWriter().write(DataCacheService.FILE_CACHE_INFO_VERSION, DataCacheService.FILE_CACHE_INFO_HASH_TYPE,
+                List.of(new CacheEntry(key, path, true)), json);
+        return json.toByteArray();
+    }
+
+    private DataCacheServiceInfo getCachedFile(DataCacheService dataCacheService, String key, String path) throws IOException, ExtenderException {
+        Path upload = tempDir.resolve("upload");
+        Files.write(upload.resolve(DataCacheService.FILE_CACHE_INFO_FILE), cacheInfoJson(key, path));
+        return dataCacheService.getCachedFiles(upload.toFile());
+    }
+
+    private List<String> listFiles() throws IOException {
+        try (Stream<Path> files = Files.walk(tempDir)) {
+            return files
+                    .filter(path -> !path.endsWith(DataCacheService.FILE_CACHE_INFO_FILE))
+                    .map(path -> tempDir.relativize(path).toString())
+                    .sorted()
+                    .collect(Collectors.toList());
+        }
+    }
+
+    private void assertRefusedWithoutWriting(DataCacheService dataCacheService, String key, String path) throws IOException {
+        List<String> filesBefore = listFiles();
+        assertAll(
+                () -> assertThrows(ExtenderException.class, () -> getCachedFile(dataCacheService, key, path)),
+                () -> assertEquals(filesBefore, listFiles()));
+    }
+
+    // Outside of the cache directory, but inside tempDir
+    private String createKeyOfOutsideFile() throws IOException {
+        Files.writeString(tempDir.resolve("outside.txt"), "outside");
+        String key = "../" + tempDir.getFileName() + "/outside.txt";
+        assertTrue(new LocalDiskDataCache(tempDir.resolve("cache")).exists(key));
+        return key;
+    }
+
+    @Test
+    public void testDownloadRefusesPathAboveUploadDirectory() throws IOException {
+        DataCacheService dataCacheService = createLocalCacheService();
+        cacheShortKeyContent(dataCacheService);
+
+        assertRefusedWithoutWriting(dataCacheService, SHORT_KEY, "../escaped/file.cpp");
+        assertRefusedWithoutWriting(dataCacheService, SHORT_KEY, "src/../../escaped/file.cpp");
+    }
+
+    @Test
+    public void testDownloadRefusesAbsolutePath() throws IOException {
+        DataCacheService dataCacheService = createLocalCacheService();
+        cacheShortKeyContent(dataCacheService);
+
+        assertRefusedWithoutWriting(dataCacheService, SHORT_KEY, tempDir.resolve("escaped/file.cpp").toString());
+    }
+
+    @Test
+    public void testDownloadRefusesPathThroughLink() throws IOException {
+        DataCacheService dataCacheService = createLocalCacheService();
+        cacheShortKeyContent(dataCacheService);
+        Path outside = Files.createDirectories(tempDir.resolve("outside"));
+        Files.createSymbolicLink(tempDir.resolve("upload/link"), outside);
+
+        assertRefusedWithoutWriting(dataCacheService, SHORT_KEY, "link/file.cpp");
+        assertRefusedWithoutWriting(dataCacheService, SHORT_KEY, "link/escaped/file.cpp");
+    }
+
+    @Test
+    public void testDownloadRefusesKeyOutsideCacheDirectory() throws IOException {
+        DataCacheService dataCacheService = createLocalCacheService();
+
+        assertRefusedWithoutWriting(dataCacheService, createKeyOfOutsideFile(), "src/file.cpp");
+    }
+
+    @Test
+    public void testQueryRefusesKeyOutsideCacheDirectory() throws IOException {
+        DataCacheService dataCacheService = createLocalCacheService();
+        byte[] query = cacheInfoJson(createKeyOfOutsideFile(), "src/file.cpp");
+        ByteArrayOutputStream answer = new ByteArrayOutputStream();
+
+        assertAll(
+                () -> assertThrows(ExtenderException.class, () -> dataCacheService.queryCache(new ByteArrayInputStream(query), answer)),
+                () -> assertEquals("", answer.toString()));
+    }
+
+    @Test
+    public void testQueryAndDownloadNestedPathWithShortKey() throws IOException, ExtenderException {
+        DataCacheService dataCacheService = createLocalCacheService();
+        cacheShortKeyContent(dataCacheService);
+
+        ByteArrayOutputStream answer = new ByteArrayOutputStream();
+        dataCacheService.queryCache(new ByteArrayInputStream(cacheInfoJson(SHORT_KEY, "ext/src/file.cpp")), answer);
+        CacheInfoWrapper info = new CacheInfoFileParser().parse(new ByteArrayInputStream(answer.toByteArray()));
+        assertTrue(info.getEntries().get(0).isCached());
+
+        DataCacheServiceInfo cacheInfo = getCachedFile(dataCacheService, SHORT_KEY, "ext/src/file.cpp");
+        assertEquals(1, cacheInfo.cachedFileCount.get());
+        assertEquals(SHORT_KEY_CONTENT, Files.readString(tempDir.resolve("upload/ext/src/file.cpp")));
+    }
+}
