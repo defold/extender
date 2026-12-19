@@ -112,6 +112,7 @@ public class ExtensionCacheArchiveTest {
         String compiler = findTool("clang++").toString();
         String ar = findTool(archiver).toString();
         script("em++",
+                "if [ -f before-compile.sh ]; then . ./before-compile.sh; fi",
                 "extension=; skip=; count=$#",
                 "while [ $count -gt 0 ]; do",
                 "  argument=$1; shift; count=$((count - 1))",
@@ -303,6 +304,31 @@ public class ExtensionCacheArchiveTest {
         log = build(target, second);
         assertTrue(log.contains("Native extension cache: first compiled"), log);
         assertFalse(contains(only(files(second.resolve("build"), ".a")), "unplanned"));
+    }
+
+    // The em++ script stands in for a command that changes another extension's source between two cached builds.
+    @ParameterizedTest
+    @ValueSource(longs = {PROBE, NO_PROBE})
+    public void aSourceChangedDuringTheJobIsNotStoredAsTheUploadedOne(long probeTimeout) throws Exception {
+        Target target = web("ar", probeTimeout);
+        Path job = job(target, "job", "first", "second", "third");
+        Files.writeString(root.resolve("changed.cpp"), "int third_function() { return 1; } int changed() { return 2; }\n");
+        Files.writeString(job.resolve("before-compile.sh"), "case \"$*\" in *second_extension.cpp*) cp '"
+                + root.resolve("changed.cpp") + "' upload/third/src/third_extension.cpp;; esac\n");
+        build(target, job);
+        assertTrue(files(job.resolve("build"), ".a").stream().anyMatch(archive -> {
+            try {
+                return contains(archive, "changed");
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }));
+
+        Path later = job(target, "later", "first", "second", "third");
+        build(target, later);
+        for (Path archive : files(later.resolve("build"), ".a")) {
+            assertFalse(contains(archive, "changed"), archive.toString());
+        }
     }
 
     @ParameterizedTest

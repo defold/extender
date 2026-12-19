@@ -22,11 +22,11 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Stream;
 
-/** Fingerprints compilation inputs once per job. Unknown actions use the normal compiler. */
+/** Fingerprints compilation inputs, reading an unchanged file once per job. Unknown actions use the normal compiler. */
 public final class ExtensionCompileFingerprint {
     public record Keys(String family, String direct, List<List<String>> probes, List<Path> dependencyRoots) {}
 
-    private record FileDigest(String hash, boolean unsafe) {}
+    private record FileDigest(Map<String, Object> version, String hash, boolean unsafe) {}
 
     private static final List<String> SEARCH_OPTIONS = List.of("-I", "-isystem", "-iquote", "-idirafter", "-F", "-iframework");
     private static final List<String> COMPILE_FLAGS = List.of("-fpic", "-fPIC", "-ffunction-sections", "-fdata-sections",
@@ -54,7 +54,6 @@ public final class ExtensionCompileFingerprint {
     private final String platform;
     private final Map<String, String> environment;
     private final Map<Path, FileDigest> files = new HashMap<>();
-    private final Map<Path, String> directories = new HashMap<>();
 
     public ExtensionCompileFingerprint(Path job, Path upload, Path sdk, String sdkVersion,
             String toolchainId, Map<String, String> environment, String platform) {
@@ -336,9 +335,6 @@ public final class ExtensionCompileFingerprint {
     }
 
     private String directoryDigest(Path directory) throws IOException {
-        if (directories.containsKey(directory)) {
-            return directories.get(directory);
-        }
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
             return "missing";
         }
@@ -369,14 +365,15 @@ public final class ExtensionCompileFingerprint {
                 }
             }
         }
-        String hash = hex(result);
-        directories.put(directory, hash);
-        return hash;
+        return hex(result);
     }
 
     private FileDigest fileDigest(Path path) throws IOException {
+        // Unlike the modification time, the change time of a file cannot be set by a command of the job.
+        Map<String, Object> version = path.getFileSystem().supportedFileAttributeViews().contains("unix")
+                ? Files.readAttributes(path, "unix:ino,ctime") : null;
         FileDigest cached = files.get(path);
-        if (cached != null) {
+        if (cached != null && version != null && version.equals(cached.version())) {
             return cached;
         }
         MessageDigest result = digest();
@@ -384,7 +381,7 @@ public final class ExtensionCompileFingerprint {
         try (InputStream input = Files.newInputStream(path)) {
             unsafe = digestFile(input, result);
         }
-        FileDigest value = new FileDigest(hex(result), unsafe);
+        FileDigest value = new FileDigest(version, hex(result), unsafe);
         files.put(path, value);
         return value;
     }
