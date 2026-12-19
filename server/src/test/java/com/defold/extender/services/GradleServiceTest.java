@@ -4,12 +4,17 @@ import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.util.TestPropertyValues;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 import java.io.IOException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -47,12 +52,33 @@ public class GradleServiceTest {
         when(delegate.getCacheSize())
                 .thenReturn(42L)
                 .thenThrow(new IOException("failed"))
-                .thenReturn(43L);
+                .thenReturn(41L);
 
         service.updateCacheSize();
         service.updateCacheSize();
         assertEquals(42, gauge.value());
         service.updateCacheSize();
-        assertEquals(43, gauge.value());
+        assertEquals(41, gauge.value());
+    }
+
+    // Verifies that the cache is measured repeatedly at the configured interval.
+    @Test
+    public void testCacheIsMeasuredOnSchedule() throws Exception {
+        when(delegate.getCacheSize()).thenReturn(42L);
+
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            TestPropertyValues.of("extender.gradle.cache-size-update-interval=10").applyTo(context);
+            context.registerBean(GradleService.class, () -> service);
+            context.register(SchedulingConfig.class);
+            context.refresh();
+
+            verify(delegate, timeout(10000).atLeast(3)).getCacheSize();
+            assertEquals(42, gauge.value());
+        }
+    }
+
+    @Configuration
+    @EnableScheduling
+    static class SchedulingConfig {
     }
 }
