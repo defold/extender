@@ -382,7 +382,11 @@ public class ExtensionCompileCache {
      */
     @Scheduled(fixedDelayString = "${extender.extension-cache.cleanup-interval:300000}")
     public void cleanup() {
-        if (!enabled() || !Files.isDirectory(directory)) {
+        if (!enabled()) {
+            return;
+        }
+        if (!Files.isDirectory(directory)) {
+            size = 0;
             return;
         }
         long now = System.currentTimeMillis();

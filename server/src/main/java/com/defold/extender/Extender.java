@@ -1466,6 +1466,7 @@ class Extender {
             return bypassExtensionCache(extensionName, e.reason(), e.getMessage(), start);
         }
 
+        int logged = processExecutor.getOutput().length();
         try {
             ExtensionCompileCache.Result result = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(),
                     probe.map(ExtensionProbe::key).orElse(null), archive.toPath(),
@@ -1474,6 +1475,8 @@ class Extender {
             return Optional.empty();
         } catch (IOException e) {
             if (probe.isEmpty() && mayBeTimeDependent(e)) {
+                // The errors of -Werror=date-time are not errors of the extension.
+                processExecutor.truncateLog(logged);
                 return bypassExtensionCache(extensionName, Reason.TIME_OR_INCLUDE_MARKER, "time-dependent source", start);
             }
             throw e;
@@ -1483,7 +1486,7 @@ class Extender {
     // Whether -Werror=date-time may have failed the compilation, also when the compiler said so in output that was cut.
     private static boolean mayBeTimeDependent(IOException e) {
         return !(e instanceof CommandTimeoutException) && e.getMessage() != null
-                && (e.getMessage().contains("[-Werror,-Wdate-time]") || e.getMessage().contains(ProcessExecutor.OUTPUT_TRUNCATED));
+                && (e.getMessage().contains("-Wdate-time]") || e.getMessage().contains(ProcessExecutor.OUTPUT_TRUNCATED));
     }
 
     private void reportCachedExtension(String extensionName, int sourceCount, ExtensionCompileCache.Result result, long start) {
@@ -1548,7 +1551,15 @@ class Extender {
         } catch (NotCacheableException e) {
             return e.reason();
         } finally {
-            dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
+            dependencies.forEach(this::deleteTemporary);
+        }
+    }
+
+    private void deleteTemporary(Path file) {
+        try {
+            JobFiles.deleteIfExists(buildState.jobDir, file.toFile());
+        } catch (IOException e) {
+            LOGGER.debug("Could not remove {}", file, e);
         }
     }
 
@@ -1620,10 +1631,8 @@ class Extender {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
             throw new NotCacheableException(Reason.IO_ERROR, null);
         } finally {
-            dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
-            for (Path output : outputs) {
-                FileUtils.deleteQuietly(output.toFile());
-            }
+            dependencies.forEach(this::deleteTemporary);
+            outputs.forEach(this::deleteTemporary);
         }
     }
 

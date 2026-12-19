@@ -3,6 +3,7 @@ package com.defold.extender.cache;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.cache.NotCacheableException.Reason;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -153,6 +154,10 @@ public class ExtensionCompileCacheTest {
         }
         assertFalse(cache.restore(FAMILY, DIRECT, temporary.resolve("old.a")).isPresent());
         assertTrue(cache.restore(FAMILY, EFFECTIVE, temporary.resolve("new.a")).isPresent());
+
+        FileUtils.deleteDirectory(temporary.resolve("cache/native-archives-v1").toFile());
+        cache.cleanup();
+        assertEquals(0, registry.get("extender.service.extensionCache.size").gauge().value());
     }
 
     @Test

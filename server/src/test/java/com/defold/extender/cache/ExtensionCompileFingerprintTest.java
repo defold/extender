@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
@@ -286,6 +287,13 @@ public class ExtensionCompileFingerprintTest {
         assertEquals(1, fingerprint.readFiles(keys, List.of(deps)).size());
         Files.writeString(deps, "extender: upload/A/src/main.cpp upload/A/include/value.h\n");
         assertNotCacheable(Reason.TIME_OR_INCLUDE_MARKER, () -> fingerprint.readFiles(keys, List.of(deps)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"__TIME__", "__DATE__", "__TIMESTAMP__"})
+    public void aTimeInADefineIsDeclined(String macro) throws IOException {
+        Path job = job("job");
+        assertNotCacheable(Reason.TIME_OR_INCLUDE_MARKER, () -> keys(job, 0, "-DSTAMP=" + macro));
     }
 
     @Test

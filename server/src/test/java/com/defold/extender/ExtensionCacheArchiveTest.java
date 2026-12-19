@@ -450,6 +450,35 @@ public class ExtensionCacheArchiveTest {
         assertEquals(1, requests("bypass", "time_or_include_marker"));
     }
 
+    @ParameterizedTest
+    @CsvSource({"arm64-android, -O2", "wasm-web, -O2", "arm64-android, -Wfatal-errors", "wasm-web, -Wfatal-errors"})
+    public void aTimeInAHeaderIsNoErrorOfTheBuild(String platform, String flag) throws Exception {
+        Target target = target(platform, "ar", NO_PROBE);
+        Path job = job(target, "job", "first");
+        Files.writeString(job.resolve("upload/first/ext.manifest"),
+                "name: first\nplatforms:\n    " + platform + ":\n        context:\n            flags: [\"" + flag + "\"]\n");
+        Files.writeString(job.resolve("upload/first/src/first.h"), "#define BUILD_DATE __DATE__\n");
+        Files.writeString(job.resolve("upload/first/src/first_extension.cpp"),
+                "#include \"first.h\"\nconst char *first_function() { return BUILD_DATE; }\n");
+        String log = build(target, job);
+        assertEquals(1, requests("bypass", "time_or_include_marker"));
+        assertFalse(log.contains("error: "), log);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {PROBE, NO_PROBE})
+    public void aLinkLeftForADependencyFileIsNotFollowed(long probeTimeout) throws Exception {
+        Target target = web("ar", probeTimeout);
+        Path kept = Files.writeString(Files.createDirectory(root.resolve("outside")).resolve("kept"), "");
+        Path job = job(target, "job", "first");
+        Files.writeString(job.resolve("before-compile.sh"), "for a in \"$@\"; do case \"$a\" in *extension-deps-*|*.d) deps=$a;; esac; done\n"
+                + "if [ -z \"$AGAIN\" ] && [ -n \"$deps\" ]; then AGAIN=1 \"$0\" \"$@\" || exit; rm \"$deps\"; ln -s '" + kept.getParent() + "' \"$deps\"; exit; fi\n");
+        build(target, job);
+        assertTrue(Files.exists(kept));
+        assertEquals(List.of(), files(job.resolve("build"), ".d"));
+        assertEquals(List.of(), files(cacheDirectory, ".a"));
+    }
+
     // em++ and emar are Python programs, and the sandbox points HOME into the job directory.
     @ParameterizedTest
     @ValueSource(longs = {PROBE, NO_PROBE})

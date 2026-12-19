@@ -184,6 +184,9 @@ public final class ExtensionCompileFingerprint {
                 if (argument.startsWith("@")) {
                     throw new NotCacheableException(Reason.FLAG, argument);
                 }
+                if (hasTimeMacro(argument)) {
+                    throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, argument);
+                }
                 if (argument.equals("-c")) {
                     compile = true;
                     continue;
@@ -309,13 +312,15 @@ public final class ExtensionCompileFingerprint {
      */
     public List<SortedMap<String, String>> readFiles(Keys keys, List<Path> depfiles) throws NotCacheableException {
         List<SortedMap<String, String>> result = new ArrayList<>();
+        // The sources of an extension read mostly the same files, and no command of the job runs meanwhile.
+        Map<String, Map.Entry<String, String>> known = new HashMap<>();
         for (Path depfile : depfiles) {
-            result.add(readFiles(keys, depfile));
+            result.add(readFiles(keys, depfile, known));
         }
         return result;
     }
 
-    private SortedMap<String, String> readFiles(Keys keys, Path depfile) throws NotCacheableException {
+    private SortedMap<String, String> readFiles(Keys keys, Path depfile, Map<String, Map.Entry<String, String>> known) throws NotCacheableException {
         // A compiler-generated Make rule with a fixed target. Decline unfamiliar Make
         // escaping instead of guessing which file the compiler actually opened.
         int limit = 4 * 1024 * 1024;
@@ -329,6 +334,11 @@ public final class ExtensionCompileFingerprint {
             }
             SortedMap<String, String> result = new TreeMap<>();
             for (String name : rule.substring("extender: ".length()).strip().split("\\s+")) {
+                Map.Entry<String, String> checked = known.get(name);
+                if (checked != null) {
+                    result.put(checked.getKey(), checked.getValue());
+                    continue;
+                }
                 Path path = job.resolve(name);
                 Path normalized = path.normalize();
                 if (keys.dependencyRoots().stream().noneMatch(normalized::startsWith)
@@ -339,7 +349,9 @@ public final class ExtensionCompileFingerprint {
                 }
                 // The SDK SHA and the toolchain ID cover the files outside the job.
                 boolean ofJob = normalized.startsWith(job) && !normalized.startsWith(sdk);
-                result.put(pathName(normalized), ofJob ? hashInKeys(normalized) : "");
+                checked = Map.entry(pathName(normalized), ofJob ? hashInKeys(normalized) : "");
+                known.put(name, checked);
+                result.put(checked.getKey(), checked.getValue());
             }
             return result;
         } catch (IOException | IllegalArgumentException e) {
@@ -512,6 +524,10 @@ public final class ExtensionCompileFingerprint {
                 + "|W[\\w=+-]+|m(?:arch|cpu|tune)=[\\w.+-]+|std=[\\w+]+|stdlib=[\\w+]+|ferror-limit=\\d+)");
     }
 
+    private static boolean hasTimeMacro(String text) {
+        return text.contains("__TIME__") || text.contains("__DATE__") || text.contains("__TIMESTAMP__");
+    }
+
     private static boolean digestFile(InputStream input, MessageDigest result) throws IOException {
         byte[] buffer = new byte[16 * 1024];
         int count;
@@ -520,8 +536,7 @@ public final class ExtensionCompileFingerprint {
         while ((count = input.read(buffer)) != -1) {
             result.update(buffer, 0, count);
             String text = tail + new String(buffer, 0, count, StandardCharsets.ISO_8859_1);
-            unsafe |= text.contains("__TIME__") || text.contains("__DATE__") || text.contains("__TIMESTAMP__")
-                    || ASSEMBLER_INCLUDE.matcher(text).find();
+            unsafe |= hasTimeMacro(text) || ASSEMBLER_INCLUDE.matcher(text).find();
             tail = text.substring(Math.max(0, text.length() - 32));
         }
         return unsafe;

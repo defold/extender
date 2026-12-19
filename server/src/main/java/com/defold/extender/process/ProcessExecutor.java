@@ -584,6 +584,13 @@ public class ProcessExecutor implements AutoCloseable {
         return sandbox;
     }
 
+    /** Drops what was logged after the first {@code length} characters. */
+    public void truncateLog(int length) {
+        synchronized (output) {
+            output.setLength(Math.min(length, output.length()));
+        }
+    }
+
     public void putLog(String msg) {
         // OOM can happen when running tests with org.gradle.logging.level=debug
         try {
