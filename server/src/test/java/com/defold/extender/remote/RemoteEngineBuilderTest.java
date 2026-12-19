@@ -39,6 +39,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -707,6 +708,29 @@ public class RemoteEngineBuilderTest {
         Path resultDir = submitBuild(createBuilder(1), "no-thread");
         assertTrue(errorFileAppears(resultDir));
         assertTrue(readError(resultDir).contains("unable to create native thread"));
+    }
+
+    @Test
+    @Timeout(60)
+    public void errorDuringTheBuildIsReportedLikeAnException() throws Exception {
+        stubSuccessfulJobPipeline("error-in-build");
+        RemoteInstanceController instanceService = readyInstances();
+        doThrow(new OutOfMemoryError("unable to create native thread")).when(instanceService).keepInstanceAlive(anyString());
+        Path resultDir = submitBuild(createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT), "error-in-build");
+        assertTrue(errorFileAppears(resultDir));
+        assertTrue(readError(resultDir).contains("Failed to communicate with Extender service."));
+    }
+
+    @Test
+    @Timeout(60)
+    public void secondCheckRunsUnderTheNameOfItsJob() throws Exception {
+        stubSuccessfulJobPipeline("thread-name");
+        stubResult();
+        List<String> names = new CopyOnWriteArrayList<>();
+        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        when(instanceService.tryTouchInstance(anyString())).thenAnswer(invocation -> names.add(Thread.currentThread().getName()));
+        assertTrue(resultAppears(submitBuild(createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT), "thread-name")));
+        assertEquals(List.of("async-build-job_thread-name"), names);
     }
 
     @Test

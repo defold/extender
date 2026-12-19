@@ -19,7 +19,7 @@ public sealed interface TouchApiResponse {
     }
 
     enum Kind {
-        /** 401: our token isn't (yet) accepted — treated like an unreachable operator (C1 rotation). */
+        /** 401: our token isn't (yet) accepted — treated like an unreachable operator (token rotation). */
         UNAUTHORIZED,
         /** 404: the operator has no such builder — a configuration mismatch, retrying won't help. */
         UNKNOWN_BUILDER,

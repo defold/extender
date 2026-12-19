@@ -1,6 +1,7 @@
 package com.defold.extender.tracing;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -8,14 +9,18 @@ import static org.mockito.Mockito.mock;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.support.DefaultLifecycleProcessor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import com.defold.extender.metrics.MetricsWriter;
@@ -52,6 +57,11 @@ public class ExtenderExecutorTest {
         new ApplicationContextRunner()
             .withPropertyValues("extender.tasks.executor.pool-size=1", "extender.job-result.location=" + tmpDir.resolve("results"))
             .withUserConfiguration(ExtenderExecutor.class)
+            .withBean("lifecycleProcessor", DefaultLifecycleProcessor.class, () -> {
+                DefaultLifecycleProcessor processor = new DefaultLifecycleProcessor();
+                processor.setTimeoutPerShutdownPhase(500);
+                return processor;
+            })
             .withBean(RemoteInstanceController.class, () -> controller)
             .withBean(BuildProgressService.class, () -> new BuildProgressService(false, 1000, 16, 4, 1000))
             .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
@@ -71,6 +81,29 @@ public class ExtenderExecutorTest {
 
         // The context is closed: the interrupted build reported its failure before close() returned.
         assertThat(tmpDir.resolve("results").resolve("job").resolve("error.txt")).content().contains("shutting down");
+    }
+
+    @Test
+    @Timeout(60)
+    public void waitingBuildsCanFinishDuringShutdown() {
+        AtomicBoolean finished = new AtomicBoolean();
+        AtomicReference<Executor> executor = new AtomicReference<>();
+        new ApplicationContextRunner()
+            .withPropertyValues("extender.tasks.executor.pool-size=1")
+            .withUserConfiguration(ExtenderExecutor.class)
+            .run(context -> {
+                executor.set(context.getBean("remoteBuildWaitExecutor", Executor.class));
+                executor.get().execute(() -> {
+                    try {
+                        Thread.sleep(1_000);
+                        finished.set(true);
+                    } catch (InterruptedException e) {
+                        // not finished
+                    }
+                });
+            });
+        assertThat(finished).isTrue();
+        assertThatThrownBy(() -> executor.get().execute(() -> { })).isInstanceOf(RejectedExecutionException.class);
     }
 
     @Test

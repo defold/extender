@@ -203,6 +203,7 @@ public class RemoteEngineBuilder {
                 // on the build thread. Not endlessly: an instance that keeps restarting must not hold the build.
                 boolean checkAgain = ready && attempt < MAX_WAKE_ATTEMPTS;
                 FutureTask<Boolean> build = new FutureTask<>(() -> {
+                    Thread.currentThread().setName(String.format("async-build-%s", jobDirectory.getName()));
                     if (checkAgain) {
                         Timer checkTimer = new Timer();
                         checkTimer.start();
@@ -303,7 +304,6 @@ public class RemoteEngineBuilder {
 
         LOGGER.info("Building engine remotely at {}", remoteInstanceConfig.getUrl());
         String jobName = jobDirectory.getName();
-        Thread.currentThread().setName(String.format("async-build-%s", jobName));
         File resultDir = new File(jobResultLocation.getAbsolutePath(), jobName);
         resultDir.mkdirs();
 
@@ -391,7 +391,7 @@ public class RemoteEngineBuilder {
                 }
                 downloadResult(remoteInstanceConfig, jobId, jobStatus, resultDir);
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             writeErrorFile(resultDir, writer -> {
                 writer.write("Failed to communicate with Extender service.");
                 e.printStackTrace(writer);

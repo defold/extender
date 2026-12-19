@@ -35,8 +35,8 @@ public interface RemoteInstanceController {
     }
 
     /**
-     * Records activity for an instance that is already running a build. Called before every status and
-     * result request of that build, so a wait here delays or loses its result: override this if
+     * Records activity for an instance that has a build running, or queued for a build thread. Called before
+     * every status and result request of a running build, so a wait here delays or loses its result: override this if
      * {@link #touchInstance}, the default, can block for long.
      */
     default void keepInstanceAlive(String instanceId) throws InterruptedException, ExecutionException, TimeoutException {

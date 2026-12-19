@@ -42,7 +42,7 @@ public final class TouchApiClient implements AutoCloseable {
 
     static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(2);
     static final Duration DEFAULT_READ_TIMEOUT = Duration.ofSeconds(5);
-    /** Waiting builds and the health report send requests in parallel; a queued one would look unreachable. */
+    /** Builds and the health report ask about several builders in parallel; a queued one would look unreachable. */
     static final int MAX_CONNECTIONS = 100;
     static final int MAX_BODY_BYTES = 4096;
     static final Duration MAX_RETRY_AFTER = Duration.ofSeconds(60);

@@ -2,6 +2,7 @@ package com.defold.extender.tracing;
 
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
@@ -94,9 +95,44 @@ class ExtenderExecutor {
         return new RemoteBuildWaitExecutor();
     }
 
-    static class RemoteBuildWaitExecutor implements Executor, DisposableBean {
+    /**
+     * Stops in the phase of extenderTaskExecutor: builds whose instance wakes up before the phase timeout
+     * still finish, like the ones that have a thread of that executor already.
+     */
+    static class RemoteBuildWaitExecutor implements Executor, SmartLifecycle, DisposableBean {
         private final ExecutorService threads =
             ContextExecutorService.wrap(Executors.newVirtualThreadPerTaskExecutor(), SNAPSHOT_FACTORY);
+        private volatile boolean running;
+
+        @Override
+        public int getPhase() {
+            return ThreadPoolTaskScheduler.DEFAULT_PHASE;
+        }
+
+        @Override
+        public void start() {
+            running = true;
+        }
+
+        @Override
+        public boolean isRunning() {
+            return running;
+        }
+
+        @Override
+        public void stop() {
+            running = false;
+            threads.shutdown();
+        }
+
+        @Override
+        public void stop(Runnable callback) {
+            stop();
+            Thread.startVirtualThread(() -> {
+                threads.close();
+                callback.run();
+            });
+        }
 
         @Override
         public void execute(Runnable task) {
