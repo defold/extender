@@ -47,4 +47,6 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    environment 'DM_EXTENDER_USERNAME', 'testuser'
+    environment 'DM_EXTENDER_PASSWORD', 'testpassword'
 }

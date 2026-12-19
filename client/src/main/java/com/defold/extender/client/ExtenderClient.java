@@ -5,6 +5,7 @@ import org.apache.http.HttpStatus;
 import org.apache.http.StatusLine;
 import org.apache.http.Header;
 import org.apache.http.HttpEntity;
+import org.apache.http.client.methods.Configurable;
 import org.apache.http.client.methods.HttpRequestBase;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
@@ -31,6 +32,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -53,6 +55,7 @@ public class ExtenderClient {
     private static final String TRACE_ID_HEADER_NAME = "X-TraceId";
     static final String SOURCE_CODE_ARCHIVE_MAGIC_NAME = "__source_code__.zip";
     static final String CACHE_INFO_NAME = "ne-cache-info.json";
+    private static final int MAX_ERROR_BODY_LENGTH = 256;
 
     private final String extenderBaseUrl;
     private ExtenderClientCache cache;
@@ -239,6 +242,41 @@ public class ExtenderClient {
         return cachedFiles;
     }
 
+    private static String truncate(String body) {
+        if (body.length() <= MAX_ERROR_BODY_LENGTH) {
+            return body;
+        }
+        boolean splitsCharacter = Character.isHighSurrogate(body.charAt(MAX_ERROR_BODY_LENGTH - 1));
+        return body.substring(0, splitsCharacter ? MAX_ERROR_BODY_LENGTH - 1 : MAX_ERROR_BODY_LENGTH) + "...";
+    }
+
+    private ExtenderClientException jobRequestError(String reason, String jobId, String traceId, File log) {
+        String error = String.format("%s: jobId - %s, traceId - %s", reason, jobId, traceId);
+        log("%s", error);
+        try (OutputStream os = new FileOutputStream(log)) {
+            os.write(error.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            log("Failed to write %s: %s", log, e.getMessage());
+        }
+        return new ExtenderClientException(error);
+    }
+
+    // a followed redirect would hide the status code and pass the credentials to another server
+    HttpGet createJobRequest(String endpoint, String jobId) throws UnsupportedEncodingException {
+        HttpGet request = createGetRequest(String.format("%s/%s?jobId=%s", extenderBaseUrl, endpoint, jobId));
+        request.setHeader("Accept", "*/*");
+        RequestConfig config = httpClient instanceof Configurable ? ((Configurable) httpClient).getConfig() : null;
+        request.setConfig(RequestConfig.copy(config != null ? config : RequestConfig.DEFAULT).setRedirectsEnabled(false).build());
+        return request;
+    }
+
+    void checkJobResponse(HttpGet request, HttpResponse response, String endpoint, String jobId, String traceId, File log) throws ExtenderClientException {
+        int statusCode = response.getStatusLine().getStatusCode();
+        if (statusCode != HttpStatus.SC_OK) {
+            request.abort();
+            throw jobRequestError(String.format("%s request failed with status code %s", endpoint, statusCode), jobId, traceId, log);
+        }
+    }
 
     private void build_async(String platform, String sdkVersion, HttpEntity entity, File destination, File log, ExtenderProgressListener progressListener) throws ExtenderClientException {
         ExtenderProgressConsumer progressConsumer = null;
@@ -271,9 +309,15 @@ public class ExtenderClient {
                 Thread.sleep(buildSleepTimeout);
                 log("Waiting for job %s to finish", jobId);
                 while (System.currentTimeMillis() - currentTime < buildResultWaitTimeout) {
-                    HttpGet statusRequest = new HttpGet(String.format("%s/job_status?jobId=%s", extenderBaseUrl, jobId));
+                    HttpGet statusRequest = createJobRequest("job_status", jobId);
                     response = httpClient.execute(statusRequest);
-                    jobStatus = Integer.valueOf(EntityUtils.toString(response.getEntity()));
+                    checkJobResponse(statusRequest, response, "job_status", jobId, traceId, log);
+                    String jobStatusBody = new String(EntityUtils.toByteArray(response.getEntity()), StandardCharsets.UTF_8);
+                    try {
+                        jobStatus = Integer.valueOf(jobStatusBody.trim());
+                    } catch (NumberFormatException e) {
+                        throw jobRequestError(String.format("job_status request returned an unexpected body '%s'", truncate(jobStatusBody)), jobId, traceId, log);
+                    }
                     if (jobStatus != 0) {
                         break;
                     }
@@ -285,8 +329,9 @@ public class ExtenderClient {
                 }
 
                 log("Checking job result for job %s", jobId);
-                HttpGet resultRequest = new HttpGet(String.format("%s/job_result?jobId=%s", extenderBaseUrl, jobId));
+                HttpGet resultRequest = createJobRequest("job_result", jobId);
                 response = httpClient.execute(resultRequest);
+                checkJobResponse(resultRequest, response, "job_result", jobId, traceId, log);
                 if (jobStatus == 1) {
                     log("Job %s completed successfully. Writing result to %s", jobId, destination);
                     try(OutputStream os = new FileOutputStream(destination)) {
