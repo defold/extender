@@ -2746,7 +2746,7 @@ class Extender {
     }
 
 
-    private Set<File> copyMetaInformationFiles(List<String> allJars) {
+    Set<File> copyMetaInformationFiles(List<String> allJars) {
         Set<File> result = new HashSet<>();
         for (String jarPath : allJars) {
             try (ZipFile jarFile = new ZipFile(jarPath)) {
