@@ -1,0 +1,70 @@
+package com.defold.extender.tracing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+
+import com.defold.extender.metrics.MetricsWriter;
+import com.defold.extender.progress.BuildProgressService;
+import com.defold.extender.remote.RemoteEngineBuilder;
+import com.defold.extender.remote.RemoteInstanceConfig;
+import com.defold.extender.remote.RemoteInstanceController;
+
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
+import io.micrometer.tracing.test.simple.SimpleTracer;
+
+public class ExtenderExecutorTest {
+
+    @TempDir
+    Path tmpDir;
+
+    // extenderTaskExecutor also runs every @Scheduled job, so a build that only waits must not be on it.
+    @Test
+    @Timeout(60)
+    public void buildsWaitingForTheirInstanceLeaveTheTaskExecutorFree() throws Exception {
+        Path upload = Files.createDirectories(tmpDir.resolve("job").resolve("upload"));
+        int waitingBuilds = 2;
+        CountDownLatch waiting = new CountDownLatch(waitingBuilds);
+        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        doAnswer(invocation -> {
+            waiting.countDown();
+            new CountDownLatch(1).await();
+            return null;
+        }).when(controller).touchInstance(anyString());
+
+        new ApplicationContextRunner()
+            .withPropertyValues("extender.tasks.executor.pool-size=1", "extender.job-result.location=" + tmpDir.resolve("results"))
+            .withUserConfiguration(ExtenderExecutor.class)
+            .withBean(RemoteInstanceController.class, () -> controller)
+            .withBean(BuildProgressService.class, () -> new BuildProgressService(false, 1000, 16, 4, 1000))
+            .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+            .withBean(Tracer.class, SimpleTracer::new)
+            .withBean(Propagator.class, () -> Propagator.NOOP)
+            .withBean(RemoteEngineBuilder.class)
+            .run(context -> {
+                RemoteEngineBuilder builder = context.getBean(RemoteEngineBuilder.class);
+                for (int i = 0; i < waitingBuilds; i++) {
+                    builder.buildAsync(new RemoteInstanceConfig("http://localhost:1", "linux-latest", false), upload.toFile(),
+                        "x86_64-linux", "sdk", tmpDir.resolve("job").toFile(), new MetricsWriter(new SimpleMeterRegistry()));
+                }
+                assertThat(waiting.await(10, TimeUnit.SECONDS)).as("all builds wait at the same time").isTrue();
+                assertThat(context.getBean(ThreadPoolTaskScheduler.class).submit(() -> "ran").get(10, TimeUnit.SECONDS))
+                    .isEqualTo("ran");
+            });
+    }
+}
