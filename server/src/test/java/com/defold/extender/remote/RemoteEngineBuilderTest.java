@@ -45,10 +45,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -137,6 +139,7 @@ public class RemoteEngineBuilderTest {
         builderMock.stop();
     }
 
+    private int poolSize = 35;
     // progress reporting off: most of these tests cover the plain remote build flow
     private BuildProgressService progressService = new BuildProgressService(false, 1000, 16, 4, 1000);
 
@@ -160,6 +163,7 @@ public class RemoteEngineBuilderTest {
             instanceService,
             progressService,
             buildExecutor,
+            poolSize,
             resultLocation.toString(),
             BUILD_SLEEP_TIMEOUT,
             buildResultWaitTimeout,
@@ -209,6 +213,15 @@ public class RemoteEngineBuilderTest {
                 jobDirectory, new MetricsWriter(new SimpleMeterRegistry()));
             return null;
         });
+        return resultLocation.resolve(jobDirectory.getName());
+    }
+
+    private Path runBuild(RemoteEngineBuilder builder, String jobName) throws Exception {
+        Path projectDirectory = Files.createDirectories(tmpDir.resolve(jobName).resolve("upload"));
+        Files.writeString(projectDirectory.resolve("main.cpp"), "int main() { return 0; }");
+        File jobDirectory = Files.createDirectories(tmpDir.resolve(jobName).resolve("job_" + jobName)).toFile();
+        builder.buildAsync(mockInstanceConfig(), projectDirectory.toFile(), "arm64-ios", "testsdk",
+            jobDirectory, new MetricsWriter(new SimpleMeterRegistry()));
         return resultLocation.resolve(jobDirectory.getName());
     }
 
@@ -646,6 +659,58 @@ public class RemoteEngineBuilderTest {
         stubResult();
         buildExecutor = task -> { throw new RejectedExecutionException("shut down"); };
         assertTrue(resultAppears(submitBuild(createBuilder(1), "late")));
+    }
+
+    @Test
+    @Timeout(60)
+    public void rejectedBuildsKeepToThePoolSize() throws Exception {
+        stubSuccessfulJobPipeline("limited");
+        stubResult();
+        buildExecutor = task -> { throw new RejectedExecutionException("shut down"); };
+        poolSize = 2;
+        AtomicInteger running = new AtomicInteger();
+        AtomicInteger most = new AtomicInteger();
+        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        when(instanceService.tryTouchInstance(anyString())).thenAnswer(invocation -> {
+            most.accumulateAndGet(running.incrementAndGet(), Math::max);
+            Thread.sleep(300);
+            running.decrementAndGet();
+            return true;
+        });
+        RemoteEngineBuilder builder = createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT);
+        try (ExecutorService waitThreads = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<Path>> builds = new ArrayList<>();
+            for (int i = 0; i < 5; ++i) {
+                String jobName = "limited-" + i;
+                builds.add(waitThreads.submit(() -> runBuild(builder, jobName)));
+            }
+            for (Future<Path> build : builds) {
+                assertTrue(Files.exists(build.get().resolve(BuilderConstants.BUILD_RESULT_FILENAME)));
+            }
+        }
+        assertEquals(2, most.get());
+    }
+
+    @Test
+    @Timeout(60)
+    public void interruptedBuildWaitingForItsTurnEndsWithAnErrorFile() throws Exception {
+        buildExecutor = task -> { throw new RejectedExecutionException("shut down"); };
+        poolSize = 0;
+        RemoteInstanceController instanceService = readyInstances();
+        RemoteEngineBuilder builder = createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT);
+        Thread waitThread = Thread.ofVirtual().start(() -> {
+            try {
+                runBuild(builder, "no-turn");
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        verify(instanceService, timeout(5_000)).touchInstance(anyString());
+        waitThread.interrupt();
+        Path resultDir = resultLocation.resolve("job_no-turn");
+        assertTrue(errorFileAppears(resultDir));
+        assertTrue(readError(resultDir).contains("shutting down"));
+        assertEquals(0, receivedBuildRequests());
     }
 
     @Test

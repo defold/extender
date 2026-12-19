@@ -29,8 +29,8 @@ import com.defold.extender.remote.operator.TouchApiResponse.Ok;
  * <p>Controlled instances are the router's remote builders that are not {@code alwaysOn}; their
  * {@code instanceId} is the ExtenderBuilder name. {@link #touchInstance} is called before a build is
  * sent; it blocks until the builder is Ready or {@code wait-timeout} passes ({@link TimeoutException},
- * like the GCP controller). Upstream RemoteEngineBuilder logs any exception and sends the request
- * anyway, so waiting only decides how long a build is delayed. While the build runs,
+ * like the GCP controller). RemoteEngineBuilder logs any exception but an interrupt and sends the
+ * request anyway, so waiting only decides how long a build is delayed. While the build runs,
  * {@link #keepInstanceAlive} sends the same touch without waiting for it.
  *
  * <p>Waiting polls with touch, not state: touch is the heartbeat the scaler's idle clock runs on, so

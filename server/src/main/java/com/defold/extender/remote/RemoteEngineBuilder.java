@@ -64,6 +64,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -84,6 +85,8 @@ public class RemoteEngineBuilder {
     private RemoteInstanceController instanceService;
     private BuildProgressService buildProgressService;
     private final Executor buildExecutor;
+    // Builds that the stopping executor rejects run on their wait threads, but keep to the same limit.
+    private final Semaphore buildSlots;
     long queuedKeepAlivePeriod = 60_000;
     private final MeterRegistry meterRegistry;
     private File jobResultLocation;
@@ -97,6 +100,7 @@ public class RemoteEngineBuilder {
     public RemoteEngineBuilder(Optional<RemoteInstanceController> instanceService,
                             BuildProgressService buildProgressService,
                             @Qualifier("extenderTaskExecutor") Executor buildExecutor,
+                            @Value("${extender.tasks.executor.pool-size:35}") int poolSize,
                             @Value("${extender.job-result.location}") String jobResultLocation,
                             @Value("${extender.remote-builder.build-sleep-timeout:5000}") long buildSleepTimeout,
                             @Value("${extender.remote-builder.build-result-wait-timeout:1200000}") long buildResultWaitTimeout,
@@ -112,6 +116,7 @@ public class RemoteEngineBuilder {
         instanceService.ifPresent(val -> { LOGGER.info("Instance client is initialized"); this.instanceService = val; });
         this.buildProgressService = buildProgressService;
         this.buildExecutor = buildExecutor;
+        this.buildSlots = new Semaphore(poolSize);
         this.meterRegistry = meterRegistry;
         this.buildSleepTimeout = buildSleepTimeout;
         this.buildResultWaitTimeout = buildResultWaitTimeout;
@@ -204,22 +209,27 @@ public class RemoteEngineBuilder {
                 boolean canWaitAgain = ready && attempt < MAX_WAKE_ATTEMPTS;
                 FutureTask<Boolean> build = new FutureTask<>(() -> {
                     Thread.currentThread().setName(String.format("async-build-%s", jobDirectory.getName()));
-                    Timer checkTimer = new Timer();
-                    checkTimer.start();
-                    boolean stillReady = tryTouchInstance(instanceId);
-                    wakeTime.addAndGet(checkTimer.start());
-                    if (!stillReady && canWaitAgain) {
-                        return false;
-                    }
-                    if (claimed.compareAndSet(false, true)) {
-                        try {
-                            build(remoteInstanceConfig, projectDirectory, platform, sdkVersion, jobDirectory, metricsWriter, wakeTime.get());
-                        } catch (Throwable e) {
-                            // reported here, because an interrupted wait doesn't look at the build anymore
-                            failBuild(jobDirectory, "Failed to build remotely.", e);
+                    buildSlots.acquire();
+                    try {
+                        Timer checkTimer = new Timer();
+                        checkTimer.start();
+                        boolean stillReady = tryTouchInstance(instanceId);
+                        wakeTime.addAndGet(checkTimer.start());
+                        if (!stillReady && canWaitAgain) {
+                            return false;
                         }
+                        if (claimed.compareAndSet(false, true)) {
+                            try {
+                                build(remoteInstanceConfig, projectDirectory, platform, sdkVersion, jobDirectory, metricsWriter, wakeTime.get());
+                            } catch (Throwable e) {
+                                // reported here, because an interrupted wait doesn't look at the build anymore
+                                failBuild(jobDirectory, "Failed to build remotely.", e);
+                            }
+                        }
+                        return true;
+                    } finally {
+                        buildSlots.release();
                     }
-                    return true;
                 });
                 try {
                     buildExecutor.execute(build);
@@ -248,6 +258,11 @@ public class RemoteEngineBuilder {
         while (true) {
             try {
                 return build.get(queuedKeepAlivePeriod, TimeUnit.MILLISECONDS);
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof InterruptedException interrupt) {
+                    throw interrupt;
+                }
+                throw e;
             } catch (TimeoutException e) {
                 // the instance must not fall asleep again while the build waits for a free thread
                 if (!claimed.get()) {
