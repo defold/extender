@@ -580,6 +580,52 @@ class OperatorInstanceControllerTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void buildThatJoinsAHungTouchSeesTheNewerReady(boolean wait) throws Exception {
+        CountDownLatch released = new CountDownLatch(1);
+        TouchApiClient client = mock(TouchApiClient.class);
+        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+            released.await();
+            return answer("WAKING");
+        });
+        when(client.state(BUILDER)).thenReturn(answer("READY"));
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER),
+                new OperatorInstanceController.Timing(Duration.ofSeconds(20), Duration.ofMillis(100), Duration.ofSeconds(10)));
+        c.keepInstanceAlive(BUILDER);
+        c.getInstanceState(BUILDER);
+        try (ExecutorService builds = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                Future<Boolean> build = builds.submit(() -> {
+                    if (wait) {
+                        c.touchInstance(BUILDER);
+                        return true;
+                    }
+                    return c.tryTouchInstance(BUILDER);
+                });
+                assertThat(build.get(5, TimeUnit.SECONDS)).isTrue();
+            } finally {
+                released.countDown(); // before close(), which waits for the build
+            }
+        }
+    }
+
+    @Test
+    void touchIsDatedWhenItIsSent() throws Exception {
+        operator.onTouch(waking()).onState(ready());
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        List<Runnable> started = new ArrayList<>();
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now,
+                d -> now += d.toNanos(), started::add);
+        c.keepInstanceAlive(BUILDER);
+        advance(Duration.ofMillis(1));
+        c.getInstanceState(BUILDER);
+        advance(Duration.ofMillis(1));
+        started.getFirst().run();
+        assertThat(c.tryTouchInstance(BUILDER)).isFalse();
+    }
+
     @Test
     void stateLookupHonorsItsRetryAfter() {
         operator.onState(error(429, "rate_limited", Map.of("Retry-After", "30")));

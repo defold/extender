@@ -8,6 +8,7 @@ import static org.mockito.Mockito.mock;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -117,6 +118,25 @@ public class ExtenderExecutorTest {
         CountDownLatch ran = new CountDownLatch(1);
         executor.execute(ran::countDown);
         assertThat(ran.await(10, TimeUnit.SECONDS)).isTrue();
+        executor.destroy();
+    }
+
+    @Test
+    @Timeout(60)
+    public void restartInterruptsBuildsThatAreStillWaiting() throws Exception {
+        ExtenderExecutor.RemoteBuildWaitExecutor executor = new ExtenderExecutor.RemoteBuildWaitExecutor();
+        executor.start();
+        CountDownLatch interrupted = new CountDownLatch(1);
+        executor.execute(() -> {
+            try {
+                Thread.sleep(Duration.ofMinutes(5));
+            } catch (InterruptedException e) {
+                interrupted.countDown();
+            }
+        });
+        executor.stop();
+        executor.start();
+        assertThat(interrupted.await(10, TimeUnit.SECONDS)).isTrue();
         executor.destroy();
     }
 

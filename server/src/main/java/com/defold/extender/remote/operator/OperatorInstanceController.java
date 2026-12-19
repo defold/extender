@@ -81,8 +81,16 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
     private record Entry(BuilderState state, long seenAt, long answeredAt) {
     }
 
-    /** Start, end and outcome of a touch; {@code response} is null as long as a build has none. */
+    /** Start, end and outcome of a touch; {@code response} is null as long as it is in flight. */
     private record Touch(long start, long end, TouchApiResponse response) {
+    }
+
+    private static final class PendingTouch extends CompletableFuture<Touch> {
+        private final Touch unanswered;
+
+        private PendingTouch(long start) {
+            unanswered = new Touch(start, start, null);
+        }
     }
 
     private final TouchApiClient client;
@@ -101,7 +109,7 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
     private final Map<String, Long> nextLookupAt = new ConcurrentHashMap<>();
     private final Map<String, Touch> lastTouches = new ConcurrentHashMap<>();
     /** At most one touch per builder at a time; whoever needs one meanwhile takes its outcome. */
-    private final Map<String, CompletableFuture<Touch>> touchesInFlight = new ConcurrentHashMap<>();
+    private final Map<String, PendingTouch> touchesInFlight = new ConcurrentHashMap<>();
     private final Executor touchExecutor;
     public OperatorInstanceController(TouchApiClient client, Set<String> controlledInstanceIds, Timing timing) {
         this(client, controlledInstanceIds, timing, System::nanoTime, d -> Thread.sleep(d),
@@ -141,13 +149,15 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         }
         long start = nanoTime.getAsLong();
         long deadline = start + timing.waitTimeoutFor(instanceId).toNanos();
-        Touch touch = new Touch(start, start, null);
+        Touch touch = null;
         while (true) {
             // In steps, because another request can bring a newer answer during a slow touch or a long Retry-After.
             long step = Math.min(timing.pollInterval().toNanos(), deadline - nanoTime.getAsLong());
-            CompletableFuture<Touch> next = touch(instanceId);
+            PendingTouch next = touch(instanceId);
             boolean ended = ended(next, step);
-            touch = ended ? next.join() : touch;
+            if (ended || touch == null) {
+                touch = ended ? next.join() : next.unanswered;
+            }
             if (canSend(instanceId, touch)) {
                 return;
             }
@@ -163,7 +173,7 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         }
     }
 
-    private static boolean ended(CompletableFuture<Touch> touch, long nanos) throws InterruptedException {
+    private static boolean ended(PendingTouch touch, long nanos) throws InterruptedException {
         try {
             touch.get(nanos, TimeUnit.NANOSECONDS);
             return true;
@@ -176,7 +186,16 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
 
     @Override
     public boolean tryTouchInstance(String instanceId) throws InterruptedException, ExecutionException {
-        return !isInstanceControlled(instanceId) || canSend(instanceId, touch(instanceId).get());
+        if (!isInstanceControlled(instanceId)) {
+            return true;
+        }
+        PendingTouch touch = touch(instanceId);
+        while (!ended(touch, timing.pollInterval().toNanos())) {
+            if (canSend(instanceId, touch.unanswered)) {
+                return true;
+            }
+        }
+        return canSend(instanceId, touch.join());
     }
 
     @Override
@@ -199,13 +218,13 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
      * The touch that is in flight, the last one if the next isn't due yet, or a new one. It is sent in the
      * background, so that the end of one build doesn't end the touch that other builds wait for.
      */
-    private CompletableFuture<Touch> touch(String instanceId) {
-        CompletableFuture<Touch> touch = new CompletableFuture<>();
-        CompletableFuture<Touch> inFlight = touchesInFlight.putIfAbsent(instanceId, touch);
+    private PendingTouch touch(String instanceId) {
+        long start = nanoTime.getAsLong();
+        PendingTouch touch = new PendingTouch(start);
+        PendingTouch inFlight = touchesInFlight.putIfAbsent(instanceId, touch);
         if (inFlight != null) {
             return inFlight;
         }
-        long start = nanoTime.getAsLong();
         Touch last = lastTouches.get(instanceId);
         boolean warm = last != null && last.response() instanceof Ok ok && ok.state().warm();
         if (last != null && !warm && untilNextTouch(last, start) > 0) {
@@ -215,13 +234,14 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         }
         try {
             touchExecutor.execute(() -> {
+                long sent = nanoTime.getAsLong(); // a state lookup may have overtaken the start of this thread
                 TouchApiResponse response;
                 try {
                     response = client.touch(instanceId);
                 } catch (RuntimeException | Error e) {
                     response = notSent(e);
                 }
-                end(instanceId, touch, start, response);
+                end(instanceId, touch, sent, response);
             });
         } catch (RuntimeException | Error e) {
             end(instanceId, touch, start, notSent(e));
@@ -233,7 +253,7 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         return Failure.of(Kind.UNREACHABLE, 0, e.toString());
     }
 
-    private void end(String instanceId, CompletableFuture<Touch> touch, long start, TouchApiResponse response) {
+    private void end(String instanceId, PendingTouch touch, long start, TouchApiResponse response) {
         remember(instanceId, response, start);
         Touch ended = new Touch(start, nanoTime.getAsLong(), response);
         lastTouches.put(instanceId, ended);

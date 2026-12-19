@@ -115,6 +115,7 @@ class ExtenderExecutor {
         @Override
         public void start() {
             if (threads.isShutdown()) {
+                threads.shutdownNow(); // builds that outlived the phase timeout, destroy() won't reach them
                 threads = newThreads();
             }
             running = true;
