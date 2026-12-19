@@ -6,29 +6,33 @@ import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.stream.Stream;
 
 import org.apache.commons.compress.archivers.ar.ArArchiveEntry;
 import org.apache.commons.compress.archivers.ar.ArArchiveInputStream;
@@ -36,6 +40,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -43,26 +48,30 @@ public class ExtensionCompileCache {
     private static final Logger LOGGER = LoggerFactory.getLogger(ExtensionCompileCache.class);
     private static final String KEY_PATTERN = "[0-9a-f]{64}";
     private static final String META_PATTERN = KEY_PATTERN + " \\d{1,18}";
+    private static final String ENTRY_PATTERN = KEY_PATTERN + "\\.(?:a|meta|ref)|publish-.*\\.tmp";
+    private static final long TEMPORARY_TTL_MILLIS = TimeUnit.HOURS.toMillis(1);
     // The "/" member of the GNU format is read as an empty name.
     private static final Set<String> SYMBOL_TABLES = Set.of("", "__.SYMDEF", "__.SYMDEF SORTED");
 
     private final Path directory;
     private final String toolchainId;
     private final long maxSizeBytes;
+    private final long ttlMillis;
     private final long probeTimeoutMillis;
     private final Environment environment;
-    private final Object storageLock = new Object();
     private final ConcurrentHashMap<String, BuildLock> builds = new ConcurrentHashMap<>();
 
     public ExtensionCompileCache(
             @Value("${extender.extension-cache.directory:}") String directory,
             @Value("${extender.extension-cache.toolchain-id:}") String toolchainId,
             @Value("${extender.extension-cache.max-size-bytes:5368709120}") long maxSizeBytes,
+            @Value("${extender.extension-cache.ttl-hours:168}") long ttlHours,
             @Value("${extender.extension-cache.probe-timeout-millis:1000}") long probeTimeoutMillis,
             Environment environment) {
         this.directory = directory.isBlank() ? null : Path.of(directory).toAbsolutePath().normalize().resolve("native-archives-v1");
         this.toolchainId = toolchainId;
         this.maxSizeBytes = maxSizeBytes;
+        this.ttlMillis = TimeUnit.HOURS.toMillis(ttlHours);
         this.probeTimeoutMillis = probeTimeoutMillis;
         this.environment = environment;
     }
@@ -99,35 +108,45 @@ public class ExtensionCompileCache {
         if (!enabled() || lookupKey == null) {
             return OptionalLong.empty();
         }
-        synchronized (storageLock) {
-            try {
-                String key = lookupKey;
-                if (!Files.isRegularFile(artifact(family, key), LinkOption.NOFOLLOW_LINKS)) {
-                    key = Files.readString(alias(family, lookupKey), StandardCharsets.US_ASCII);
-                    if (!key.matches(KEY_PATTERN)) {
-                        return OptionalLong.empty();
-                    }
-                }
-                Path artifact = artifact(family, key);
-                Meta meta = readMeta(family, key);
-                if (!meta.checksum().equals(copy(artifact, output, meta.checksum()))) {
-                    LOGGER.warn("Removing the damaged extension cache entry {}", artifact);
-                    Files.deleteIfExists(artifact);
-                    Files.deleteIfExists(meta(family, key));
+        try {
+            Path alias = alias(family, lookupKey);
+            String key = lookupKey;
+            if (!Files.isRegularFile(artifact(family, key), LinkOption.NOFOLLOW_LINKS)) {
+                key = Files.readString(alias, StandardCharsets.US_ASCII);
+                if (!key.matches(KEY_PATTERN)) {
                     return OptionalLong.empty();
                 }
-                try {
-                    Files.setLastModifiedTime(artifact, FileTime.fromMillis(System.currentTimeMillis()));
-                } catch (IOException | SecurityException e) {
-                    LOGGER.warn("Could not update extension cache access time {}", artifact, e);
-                }
-                return OptionalLong.of(meta.compileMillis());
-            } catch (NoSuchFileException e) {
-                return OptionalLong.empty();
-            } catch (IOException | SecurityException e) {
-                LOGGER.warn("Could not restore extension cache {}, continuing with compilation", family, e);
+            }
+            Path artifact = artifact(family, key);
+            Path meta = meta(family, key);
+            Meta expected = readMeta(meta);
+            if (!expected.checksum().equals(copy(artifact, output, expected.checksum()))) {
+                LOGGER.warn("Removing the damaged extension cache entry {}", artifact);
+                Files.deleteIfExists(artifact);
+                Files.deleteIfExists(meta);
                 return OptionalLong.empty();
             }
+            markUsed(artifact);
+            markUsed(meta);
+            if (!key.equals(lookupKey)) {
+                markUsed(alias);
+            }
+            return OptionalLong.of(expected.compileMillis());
+        } catch (NoSuchFileException e) {
+            return OptionalLong.empty();
+        } catch (IOException | SecurityException e) {
+            LOGGER.warn("Could not restore extension cache {}, continuing with compilation", family, e);
+            return OptionalLong.empty();
+        }
+    }
+
+    private static void markUsed(Path entry) {
+        try {
+            Files.setLastModifiedTime(entry, FileTime.fromMillis(System.currentTimeMillis()));
+        } catch (NoSuchFileException e) {
+            LOGGER.debug("The cleanup removed the extension cache entry {} while it was restored", entry);
+        } catch (IOException | SecurityException e) {
+            LOGGER.warn("Could not update extension cache access time {}", entry, e);
         }
     }
 
@@ -155,10 +174,7 @@ public class ExtensionCompileCache {
             }
             restored = restore(family, effectiveKey, output);
             if (restored.isPresent()) {
-                synchronized (storageLock) {
-                    publishAlias(family, directKey, artifactKey);
-                    trimAfterWrite(family);
-                }
+                publishAlias(family, directKey, artifactKey);
                 return new Result(Outcome.EFFECTIVE_HIT, restored.getAsLong());
             }
             long start = System.nanoTime();
@@ -210,25 +226,22 @@ public class ExtensionCompileCache {
     }
 
     private boolean store(String family, String directKey, String artifactKey, Path output, long compileMillis) {
-        synchronized (storageLock) {
-            try {
-                if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS) || Files.size(output) > maxSizeBytes) {
-                    return false;
-                }
-                String checksum = copy(output, artifact(family, artifactKey), null);
-                publish(meta(family, artifactKey), checksum + " " + compileMillis);
-                publishAlias(family, directKey, artifactKey);
-                trimAfterWrite(family);
-                return true;
-            } catch (IOException | UncheckedIOException | SecurityException e) {
-                LOGGER.warn("Could not store extension cache {}", family, e);
+        try {
+            if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS) || Files.size(output) > maxSizeBytes) {
                 return false;
             }
+            String checksum = copy(output, artifact(family, artifactKey), null);
+            publish(meta(family, artifactKey), checksum + " " + compileMillis);
+            publishAlias(family, directKey, artifactKey);
+            return true;
+        } catch (IOException | SecurityException e) {
+            LOGGER.warn("Could not store extension cache {}", family, e);
+            return false;
         }
     }
 
-    private Meta readMeta(String family, String key) throws IOException {
-        String content = Files.readString(meta(family, key), StandardCharsets.US_ASCII);
+    private static Meta readMeta(Path meta) throws IOException {
+        String content = Files.readString(meta, StandardCharsets.US_ASCII);
         if (!content.matches(META_PATTERN)) {
             return new Meta("", 0);
         }
@@ -246,49 +259,81 @@ public class ExtensionCompileCache {
         }
     }
 
-    private void trimAfterWrite(String family) {
+    private record Entry(Path path, long size, long lastUsed) {}
+
+    /**
+     * Removes what no job used for the configured time, then the least recently used entries
+     * until the cache fits its size. Jobs read and store entries meanwhile.
+     */
+    @Scheduled(fixedDelayString = "${extender.extension-cache.cleanup-interval:300000}")
+    public void cleanup() {
+        if (!enabled() || !Files.isDirectory(directory)) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long unusedSince = now - ttlMillis;
+        List<Entry> entries = new ArrayList<>();
+        List<Path> unusedFamilies = new ArrayList<>();
         try {
-            trim();
-        } catch (IOException | UncheckedIOException | SecurityException e) {
-            LOGGER.warn("Could not trim extension cache {}", family, e);
+            Files.walkFileTree(directory, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attributes) {
+                    if (!path.equals(directory) && attributes.lastModifiedTime().toMillis() < unusedSince) {
+                        unusedFamilies.add(path);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path path, BasicFileAttributes attributes) {
+                    if (path.getFileName().toString().matches(ENTRY_PATTERN)) {
+                        entries.add(new Entry(path, attributes.size(), attributes.lastModifiedTime().toMillis()));
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path path, IOException e) throws IOException {
+                    if (e instanceof NoSuchFileException) {
+                        return FileVisitResult.CONTINUE;
+                    }
+                    throw e;
+                }
+            });
+            removeUnused(entries, unusedSince, now - TEMPORARY_TTL_MILLIS);
+            for (Path family : unusedFamilies) {
+                try {
+                    Files.deleteIfExists(family);
+                } catch (DirectoryNotEmptyException e) {
+                    LOGGER.debug("The extension cache family {} is in use", family);
+                }
+            }
+        } catch (IOException | SecurityException e) {
+            LOGGER.warn("Could not clean the extension cache", e);
         }
     }
 
-    // Only cold stores scan the namespace. Hits copy an archive and update its LRU timestamp.
-    private void trim() throws IOException {
-        List<Path> entries;
-        try (Stream<Path> files = Files.walk(directory)) {
-            entries = files.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                    .filter(path -> path.getFileName().toString().matches(KEY_PATTERN + "\\.(a|ref|meta)"))
-                    .toList();
-        }
-        long size = 0;
-        List<Path> archives = new ArrayList<>();
-        for (Path entry : entries) {
-            size += Files.size(entry);
-            if (entry.getFileName().toString().endsWith(".a")) {
-                archives.add(entry);
+    private void removeUnused(List<Entry> entries, long unusedSince, long abandonedSince) throws IOException {
+        Map<Path, Long> sizes = new HashMap<>();
+        entries.forEach(entry -> sizes.put(entry.path(), entry.size()));
+        long size = entries.stream().mapToLong(Entry::size).sum();
+        entries.sort(Comparator.comparingLong(Entry::lastUsed));
+        for (Entry entry : entries) {
+            String name = entry.path().getFileName().toString();
+            boolean temporary = name.endsWith(".tmp");
+            if (entry.lastUsed() >= (temporary ? abandonedSince : unusedSince) && (temporary || size <= maxSizeBytes)) {
+                continue;
             }
-        }
-        archives.sort(Comparator.comparingLong(path -> path.toFile().lastModified()));
-        for (Path archive : archives) {
-            if (size <= maxSizeBytes) {
-                break;
+            List<Path> removed = new ArrayList<>(List.of(entry.path()));
+            if (name.endsWith(".a")) {
+                removed.add(entry.path().resolveSibling(name.replace(".a", ".meta")));
+            } else if (name.endsWith(".meta")) {
+                removed.add(entry.path().resolveSibling(name.replace(".meta", ".a")));
             }
-            size -= Files.size(archive);
-            Files.delete(archive);
-            String key = archive.getFileName().toString().replace(".a", "");
-            Path meta = archive.resolveSibling(key + ".meta");
-            if (Files.exists(meta)) {
-                size -= Files.size(meta);
-                Files.delete(meta);
-            }
-            for (Path entry : entries) {
-                if (entry.getParent().equals(archive.getParent()) && entry.getFileName().toString().endsWith(".ref")
-                        && Files.exists(entry) && Files.readString(entry, StandardCharsets.US_ASCII).equals(key)) {
-                    size -= Files.size(entry);
-                    Files.delete(entry);
-                }
+            for (Path path : removed) {
+                Files.deleteIfExists(path);
+                Long freed = sizes.remove(path);
+                size -= freed == null ? 0 : freed;
             }
         }
     }

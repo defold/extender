@@ -136,6 +136,8 @@ extender:
         directory: /var/extender/extension-cache
         toolchain-id: ndk25-sdk36-builder-v1
         max-size-bytes: 5368709120
+        ttl-hours: 168
+        cleanup-interval: 300000
         probe-timeout-millis: 1000
         platforms:
             arm64-android: true
@@ -147,7 +149,7 @@ Each `platforms` switch defaults to `false`. Set `extender.extension-cache.platf
 
 The cache applies to `arm64-android`, `wasm-web`, and `wasm_pthread-web` builds using a Defold SDK SHA and supported compiler and archive commands. Regular and threaded Web builds have separate cache keys. Commands using Emscripten ports or other unsupported inputs use the regular compilation path. A direct hit copies the cached `.a` into the current job. A new input environment can use a bounded preprocessor comparison to find an equivalent archive and remember the match for the next request. If a Web probe times out, a successful compile can still seed an exact-input hit. The direct key conservatively covers files visible to the compiler, including the upload root. An archive is stored only when its members are exactly the objects compiled for it; otherwise the job keeps the archive and the log says that it was not stored. A Web job whose sandboxed `HOME` holds anything but caches uses the regular compilation path. Each job still links its own engine and processes any platform resources.
 
-Keep one builder process per cache volume. Concurrent requests for the same artifact share a compilation, and the builder evicts least recently used archives when the configured capacity is exceeded. The `Native extension cache:` log lines show per-extension outcomes and elapsed time.
+Keep one builder process per cache volume. Concurrent requests for the same artifact share a compilation. Every archive is stored with its SHA-256, and an entry that does not match is removed and built again. Every `cleanup-interval` milliseconds the builder removes the entries no job used for `ttl-hours`, then the least recently used ones until the cache fits `max-size-bytes`. The cache can grow past that size between two cleanups, so leave some room on the volume. The `Native extension cache:` log lines show per-extension outcomes and elapsed time.
 
 ## Structured logging
 If you want to see logs in structured form you need to execute docker compose with `STRUCTURED_LOGGING=1` environment variable. For example

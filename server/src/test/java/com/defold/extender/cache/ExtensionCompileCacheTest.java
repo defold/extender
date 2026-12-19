@@ -11,18 +11,23 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -37,7 +42,7 @@ public class ExtensionCompileCacheTest {
     @Test
     public void requiresAnExplicitSwitchForEachPlatform() {
         MockEnvironment environment = new MockEnvironment();
-        ExtensionCompileCache cache = new ExtensionCompileCache(temporary.toString(), "toolchain", 1024, 1000, environment);
+        ExtensionCompileCache cache = new ExtensionCompileCache(temporary.toString(), "toolchain", 1024, 168, 1000, environment);
         assertFalse(cache.enabledForPlatform("arm64-android"));
         assertFalse(cache.enabledForPlatform("wasm-web"));
         assertFalse(cache.enabledForPlatform("wasm_pthread-web"));
@@ -129,14 +134,88 @@ public class ExtensionCompileCacheTest {
         Files.setLastModifiedTime(cachedFirst, FileTime.fromMillis(1));
         Path second = temporary.resolve("second.a");
         cache.buildOrRestore(FAMILY, EFFECTIVE, null, second, () -> writeArchive(second, "abcdefgh"));
+        cache.cleanup();
         assertFalse(cache.restore(FAMILY, DIRECT, temporary.resolve("old.a")).isPresent());
         assertTrue(cache.restore(FAMILY, EFFECTIVE, temporary.resolve("new.a")).isPresent());
     }
 
     @Test
+    public void cleanupRemovesWhatNoJobUsedForAWeek() throws Exception {
+        ExtensionCompileCache cache = cache(1 << 20);
+        Path entries = temporary.resolve("cache/native-archives-v1").resolve(FAMILY);
+        Path output = temporary.resolve("output.a");
+        String unusedDirect = "4".repeat(64);
+        cache.buildOrRestore(FAMILY, DIRECT, EFFECTIVE, output, () -> writeArchive(output, "archive"));
+        cache.buildOrRestore(FAMILY, unusedDirect, EFFECTIVE, output, () -> { throw new AssertionError(); });
+        Path unusedFamily = Files.createDirectories(entries.resolveSibling("5".repeat(64)));
+        Path abandoned = Files.writeString(entries.resolve("publish-1.tmp"), "part");
+        Path current = Files.writeString(entries.resolve("publish-2.tmp"), "part");
+        Path foreign = Files.writeString(entries.resolve("notes.txt"), "kept");
+        FileTime lastWeek = FileTime.from(Instant.now().minus(Duration.ofHours(169)));
+        try (Stream<Path> files = Files.list(entries)) {
+            for (Path file : files.filter(file -> !file.equals(current)).toList()) {
+                Files.setLastModifiedTime(file, lastWeek);
+            }
+        }
+        Files.setLastModifiedTime(unusedFamily, lastWeek);
+        assertTrue(cache.restore(FAMILY, DIRECT, output).isPresent());
+
+        cache.cleanup();
+
+        assertTrue(cache.restore(FAMILY, DIRECT, output).isPresent());
+        assertTrue(Files.exists(current));
+        assertTrue(Files.exists(foreign));
+        assertFalse(Files.exists(entries.resolve(unusedDirect + ".ref")));
+        assertFalse(Files.exists(abandoned));
+        assertFalse(Files.exists(unusedFamily));
+    }
+
+    @Test
+    public void jobsReadAndStoreDuringCleanup() throws Exception {
+        ExtensionCompileCache cache = cache(2000);
+        AtomicBoolean finished = new AtomicBoolean();
+        ExecutorService executor = Executors.newFixedThreadPool(5);
+        try {
+            Future<?> cleanup = executor.submit(() -> {
+                while (!finished.get()) {
+                    cache.cleanup();
+                }
+            });
+            List<Future<?>> jobs = new ArrayList<>();
+            for (int thread = 0; thread < 4; thread++) {
+                Path output = temporary.resolve("job-" + thread + ".a");
+                int offset = thread;
+                jobs.add(executor.submit(() -> {
+                    for (int i = 0; i < 500; i++) {
+                        String content = "archive " + (i + offset) % 40;
+                        String key = String.format("%064x", (i + offset) % 40);
+                        ExtensionCompileCache.Result result = cache.buildOrRestore(FAMILY, key, null, output,
+                                () -> writeArchive(output, content));
+                        assertNotEquals(ExtensionCompileCache.Outcome.NOT_STORED, result.outcome());
+                        assertEquals(content, Files.readString(output));
+                    }
+                    return null;
+                }));
+            }
+            for (Future<?> job : jobs) {
+                job.get(60, TimeUnit.SECONDS);
+            }
+            finished.set(true);
+            cleanup.get(10, TimeUnit.SECONDS);
+        } finally {
+            finished.set(true);
+            executor.shutdownNow();
+        }
+        cache.cleanup();
+        try (Stream<Path> files = Files.walk(temporary.resolve("cache"))) {
+            assertTrue(files.filter(Files::isRegularFile).mapToLong(file -> file.toFile().length()).sum() <= 2000);
+        }
+    }
+
+    @Test
     public void disabledAndOversizedCachesStillProduceTheRequestedArchive() throws Exception {
         MockEnvironment environment = new MockEnvironment().withProperty("extender.extension-cache.platforms.arm64-android", "true");
-        ExtensionCompileCache disabled = new ExtensionCompileCache("", "toolchain", 1024, 1000, environment);
+        ExtensionCompileCache disabled = new ExtensionCompileCache("", "toolchain", 1024, 168, 1000, environment);
         assertFalse(disabled.enabledForPlatform("arm64-android"));
         Path output = temporary.resolve("disabled.a");
         assertFalse(disabled.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive")).restored());
@@ -200,7 +279,7 @@ public class ExtensionCompileCacheTest {
     }
 
     private ExtensionCompileCache cache(long size) {
-        return new ExtensionCompileCache(temporary.resolve("cache").toString(), "android-ndk25", size, 1000,
+        return new ExtensionCompileCache(temporary.resolve("cache").toString(), "android-ndk25", size, 168, 1000,
                 new MockEnvironment());
     }
 }

@@ -178,7 +178,7 @@ public class ExtensionCacheArchiveTest {
                 .setBuildDirectory(job.resolve("build").toFile())
                 .setEnv(target.env())
                 .setMetricsWriter(new MetricsWriter(new SimpleMeterRegistry()))
-                .setExtensionCompileCache(new ExtensionCompileCache(cacheDirectory.toString(), "toolchain", 1 << 30,
+                .setExtensionCompileCache(new ExtensionCompileCache(cacheDirectory.toString(), "toolchain", 1 << 30, 168,
                         target.probeTimeout(), environment), SDK_VERSION)
                 .build();
         extender.build();
