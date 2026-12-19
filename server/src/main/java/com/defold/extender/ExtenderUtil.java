@@ -26,6 +26,7 @@ import java.security.NoSuchAlgorithmException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.lang.reflect.Field;
 
 import org.apache.commons.io.comparator.NameFileComparator;
@@ -955,7 +956,7 @@ public class ExtenderUtil
     // check if zip entry suitable to be copied as part of META-INF directory
     public static boolean isMetaInfEntryValuable(ZipEntry entry) {
         String entryName = entry.getName();
-        return entryName.startsWith("META-INF") 
+        return entryName.startsWith("META-INF/")
             && !entry.isDirectory()
             && !entryName.endsWith(".MF")
             && !entryName.endsWith(".kotlin_module")
@@ -963,7 +964,12 @@ public class ExtenderUtil
             && !entryName.endsWith(".pro")
             && !R8Builder.isEmbeddedRuleEntryName(entryName)
             && !entryName.endsWith("pom.xml")
-            && !entryName.endsWith("pom.properties");
+            && !entryName.endsWith("pom.properties")
+            && isBelowMetaInf(Path.of(entryName).normalize());
+    }
+
+    private static boolean isBelowMetaInf(Path path) {
+        return path.startsWith("META-INF") && path.getNameCount() > 1;
     }
 
     public static String calculateSHA256(InputStream input) throws NoSuchAlgorithmException, IOException {
