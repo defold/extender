@@ -158,7 +158,7 @@ public final class ExtensionCompileFingerprint {
             add(family, args.getFirst());
             add(family, pathName(compiler));
             Path source = absolute(sources.get(index));
-            if (!source.startsWith(job) || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
+            if (!within(job, source) || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)) {
                 throw new NotCacheableException(Reason.FILE, pathName(source));
             }
             FileDigest sourceDigest = fileDigest(source);
@@ -221,7 +221,7 @@ public final class ExtensionCompileFingerprint {
                     }
                     String location = args.get(i);
                     Path forced = absolute(Path.of(location));
-                    if (!Files.isRegularFile(forced) || !forced.startsWith(job)) {
+                    if (!within(job, forced) || !Files.isRegularFile(forced)) {
                         throw new NotCacheableException(Reason.FILE, pathName(forced));
                     }
                     FileDigest forcedDigest = fileDigest(forced);
@@ -262,11 +262,15 @@ public final class ExtensionCompileFingerprint {
             probe.add("-E");
             probes.add(List.copyOf(probe));
         }
+        String ndk = environment.getOrDefault("NDK_PATH", "");
         for (Path directory : searchDirectories.stream().distinct().sorted().toList()) {
             add(search, pathName(directory));
             if (directory.startsWith(sdk)) {
                 // Defold SDK content is identified by its immutable SHA.
                 continue;
+            }
+            if (!within(job, directory) && (ndk.isBlank() || !within(absolute(Path.of(ndk)), directory))) {
+                throw new NotCacheableException(Reason.FILE, "include directory outside the job");
             }
             add(search, directoryDigest(directory));
         }
@@ -334,6 +338,11 @@ public final class ExtensionCompileFingerprint {
             }
         }
         return hex(result);
+    }
+
+    // Nothing confines the server when it reads a path that an upload names or has put a link at.
+    private static boolean within(Path root, Path path) throws IOException {
+        return path.startsWith(root) && (!Files.exists(path) || path.toRealPath().startsWith(root.toRealPath()));
     }
 
     private String directoryDigest(Path directory) throws IOException, NotCacheableException {

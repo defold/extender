@@ -1,12 +1,15 @@
 package com.defold.extender.cache;
 
 import com.defold.extender.ExtenderException;
+import com.defold.extender.cache.NotCacheableException.Reason;
 import com.defold.extender.metrics.MetricsWriter;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileVisitResult;
@@ -24,10 +27,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
@@ -41,6 +44,7 @@ import io.micrometer.core.instrument.binder.BaseUnits;
 
 import org.apache.commons.compress.archivers.ar.ArArchiveEntry;
 import org.apache.commons.compress.archivers.ar.ArArchiveInputStream;
+import org.apache.commons.io.IOUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -52,8 +56,14 @@ import org.springframework.stereotype.Component;
 public class ExtensionCompileCache {
     private static final Logger LOGGER = LoggerFactory.getLogger(ExtensionCompileCache.class);
     private static final String KEY_PATTERN = "[0-9a-f]{64}";
-    private static final String META_PATTERN = KEY_PATTERN + " \\d{1,18}";
-    private static final String ENTRY_PATTERN = KEY_PATTERN + "\\.(?:a|meta|ref)|publish-.*\\.tmp";
+    private static final int KEY_LENGTH = 64;
+    // An entry is the archive followed by its SHA-256 and how long it took to build, in one file,
+    // so that no reader can find one without the other.
+    private static final String TRAILER_FORMAT = "%s %019d\n";
+    private static final String TRAILER_PATTERN = KEY_PATTERN + " \\d{19}\n";
+    private static final int TRAILER_LENGTH = KEY_LENGTH + 21;
+    private static final String ENTRY_PATTERN = KEY_PATTERN + "\\.(?:a|ref)|publish-.*\\.tmp";
+    private static final long DISK_BLOCK = 4096;
     private static final long TEMPORARY_TTL_MILLIS = TimeUnit.HOURS.toMillis(1);
     // The "/" member of the GNU format is read as an empty name.
     private static final Set<String> SYMBOL_TABLES = Set.of("", "__.SYMDEF", "__.SYMDEF SORTED");
@@ -105,51 +115,93 @@ public class ExtensionCompileCache {
 
     public enum Outcome { DIRECT_HIT, EFFECTIVE_HIT, STORED, NOT_STORED }
 
-    /** {@code compileMillis} is how long the archive took to build, in this job or in the one that stored it. */
-    public record Result(Outcome outcome, long compileMillis) {
+    /**
+     * @param compileMillis how long the archive took to build, in this job or in the one that stored it
+     * @param reason        why the archive was not stored; null for the other outcomes
+     */
+    public record Result(Outcome outcome, long compileMillis, Reason reason) {
         public boolean restored() {
             return outcome == Outcome.DIRECT_HIT || outcome == Outcome.EFFECTIVE_HIT;
         }
     }
-
-    private record Meta(String checksum, long compileMillis) {}
 
     /** Returns how long the restored archive took to build, or nothing on a miss. */
     public OptionalLong restore(String family, String lookupKey, Path output) {
         if (!enabled() || lookupKey == null) {
             return OptionalLong.empty();
         }
-        try {
-            Path alias = alias(family, lookupKey);
-            String key = lookupKey;
-            if (!Files.isRegularFile(artifact(family, key), LinkOption.NOFOLLOW_LINKS)) {
-                key = Files.readString(alias, StandardCharsets.US_ASCII);
-                if (!key.matches(KEY_PATTERN)) {
-                    return OptionalLong.empty();
-                }
+        OptionalLong restored = restoreEntry(artifact(family, lookupKey), output);
+        if (restored.isPresent()) {
+            return restored;
+        }
+        Path alias = alias(family, lookupKey);
+        try (InputStream input = Files.newInputStream(alias, LinkOption.NOFOLLOW_LINKS)) {
+            String key = new String(input.readNBytes(KEY_LENGTH + 1), StandardCharsets.US_ASCII);
+            if (key.matches(KEY_PATTERN)) {
+                restored = restoreEntry(artifact(family, key), output);
             }
-            Path artifact = artifact(family, key);
-            Path meta = meta(family, key);
-            Meta expected = readMeta(meta);
-            if (!expected.checksum().equals(copy(artifact, output, expected.checksum()))) {
-                LOGGER.warn("Removing the damaged extension cache entry {}", artifact);
-                countError("checksum");
-                Files.deleteIfExists(artifact);
-                Files.deleteIfExists(meta);
-                return OptionalLong.empty();
-            }
-            markUsed(artifact);
-            markUsed(meta);
-            if (!key.equals(lookupKey)) {
-                markUsed(alias);
-            }
-            return OptionalLong.of(expected.compileMillis());
         } catch (NoSuchFileException e) {
             return OptionalLong.empty();
         } catch (IOException | SecurityException e) {
-            LOGGER.warn("Could not restore extension cache {}, continuing with compilation", family, e);
+            LOGGER.warn("Could not read the extension cache alias {}", alias, e);
+            countError("restore");
+        }
+        if (restored.isPresent()) {
+            markUsed(alias);
+        }
+        return restored;
+    }
+
+    private OptionalLong restoreEntry(Path entry, Path output) {
+        try {
+            Object file = fileKey(entry);
+            try (FileChannel channel = FileChannel.open(entry, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                OptionalLong compileMillis = copyVerified(channel, output);
+                if (compileMillis.isPresent()) {
+                    markUsed(entry);
+                } else if (Objects.equals(file, fileKey(entry))) {
+                    // Otherwise another job has replaced it already.
+                    LOGGER.warn("Removing the damaged extension cache entry {}", entry);
+                    countError("checksum");
+                    Files.deleteIfExists(entry);
+                }
+                return compileMillis;
+            }
+        } catch (NoSuchFileException e) {
+            return OptionalLong.empty();
+        } catch (IOException | SecurityException e) {
+            LOGGER.warn("Could not restore extension cache {}, continuing with compilation", entry, e);
             countError("restore");
             return OptionalLong.empty();
+        }
+    }
+
+    private static Object fileKey(Path path) throws IOException {
+        return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+    }
+
+    /** Leaves the output alone and returns nothing unless the archive has the checksum stored with it. */
+    private static OptionalLong copyVerified(FileChannel entry, Path output) throws IOException {
+        long size = entry.size() - TRAILER_LENGTH;
+        if (size < 0) {
+            return OptionalLong.empty();
+        }
+        Files.createDirectories(output.toAbsolutePath().getParent());
+        Path temporary = temporary(output);
+        try {
+            MessageDigest digest = digest();
+            InputStream input = Channels.newInputStream(entry);
+            try (OutputStream target = Files.newOutputStream(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                IOUtils.copyLarge(new DigestInputStream(input, digest), target, 0, size);
+            }
+            String trailer = new String(input.readNBytes(TRAILER_LENGTH), StandardCharsets.US_ASCII);
+            if (!trailer.matches(TRAILER_PATTERN) || !trailer.startsWith(HexFormat.of().formatHex(digest.digest()))) {
+                return OptionalLong.empty();
+            }
+            Files.move(temporary, output, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            return OptionalLong.of(Long.parseLong(trailer.substring(KEY_LENGTH + 1).strip()));
+        } finally {
+            deleteTemporary(temporary);
         }
     }
 
@@ -167,8 +219,8 @@ public class ExtensionCompileCache {
             throws IOException, InterruptedException, ExtenderException {
         if (!enabled() || directKey == null) {
             long start = System.nanoTime();
-            build.run();
-            return new Result(Outcome.NOT_STORED, millisSince(start));
+            Reason reason = build.run();
+            return new Result(Outcome.NOT_STORED, millisSince(start), reason);
         }
         String artifactKey = effectiveKey == null ? directKey : effectiveKey;
         String lockKey = familyDirectory(family).resolve(checkedKey(artifactKey)).toString();
@@ -181,26 +233,43 @@ public class ExtensionCompileCache {
         try {
             buildLock.lock.lockInterruptibly();
             locked = true;
-            OptionalLong restored = restore(family, directKey, output);
-            if (restored.isPresent()) {
-                return new Result(Outcome.DIRECT_HIT, restored.getAsLong());
+            if (buildLock.unshared) {
+                // The last build had nothing to share, so taking turns only makes the jobs slower.
+                buildLock.lock.unlock();
+                locked = false;
             }
-            restored = restore(family, effectiveKey, output);
-            if (restored.isPresent()) {
-                publishAlias(family, directKey, artifactKey);
-                return new Result(Outcome.EFFECTIVE_HIT, restored.getAsLong());
-            }
-            long start = System.nanoTime();
-            boolean shareable = build.run();
-            long compileMillis = millisSince(start);
-            boolean stored = shareable && store(family, directKey, artifactKey, output, compileMillis);
-            return new Result(stored ? Outcome.STORED : Outcome.NOT_STORED, compileMillis);
+            buildLock.unshared = true;
+            Result result = restoreOrBuild(family, directKey, artifactKey, output, build);
+            buildLock.unshared = result.outcome() == Outcome.NOT_STORED;
+            return result;
         } finally {
             if (locked) {
                 buildLock.lock.unlock();
             }
             builds.computeIfPresent(lockKey, (key, current) -> --current.users == 0 ? null : current);
         }
+    }
+
+    private Result restoreOrBuild(String family, String directKey, String artifactKey, Path output, BuildAction build)
+            throws IOException, InterruptedException, ExtenderException {
+        OptionalLong restored = restore(family, directKey, output);
+        if (restored.isPresent()) {
+            return new Result(Outcome.DIRECT_HIT, restored.getAsLong(), null);
+        }
+        if (!artifactKey.equals(directKey)) {
+            restored = restore(family, artifactKey, output);
+            if (restored.isPresent()) {
+                publishAlias(family, directKey, artifactKey);
+                return new Result(Outcome.EFFECTIVE_HIT, restored.getAsLong(), null);
+            }
+        }
+        long start = System.nanoTime();
+        Reason reason = build.run();
+        long compileMillis = millisSince(start);
+        if (reason == null) {
+            reason = store(family, directKey, artifactKey, output, compileMillis);
+        }
+        return new Result(reason == null ? Outcome.STORED : Outcome.NOT_STORED, compileMillis, reason);
     }
 
     private static long millisSince(long start) {
@@ -229,48 +298,60 @@ public class ExtensionCompileCache {
 
     @FunctionalInterface
     public interface BuildAction {
-        /** Build the requested output and report whether it can be shared with later jobs. */
-        boolean run() throws IOException, InterruptedException, ExtenderException;
+        /** Builds the requested output and returns why later jobs can't share it, or null if they can. */
+        Reason run() throws IOException, InterruptedException, ExtenderException;
     }
 
     private static final class BuildLock {
         private final ReentrantLock lock = new ReentrantLock();
         private int users;
+        private volatile boolean unshared;
     }
 
-    private boolean store(String family, String directKey, String artifactKey, Path output, long compileMillis) {
+    /** Returns why the archive was not stored, or null. */
+    private Reason store(String family, String directKey, String artifactKey, Path output, long compileMillis) {
         try {
-            if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS) || Files.size(output) > maxSizeBytes) {
-                return false;
+            if (Files.size(output) > maxSizeBytes) {
+                return Reason.TOO_LARGE;
             }
-            String checksum = copy(output, artifact(family, artifactKey), null);
-            publish(meta(family, artifactKey), checksum + " " + compileMillis);
+            Path target = artifact(family, artifactKey);
+            Files.createDirectories(target.getParent());
+            Path temporary = temporary(target);
+            try {
+                MessageDigest digest = digest();
+                try (InputStream input = new DigestInputStream(Files.newInputStream(output, LinkOption.NOFOLLOW_LINKS), digest);
+                        OutputStream entry = Files.newOutputStream(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                    input.transferTo(entry);
+                    entry.write(String.format(Locale.ROOT, TRAILER_FORMAT, HexFormat.of().formatHex(digest.digest()), compileMillis)
+                            .getBytes(StandardCharsets.US_ASCII));
+                }
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                deleteTemporary(temporary);
+            }
             publishAlias(family, directKey, artifactKey);
-            return true;
+            return null;
         } catch (IOException | SecurityException e) {
             LOGGER.warn("Could not store extension cache {}", family, e);
             countError("store");
-            return false;
+            return Reason.STORE_FAILED;
         }
-    }
-
-    private static Meta readMeta(Path meta) throws IOException {
-        String content = Files.readString(meta, StandardCharsets.US_ASCII);
-        if (!content.matches(META_PATTERN)) {
-            return new Meta("", 0);
-        }
-        return new Meta(content.substring(0, 64), Long.parseLong(content.substring(65)));
     }
 
     private void publishAlias(String family, String directKey, String artifactKey) {
         if (directKey.equals(artifactKey)) {
             return;
         }
+        Path alias = alias(family, directKey);
+        Path temporary = temporary(alias);
         try {
-            publish(alias(family, directKey), artifactKey);
+            Files.writeString(temporary, artifactKey, StandardCharsets.US_ASCII, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            Files.move(temporary, alias, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException | SecurityException e) {
             LOGGER.warn("Could not publish extension cache alias {}", family, e);
             countError("store");
+        } finally {
+            deleteTemporary(temporary);
         }
     }
 
@@ -289,11 +370,12 @@ public class ExtensionCompileCache {
         long unusedSince = now - ttlMillis;
         List<Entry> entries = new ArrayList<>();
         List<Path> unusedFamilies = new ArrayList<>();
+        List<Exception> failures = new ArrayList<>();
         try {
             Files.walkFileTree(directory, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attributes) {
-                    if (!path.equals(directory) && attributes.lastModifiedTime().toMillis() < unusedSince) {
+                    if (path.getFileName().toString().matches(KEY_PATTERN) && attributes.lastModifiedTime().toMillis() < unusedSince) {
                         unusedFamilies.add(path);
                     }
                     return FileVisitResult.CONTINUE;
@@ -302,29 +384,44 @@ public class ExtensionCompileCache {
                 @Override
                 public FileVisitResult visitFile(Path path, BasicFileAttributes attributes) {
                     if (path.getFileName().toString().matches(ENTRY_PATTERN)) {
-                        entries.add(new Entry(path, attributes.size(), attributes.lastModifiedTime().toMillis()));
+                        // An alias is 64 bytes long and takes a block of the disk.
+                        long size = Math.ceilDiv(attributes.size(), DISK_BLOCK) * DISK_BLOCK;
+                        entries.add(new Entry(path, size, attributes.lastModifiedTime().toMillis()));
                     }
                     return FileVisitResult.CONTINUE;
                 }
 
                 @Override
-                public FileVisitResult visitFileFailed(Path path, IOException e) throws IOException {
-                    if (e instanceof NoSuchFileException) {
-                        return FileVisitResult.CONTINUE;
+                public FileVisitResult visitFileFailed(Path path, IOException e) {
+                    if (!(e instanceof NoSuchFileException)) {
+                        failures.add(e);
                     }
-                    throw e;
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path path, IOException e) {
+                    if (e != null) {
+                        failures.add(e);
+                    }
+                    return FileVisitResult.CONTINUE;
                 }
             });
-            size = removeUnused(entries, unusedSince, now - TEMPORARY_TTL_MILLIS);
-            for (Path family : unusedFamilies) {
-                try {
-                    Files.deleteIfExists(family);
-                } catch (DirectoryNotEmptyException e) {
-                    LOGGER.debug("The extension cache family {} is in use", family);
-                }
-            }
         } catch (IOException | SecurityException e) {
-            LOGGER.warn("Could not clean the extension cache", e);
+            failures.add(e);
+        }
+        size = removeUnused(entries, unusedSince, now - TEMPORARY_TTL_MILLIS, failures);
+        for (Path family : unusedFamilies) {
+            try {
+                Files.deleteIfExists(family);
+            } catch (DirectoryNotEmptyException e) {
+                LOGGER.debug("The extension cache family {} is in use", family);
+            } catch (IOException | SecurityException e) {
+                failures.add(e);
+            }
+        }
+        if (!failures.isEmpty()) {
+            LOGGER.warn("Could not clean {} paths of the extension cache, the first one:", failures.size(), failures.getFirst());
             countError("cleanup");
         }
     }
@@ -334,27 +431,26 @@ public class ExtensionCompileCache {
     }
 
     /** Returns the size of what is left. */
-    private long removeUnused(List<Entry> entries, long unusedSince, long abandonedSince) throws IOException {
-        Map<Path, Long> sizes = new HashMap<>();
-        entries.forEach(entry -> sizes.put(entry.path(), entry.size()));
+    private long removeUnused(List<Entry> entries, long unusedSince, long abandonedSince, List<Exception> failures) {
         long left = entries.stream().mapToLong(Entry::size).sum();
         entries.sort(Comparator.comparingLong(Entry::lastUsed));
         for (Entry entry : entries) {
-            String name = entry.path().getFileName().toString();
-            boolean temporary = name.endsWith(".tmp");
-            if (entry.lastUsed() >= (temporary ? abandonedSince : unusedSince) && (temporary || left <= maxSizeBytes)) {
+            boolean temporary = entry.path().getFileName().toString().endsWith(".tmp");
+            boolean expired = entry.lastUsed() < (temporary ? abandonedSince : unusedSince);
+            if (!expired && (temporary || left <= maxSizeBytes)) {
                 continue;
             }
-            List<Path> removed = new ArrayList<>(List.of(entry.path()));
-            if (name.endsWith(".a")) {
-                removed.add(entry.path().resolveSibling(name.replace(".a", ".meta")));
-            } else if (name.endsWith(".meta")) {
-                removed.add(entry.path().resolveSibling(name.replace(".meta", ".a")));
-            }
-            for (Path path : removed) {
-                Files.deleteIfExists(path);
-                Long freed = sizes.remove(path);
-                left -= freed == null ? 0 : freed;
+            try {
+                if (Files.getLastModifiedTime(entry.path(), LinkOption.NOFOLLOW_LINKS).toMillis() != entry.lastUsed()) {
+                    // A job has used it since it was listed.
+                    continue;
+                }
+                Files.delete(entry.path());
+                left -= entry.size();
+            } catch (NoSuchFileException e) {
+                left -= entry.size();
+            } catch (IOException | SecurityException e) {
+                failures.add(e);
             }
         }
         return left;
@@ -372,10 +468,6 @@ public class ExtensionCompileCache {
         return familyDirectory(family).resolve(checkedKey(key) + ".ref");
     }
 
-    private Path meta(String family, String key) {
-        return familyDirectory(family).resolve(checkedKey(key) + ".meta");
-    }
-
     private static String checkedKey(String key) {
         if (key == null || !key.matches(KEY_PATTERN)) {
             throw new IllegalArgumentException("Extension cache keys must be SHA-256 hex strings");
@@ -383,39 +475,11 @@ public class ExtensionCompileCache {
         return key;
     }
 
-    /**
-     * Copies {@code source} and returns the SHA-256 of what was read. With an {@code expected} checksum
-     * the target is left alone unless the content has it.
-     */
-    private static String copy(Path source, Path target, String expected) throws IOException {
-        Files.createDirectories(target.toAbsolutePath().getParent());
-        Path temporary = temporary(target);
+    private static MessageDigest digest() {
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            try (InputStream input = new DigestInputStream(Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS), digest);
-                    OutputStream output = Files.newOutputStream(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                input.transferTo(output);
-            }
-            String checksum = HexFormat.of().formatHex(digest.digest());
-            if (expected == null || expected.equals(checksum)) {
-                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            }
-            return checksum;
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
-        } finally {
-            deleteTemporary(temporary);
-        }
-    }
-
-    private static void publish(Path target, String content) throws IOException {
-        Files.createDirectories(target.getParent());
-        Path temporary = temporary(target);
-        try {
-            Files.writeString(temporary, content, StandardCharsets.US_ASCII, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            deleteTemporary(temporary);
         }
     }
 

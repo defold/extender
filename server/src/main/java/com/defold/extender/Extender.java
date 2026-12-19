@@ -35,6 +35,7 @@ import java.util.HashSet;
 import java.util.HashMap;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -1396,18 +1397,26 @@ class Extender {
         context.put("tgt", libCpp);
         context.put("objs", objs);
         String extensionName = (String) manifestContext.get("extension_name");
-        if (extensionCompileFingerprint == null || !swiftFiles.isEmpty() || srcFiles.isEmpty()
-                || !buildCachedExtension(extensionName, compilePlan, srcFiles, libCpp, context)) {
+        boolean cacheable = extensionCompileFingerprint != null && swiftFiles.isEmpty() && !srcFiles.isEmpty();
+        Optional<ExtensionCacheBypass> bypass = cacheable
+                ? buildCachedExtension(extensionName, compilePlan, srcFiles, libCpp, context) : Optional.empty();
+        if (!cacheable || bypass.isPresent()) {
             compileExtensionSourceFiles(extensionName, compilePlan.commands());
             executeCommand(platformConfig.libCmd, context);
         }
+        // Counted only now: an extension that does not compile says nothing about the cache.
+        bypass.ifPresent(reason -> metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, "bypass",
+                reason.reason().label(), reason.millis()));
 
         List<File> out = new ArrayList<>();
         out.add(libCpp);
         return out;
     }
 
-    private boolean buildCachedExtension(String extensionName, ExtensionObjectCommands plan, List<File> sources,
+    private record ExtensionCacheBypass(Reason reason, long millis) {}
+
+    /** Builds or restores the archive, unless it returns why the extension has to take the regular compilation path. */
+    private Optional<ExtensionCacheBypass> buildCachedExtension(String extensionName, ExtensionObjectCommands plan, List<File> sources,
             File archive, Map<String, Object> archiveContext) throws IOException, InterruptedException, ExtenderException {
         long start = System.nanoTime();
         List<String> archiveArgs;
@@ -1443,8 +1452,8 @@ class Extender {
         OptionalLong compileMillis = extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath());
         if (compileMillis.isPresent()) {
             reportCachedExtension(extensionName, commands.size(), new ExtensionCompileCache.Result(
-                    ExtensionCompileCache.Outcome.DIRECT_HIT, compileMillis.getAsLong()), start);
-            return true;
+                    ExtensionCompileCache.Outcome.DIRECT_HIT, compileMillis.getAsLong(), null), start);
+            return Optional.empty();
         }
 
         ExtensionProbe probe = preprocessExtension(keys);
@@ -1465,7 +1474,7 @@ class Extender {
                         return compileAndArchive(extensionName, commands, plan.objects(), archive, archiveContext);
                     });
             reportCachedExtension(extensionName, commands.size(), result, start);
-            return true;
+            return Optional.empty();
         } catch (IOException e) {
             if (directOnly && e.getMessage() != null && e.getMessage().contains("[-Werror,-Wdate-time]")) {
                 return bypassExtensionCache(extensionName, Reason.TIME_OR_INCLUDE_MARKER, "time-dependent source", start);
@@ -1487,23 +1496,22 @@ class Extender {
         logExtensionCache(extensionName, switch (result.outcome()) {
             case DIRECT_HIT -> "direct hit";
             case EFFECTIVE_HIT -> "effective hit";
-            case STORED, NOT_STORED -> "compiled";
+            case STORED -> "compiled";
+            case NOT_STORED -> "compiled, not stored, " + result.reason().label();
         }, start);
-        metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, result.outcome().name().toLowerCase(Locale.ROOT), "none", overhead);
+        metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, result.outcome().name().toLowerCase(Locale.ROOT),
+                result.reason() == null ? "none" : result.reason().label(), overhead);
     }
 
-    /** Returns false: the extension takes the regular compilation path. */
-    private boolean bypassExtensionCache(String extensionName, Reason reason, String detail, long start) {
+    private Optional<ExtensionCacheBypass> bypassExtensionCache(String extensionName, Reason reason, String detail, long start) {
         logExtensionCache(extensionName, "not cached, " + reason.label()
                 + (detail == null ? "" : ": " + LogSanitizer.sanitize(detail)), start);
-        metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, "bypass", reason.label(),
-                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
-        return false;
+        return Optional.of(new ExtensionCacheBypass(reason, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)));
     }
 
     // An entry may depend only on what its key covers, so nothing that an earlier command of the job
     // left at an output path may reach the compiler or the archiver.
-    private boolean compileAndArchive(String extensionName, List<String> commands, List<String> objects,
+    private Reason compileAndArchive(String extensionName, List<String> commands, List<String> objects,
             File archive, Map<String, Object> archiveContext) throws IOException, InterruptedException, ExtenderException {
         for (String object : objects) {
             JobFiles.deleteIfExists(buildState.jobDir, new File(buildState.jobDir, object));
@@ -1511,16 +1519,10 @@ class Extender {
         compileExtensionSourceFiles(extensionName, commands);
         JobFiles.deleteIfExists(buildState.jobDir, archive);
         executeCommand(platformConfig.libCmd, archiveContext);
-        if (!ExtensionCompileCache.holdsExactly(archive.toPath(), objects)) {
-            String message = String.format("Native extension cache: %s not stored, the members of its archive are not the compiled objects", extensionName);
-            LOGGER.warn(message);
-            processExecutor.putLog(message + "\n");
-            return false;
-        }
-        return true;
+        return ExtensionCompileCache.holdsExactly(archive.toPath(), objects) ? null : Reason.UNEXPECTED_MEMBERS;
     }
 
-    private boolean compileWithDependencyCheck(String extensionName, List<String> commands, List<String> objects,
+    private Reason compileWithDependencyCheck(String extensionName, List<String> commands, List<String> objects,
             ExtensionCompileFingerprint.Keys keys, File archive, Map<String, Object> archiveContext)
             throws IOException, InterruptedException, ExtenderException {
         List<Path> dependencies = new ArrayList<>();
@@ -1532,8 +1534,12 @@ class Extender {
                 checkedCommands.add(command + " -Werror=date-time -MD -MT extender -MF "
                         + CommandLineTokenizer.escapeWhitespace(depfile.toAbsolutePath().toString()));
             }
-            return compileAndArchive(extensionName, checkedCommands, objects, archive, archiveContext)
-                    && dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path));
+            Reason reason = compileAndArchive(extensionName, checkedCommands, objects, archive, archiveContext);
+            if (reason != null) {
+                return reason;
+            }
+            return dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path))
+                    ? null : Reason.UNCOVERED_HEADER;
         } finally {
             dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
         }

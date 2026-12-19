@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -240,13 +241,15 @@ public class ExtensionCacheArchiveTest {
     private void assertHonestEntry(Target target, Path reference) throws Exception {
         Path object = only(files(reference, ".cpp_0.o"));
         Path entry = only(files(cacheDirectory, ".a"));
-        assertEquals(List.of(object.getFileName().toString()), members(target, entry));
         assertTrue(contains(entry, "first_function"));
 
         Path second = job(target, "second", "first");
         String log = build(target, second);
         assertTrue(log.contains("Native extension cache: first direct hit"), log);
-        assertArrayEquals(Files.readAllBytes(entry), Files.readAllBytes(only(files(second.resolve("build"), ".a"))));
+        Path restored = only(files(second.resolve("build"), ".a"));
+        assertEquals(List.of(object.getFileName().toString()), members(target, restored));
+        byte[] archive = Files.readAllBytes(restored);
+        assertArrayEquals(archive, Arrays.copyOf(Files.readAllBytes(entry), archive.length));
     }
 
     @ParameterizedTest
@@ -305,7 +308,7 @@ public class ExtensionCacheArchiveTest {
         assertTrue(contains(only(files(job.resolve("build"), ".a")), "unplanned"));
         assertEquals(List.of(), files(cacheDirectory, ".a"));
         assertEquals(List.of(), files(cacheDirectory, ".ref"));
-        assertTrue(log.contains("Native extension cache: first not stored"), log);
+        assertTrue(log.contains("Native extension cache: first compiled, not stored, unexpected_members"), log);
 
         script("emar", "exec " + target.archiver() + " \"$@\"");
         Path second = job(target, "second", "first");
@@ -421,6 +424,46 @@ public class ExtensionCacheArchiveTest {
     }
 
     @Test
+    public void anExtensionThatDoesNotCompileIsNotCounted() throws Exception {
+        Target target = web("ar", PROBE);
+        Path job = job(target, "job", "first");
+        Files.writeString(job.resolve("upload/first/src/first_extension.cpp"), "#error no\n");
+        assertThrows(ExtenderException.class, () -> build(target, job));
+        assertNull(registry.find("extender.service.extensionCache.request").timer());
+    }
+
+    @Test
+    public void anArchiveWithAnUncoveredHeaderSaysWhyItIsNotStored() throws Exception {
+        Target target = web("ar", NO_PROBE);
+        Path job = job(target, "job", "first");
+        Files.writeString(job.resolve("build/generated.h"), "\n");
+        Files.writeString(job.resolve("upload/first/src/first_extension.cpp"),
+                "#include \"../../../build/generated.h\"\nint first_function() { return 1; }\n");
+        String log = build(target, job);
+        assertTrue(log.contains("Native extension cache: first compiled, not stored, uncovered_header"), log);
+        assertEquals(1, requests("not_stored", "uncovered_header"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void anIncludeDirectoryOutsideTheJobIsNotRead(boolean throughLink) throws Exception {
+        Target target = web("ar", PROBE);
+        Path outside = Files.createDirectories(root.resolve("outside/include"));
+        Files.writeString(outside.resolve("private_name.h"), "const char *built = __DATE__;\n");
+        Path job = job(target, "job", "first");
+        Path include = outside;
+        if (throughLink) {
+            Files.createSymbolicLink(job.resolve("link"), outside.getParent());
+            include = job.resolve("link/include");
+        }
+        Files.writeString(job.resolve("upload/first/ext.manifest"),
+                "name: first\nplatforms:\n    wasm-web:\n        context:\n            includes: [\"" + include + "\"]\n");
+        String log = build(target, job);
+        assertTrue(log.contains("not cached, file: include directory outside the job"), log);
+        assertFalse(log.contains("private_name"), log);
+    }
+
+    @Test
     public void aRequestLeavesTheCompilationOutOfItsTime() throws Exception {
         Target target = web("ar", PROBE);
         Path job = job(target, "job", "first");
@@ -474,6 +517,7 @@ public class ExtensionCacheArchiveTest {
 
         assertThrows(ExtenderException.class, () -> build(target, second));
 
-        assertEquals(List.of(), files(outside, ".a"));
+        assertEquals(0, requests("direct_hit", "none"));
+        assertEquals(1, requests("bypass", "file"));
     }
 }

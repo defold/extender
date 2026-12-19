@@ -1,22 +1,28 @@
 package com.defold.extender.cache;
 
 import com.defold.extender.ExtenderException;
+import com.defold.extender.cache.NotCacheableException.Reason;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.env.MockEnvironment;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -30,7 +36,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 public class ExtensionCompileCacheTest {
     private static final String FAMILY = "1".repeat(64);
@@ -130,7 +138,7 @@ public class ExtensionCompileCacheTest {
 
     @Test
     public void evictsTheLeastRecentlyUsedArchive() throws Exception {
-        ExtensionCompileCache cache = cache(100);
+        ExtensionCompileCache cache = cache(4096);
         Path first = temporary.resolve("first.a");
         cache.buildOrRestore(FAMILY, DIRECT, null, first, () -> writeArchive(first, "12345678"));
         Path cachedFirst = temporary.resolve("cache/native-archives-v1").resolve(FAMILY).resolve(DIRECT + ".a");
@@ -139,7 +147,7 @@ public class ExtensionCompileCacheTest {
         cache.buildOrRestore(FAMILY, EFFECTIVE, null, second, () -> writeArchive(second, "abcdefgh"));
         cache.cleanup();
         try (Stream<Path> files = Files.list(cachedFirst.getParent())) {
-            assertEquals(files.mapToLong(file -> file.toFile().length()).sum(),
+            assertEquals(files.count() * 4096,
                     registry.get("extender.service.extensionCache.size").gauge().value());
         }
         assertFalse(cache.restore(FAMILY, DIRECT, temporary.resolve("old.a")).isPresent());
@@ -179,7 +187,7 @@ public class ExtensionCompileCacheTest {
 
     @Test
     public void jobsReadAndStoreDuringCleanup() throws Exception {
-        ExtensionCompileCache cache = cache(2000);
+        ExtensionCompileCache cache = cache(10 * 4096);
         AtomicBoolean finished = new AtomicBoolean();
         ExecutorService executor = Executors.newFixedThreadPool(5);
         try {
@@ -194,12 +202,13 @@ public class ExtensionCompileCacheTest {
                 int offset = thread;
                 jobs.add(executor.submit(() -> {
                     for (int i = 0; i < 500; i++) {
-                        String content = "archive " + (i + offset) % 40;
+                        // Archives built for the same key differ between jobs.
+                        String content = "archive " + (i + offset) % 40 + " ";
                         String key = String.format("%064x", (i + offset) % 40);
                         ExtensionCompileCache.Result result = cache.buildOrRestore(FAMILY, key, null, output,
-                                () -> writeArchive(output, content));
+                                () -> writeArchive(output, content + UUID.randomUUID()));
                         assertNotEquals(ExtensionCompileCache.Outcome.NOT_STORED, result.outcome());
-                        assertEquals(content, Files.readString(output));
+                        assertTrue(Files.readString(output).startsWith(content));
                     }
                     return null;
                 }));
@@ -215,7 +224,7 @@ public class ExtensionCompileCacheTest {
         }
         cache.cleanup();
         try (Stream<Path> files = Files.walk(temporary.resolve("cache"))) {
-            assertTrue(files.filter(Files::isRegularFile).mapToLong(file -> file.toFile().length()).sum() <= 2000);
+            assertTrue(files.filter(Files::isRegularFile).count() <= 10);
         }
     }
 
@@ -238,7 +247,7 @@ public class ExtensionCompileCacheTest {
         Path output = temporary.resolve("local-only.a");
         assertFalse(cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> {
             Files.writeString(output, "archive");
-            return false;
+            return Reason.UNCOVERED_HEADER;
         }).restored());
         assertEquals("archive", Files.readString(output));
         assertFalse(cache.restore(FAMILY, DIRECT, temporary.resolve("stale.a")).isPresent());
@@ -254,20 +263,23 @@ public class ExtensionCompileCacheTest {
         assertEquals(ExtensionCompileCache.Outcome.STORED, built.outcome());
         assertTrue(built.compileMillis() >= 20, built.toString());
         Path restored = temporary.resolve("restored.a");
-        assertEquals(new ExtensionCompileCache.Result(ExtensionCompileCache.Outcome.DIRECT_HIT, built.compileMillis()),
+        assertEquals(new ExtensionCompileCache.Result(ExtensionCompileCache.Outcome.DIRECT_HIT, built.compileMillis(), null),
                 cache(1024).buildOrRestore(FAMILY, DIRECT, EFFECTIVE, restored, () -> { throw new AssertionError(); }));
-        assertEquals(new ExtensionCompileCache.Result(ExtensionCompileCache.Outcome.EFFECTIVE_HIT, built.compileMillis()),
+        assertEquals(new ExtensionCompileCache.Result(ExtensionCompileCache.Outcome.EFFECTIVE_HIT, built.compileMillis(), null),
                 cache(1024).buildOrRestore(FAMILY, "4".repeat(64), EFFECTIVE, restored, () -> { throw new AssertionError(); }));
     }
 
     @ParameterizedTest
-    @CsvSource({".a, ''", ".a, damaged", ".meta, ''", ".meta, damaged"})
-    public void aDamagedEntryIsRemovedAndBuiltAgain(String suffix, String content) throws Exception {
+    @ValueSource(ints = {0, 10, 90, -1})
+    public void aDamagedEntryIsRemovedAndBuiltAgain(int length) throws Exception {
         ExtensionCompileCache cache = cache(1024);
         Path output = temporary.resolve("first.a");
         cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive"));
         Path entries = temporary.resolve("cache/native-archives-v1").resolve(FAMILY);
-        Files.writeString(entries.resolve(DIRECT + suffix), content);
+        byte[] content = Files.readAllBytes(entries.resolve(DIRECT + ".a"));
+        assertTrue(content.length > 90);
+        content[0]++;
+        Files.write(entries.resolve(DIRECT + ".a"), length < 0 ? content : Arrays.copyOf(content, length));
 
         Path second = temporary.resolve("second.a");
         assertFalse(cache.restore(FAMILY, DIRECT, second).isPresent());
@@ -281,9 +293,91 @@ public class ExtensionCompileCacheTest {
         assertTrue(cache.restore(FAMILY, DIRECT, temporary.resolve("third.a")).isPresent());
     }
 
-    private static boolean writeArchive(Path output, String contents) throws IOException {
+    @Test
+    public void aDamagedDirectEntryDoesNotHideTheAlias() throws Exception {
+        ExtensionCompileCache cache = cache(1024);
+        Path output = temporary.resolve("first.a");
+        cache.buildOrRestore(FAMILY, DIRECT, EFFECTIVE, output, () -> writeArchive(output, "archive"));
+        Files.writeString(temporary.resolve("cache/native-archives-v1").resolve(FAMILY).resolve(DIRECT + ".a"), "damaged");
+        Files.delete(output);
+        assertTrue(cache.restore(FAMILY, DIRECT, output).isPresent());
+        assertEquals("archive", Files.readString(output));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void jobsDoNotTakeTurnsWhenThereIsNothingToShare(boolean compiles) throws Exception {
+        ExtensionCompileCache cache = cache(1024);
+        AtomicBoolean first = new AtomicBoolean(true);
+        CountDownLatch others = new CountDownLatch(3);
+        List<Thread> threads = new CopyOnWriteArrayList<>();
+        ExecutorService executor = Executors.newFixedThreadPool(4, task -> {
+            threads.add(new Thread(task));
+            return threads.getLast();
+        });
+        try {
+            List<Future<?>> jobs = new ArrayList<>();
+            for (int i = 0; i < 4; i++) {
+                Path output = temporary.resolve("job-" + i + ".a");
+                jobs.add(executor.submit(() -> cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> {
+                    if (first.getAndSet(false)) {
+                        while (threads.stream().filter(thread -> thread.getState() == Thread.State.WAITING).count() < 3) {
+                            Thread.sleep(1);
+                        }
+                    } else {
+                        others.countDown();
+                        assertTrue(others.await(10, TimeUnit.SECONDS), "the other jobs compile one after another");
+                    }
+                    if (!compiles) {
+                        throw new ExtenderException("compiler error");
+                    }
+                    return Reason.UNCOVERED_HEADER;
+                })));
+            }
+            for (Future<?> job : jobs) {
+                try {
+                    job.get(20, TimeUnit.SECONDS);
+                } catch (ExecutionException e) {
+                    assertEquals("compiler error", e.getCause().getMessage());
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+        Path output = temporary.resolve("later.a");
+        assertNull(cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive")).reason());
+        assertTrue(cache.restore(FAMILY, DIRECT, output).isPresent());
+    }
+
+    @Test
+    public void cleanupGoesOnAfterWhatItCannotRemove() throws Exception {
+        ExtensionCompileCache cache = cache(1 << 20);
+        Path output = temporary.resolve("output.a");
+        Path entries = temporary.resolve("cache/native-archives-v1");
+        String foreign = "0".repeat(64);
+        for (String family : List.of(foreign, FAMILY)) {
+            cache.buildOrRestore(family, DIRECT, null, output, () -> writeArchive(output, "archive"));
+            Files.setLastModifiedTime(entries.resolve(family).resolve(DIRECT + ".a"),
+                    FileTime.fromMillis(family.equals(foreign) ? 1 : 1000));
+        }
+        Path other = Files.createDirectories(entries.resolve("lost+found"));
+        Files.setLastModifiedTime(other, FileTime.fromMillis(1));
+        Files.setPosixFilePermissions(entries.resolve(foreign), PosixFilePermissions.fromString("r-xr-xr-x"));
+        try {
+            assumeFalse(Files.isWritable(entries.resolve(foreign)), "root can write everywhere");
+            cache.cleanup();
+        } finally {
+            Files.setPosixFilePermissions(entries.resolve(foreign), PosixFilePermissions.fromString("rwxr-xr-x"));
+        }
+        assertFalse(Files.exists(entries.resolve(FAMILY).resolve(DIRECT + ".a")));
+        assertTrue(Files.exists(other));
+        assertEquals(1, registry.get("extender.service.extensionCache.error").tag("operation", "cleanup").counter().count());
+        assertEquals(4096, registry.get("extender.service.extensionCache.size").gauge().value());
+    }
+
+    private static Reason writeArchive(Path output, String contents) throws IOException {
         Files.writeString(output, contents);
-        return true;
+        return null;
     }
 
     private ExtensionCompileCache cache(long size) {
