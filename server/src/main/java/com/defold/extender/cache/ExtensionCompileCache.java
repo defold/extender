@@ -233,15 +233,14 @@ public class ExtensionCompileCache {
         try {
             buildLock.lock.lockInterruptibly();
             locked = true;
-            if (buildLock.unshared) {
-                // The last build had nothing to share, so taking turns only makes the jobs slower.
+            if (buildLock.built) {
+                // The archive is in the cache by now, or the jobs can't share it and compile side by side.
                 buildLock.lock.unlock();
                 locked = false;
+            } else {
+                buildLock.built = true;
             }
-            buildLock.unshared = true;
-            Result result = restoreOrBuild(family, directKey, artifactKey, output, build);
-            buildLock.unshared = result.outcome() == Outcome.NOT_STORED;
-            return result;
+            return restoreOrBuild(family, directKey, artifactKey, output, build);
         } finally {
             if (locked) {
                 buildLock.lock.unlock();
@@ -305,7 +304,7 @@ public class ExtensionCompileCache {
     private static final class BuildLock {
         private final ReentrantLock lock = new ReentrantLock();
         private int users;
-        private volatile boolean unshared;
+        private boolean built;
     }
 
     /** Returns why the archive was not stored, or null. */
