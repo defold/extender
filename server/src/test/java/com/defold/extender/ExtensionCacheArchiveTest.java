@@ -400,6 +400,25 @@ public class ExtensionCacheArchiveTest {
         assertEquals(1, requests("effective_hit", "none"));
     }
 
+    /** Both projects read the same files, and the preprocessor leaves the name PACKING in the pragma. */
+    @ParameterizedTest
+    @ValueSource(strings = {"arm64-android", "wasm-web"})
+    public void anIncludeDirectoryOnlyAConditionSeesIsAnotherInput(String platform) throws Exception {
+        Target target = target(platform, "llvm-ar", PROBE);
+        String header = "#if __has_include(<first.h>)\n#define PACKING 1\n#else\n#define PACKING 4\n#endif\nint packed();\nint padded();\n"
+                + "#pragma pack(push, PACKING)\nstruct Header { char kind; int length; };\n#pragma pack(pop)\n";
+        Path found = jobWithHeader(target, "found", header);
+        Files.writeString(found.resolve("upload/first/ext.manifest"),
+                "name: first\nplatforms:\n    " + platform + ":\n        context:\n            includes: [\"upload/first/src\"]\n");
+        build(target, found);
+        assertTrue(contains(only(files(found.resolve("build"), ".a")), "packed"));
+
+        Path job = jobWithHeader(target, "job", header);
+        build(target, job);
+        assertTrue(contains(only(files(job.resolve("build"), ".a")), "padded"));
+        assertFalse(contains(only(files(job.resolve("build"), ".a")), "packed"));
+    }
+
     @ParameterizedTest
     @ValueSource(longs = {PROBE, NO_PROBE})
     public void aHeaderChangedOnlyDuringTheCompilationIsNotStored(long probeTimeout) throws Exception {

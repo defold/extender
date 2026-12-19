@@ -265,6 +265,8 @@ public final class ExtensionCompileFingerprint {
             if (!compile || !output || !input) {
                 throw new NotCacheableException(Reason.COMMAND, "no input, output or -c");
             }
+            // A pragma keeps the name of a macro: the text has to hold the definitions too.
+            probe.add("-dD");
             probe.add("-E");
             probes.add(List.copyOf(probe));
         }
