@@ -1,7 +1,6 @@
 package com.defold.extender.remote.operator;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Objects;
@@ -40,7 +39,8 @@ public final class TouchApiClient implements AutoCloseable {
 
     static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(2);
     static final Duration DEFAULT_READ_TIMEOUT = Duration.ofSeconds(5);
-    static final int MAX_CONNECTIONS = 20;
+    /** Waiting builds and the health report send requests in parallel; a queued one would look unreachable. */
+    static final int MAX_CONNECTIONS = 100;
     static final int MAX_BODY_BYTES = 4096;
     static final Duration MAX_RETRY_AFTER = Duration.ofSeconds(60);
     static final Duration IDLE_EVICTION = Duration.ofSeconds(30);
@@ -111,7 +111,14 @@ public final class TouchApiClient implements AutoCloseable {
         request.setHeader("Accept", "application/json");
         try (CloseableHttpResponse response = http.execute(request)) {
             int status = response.getStatusLine().getStatusCode();
-            return classify(status, read(response.getEntity()), response.getFirstHeader("Retry-After"));
+            byte[] body = read(response.getEntity());
+            if (body.length > MAX_BODY_BYTES) {
+                if (status == 200 || status == 202) {
+                    throw new IOException("response body larger than " + MAX_BODY_BYTES + " bytes");
+                }
+                body = new byte[0]; // the status alone decides, e.g. a 404 page from a proxy
+            }
+            return classify(status, body, response.getFirstHeader("Retry-After"));
         } catch (IOException e) {
             return Failure.of(Kind.UNREACHABLE, 0, e.getClass().getSimpleName() + ": " + e.getMessage());
         } catch (IllegalStateException e) {
@@ -125,9 +132,9 @@ public final class TouchApiClient implements AutoCloseable {
             case 200, 202 -> parseState(status, body);
             case 401 -> Failure.of(Kind.UNAUTHORIZED, status, "token rejected");
             case 404 -> Failure.of(Kind.UNKNOWN_BUILDER, status, errorCode(body));
-            case 429, 500, 502, 503, 504 ->
-                    new Failure(Kind.RETRYABLE, status, errorCode(body), parseRetryAfter(retryAfter));
-            default -> Failure.of(Kind.REJECTED, status, errorCode(body));
+            default -> status == 429 || status >= 500
+                    ? new Failure(Kind.RETRYABLE, status, errorCode(body), parseRetryAfter(retryAfter))
+                    : Failure.of(Kind.REJECTED, status, errorCode(body));
         };
     }
 
@@ -175,17 +182,12 @@ public final class TouchApiClient implements AutoCloseable {
         }
     }
 
+    /**
+     * At most {@link #MAX_BODY_BYTES} + 1 bytes. The stream is not closed here because that would read the
+     * rest of an oversized body; closing the response drops the connection instead.
+     */
     private static byte[] read(HttpEntity entity) throws IOException {
-        if (entity == null) {
-            return new byte[0];
-        }
-        try (InputStream in = entity.getContent()) {
-            byte[] bytes = in.readNBytes(MAX_BODY_BYTES + 1);
-            if (bytes.length > MAX_BODY_BYTES) {
-                throw new IOException("response body larger than " + MAX_BODY_BYTES + " bytes");
-            }
-            return bytes;
-        }
+        return entity == null ? new byte[0] : entity.getContent().readNBytes(MAX_BODY_BYTES + 1);
     }
 
     @Override

@@ -43,6 +43,7 @@ import org.apache.http.util.EntityUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
@@ -59,7 +60,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Optional;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -74,6 +80,8 @@ public class RemoteEngineBuilder {
 
     private RemoteInstanceController instanceService;
     private BuildProgressService buildProgressService;
+    private final Executor buildExecutor;
+    long queuedKeepAlivePeriod = 60_000;
     private final MeterRegistry meterRegistry;
     private File jobResultLocation;
     private long buildSleepTimeout;
@@ -85,6 +93,7 @@ public class RemoteEngineBuilder {
 
     public RemoteEngineBuilder(Optional<RemoteInstanceController> instanceService,
                             BuildProgressService buildProgressService,
+                            @Qualifier("extenderTaskExecutor") Executor buildExecutor,
                             @Value("${extender.job-result.location}") String jobResultLocation,
                             @Value("${extender.remote-builder.build-sleep-timeout:5000}") long buildSleepTimeout,
                             @Value("${extender.remote-builder.build-result-wait-timeout:1200000}") long buildResultWaitTimeout,
@@ -99,6 +108,7 @@ public class RemoteEngineBuilder {
                             @Autowired Propagator propogator) {
         instanceService.ifPresent(val -> { LOGGER.info("Instance client is initialized"); this.instanceService = val; });
         this.buildProgressService = buildProgressService;
+        this.buildExecutor = buildExecutor;
         this.meterRegistry = meterRegistry;
         this.buildSleepTimeout = buildSleepTimeout;
         this.buildResultWaitTimeout = buildResultWaitTimeout;
@@ -165,12 +175,51 @@ public class RemoteEngineBuilder {
         }
     }
 
-    @Async(value="extenderTaskExecutor")
+    // Waits for the instance first and only then takes one of the extender.tasks.executor.pool-size
+    // threads, so builds for a suspended instance don't hold up builds for the other ones.
+    @Async(value="remoteBuildWaitExecutor")
     public void buildAsync(final RemoteInstanceConfig remoteInstanceConfig,
                         final File projectDirectory,
                         final String platform,
                         final String sdkVersion,
-                        File jobDirectory, MetricsWriter metricsWriter) throws FileNotFoundException, IOException {
+                        File jobDirectory, MetricsWriter metricsWriter) {
+
+        String instanceId = remoteInstanceConfig.getInstanceId();
+        Timer wakeTimer = new Timer();
+        wakeTimer.start();
+        touchInstance(instanceId);
+        long wakeTime = wakeTimer.start();
+
+        AtomicBoolean started = new AtomicBoolean();
+        FutureTask<Void> build = new FutureTask<>(() -> {
+            started.set(true);
+            build(remoteInstanceConfig, projectDirectory, platform, sdkVersion, jobDirectory, metricsWriter, wakeTime);
+            return null;
+        });
+        buildExecutor.execute(build);
+        while (true) {
+            try {
+                build.get(queuedKeepAlivePeriod, TimeUnit.MILLISECONDS);
+                return;
+            } catch (TimeoutException e) {
+                // the instance must not fall asleep again while the build waits for a free thread
+                if (!started.get()) {
+                    keepInstanceAlive(instanceId);
+                }
+            } catch (ExecutionException e) {
+                throw new RemoteBuildException("Remote build failed", e.getCause());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt(); // shutting down
+                return;
+            }
+        }
+    }
+
+    private void build(final RemoteInstanceConfig remoteInstanceConfig,
+                        final File projectDirectory,
+                        final String platform,
+                        final String sdkVersion,
+                        File jobDirectory, MetricsWriter metricsWriter, long wakeTime) throws FileNotFoundException, IOException {
 
         LOGGER.info("Building engine remotely at {}", remoteInstanceConfig.getUrl());
         String jobName = jobDirectory.getName();
@@ -200,7 +249,6 @@ public class RemoteEngineBuilder {
             final HttpPost request = new HttpPost(serverUrl);
             request.setEntity(httpEntity);
 
-            touchInstance(remoteInstanceConfig.getInstanceId());
             try (CloseableHttpResponse response = httpClient.execute(request)) {
                 // copied from ExtenderClient. Think about code deduplication.
                 if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
@@ -223,7 +271,7 @@ public class RemoteEngineBuilder {
                 Integer jobStatus = 0;
                 Thread.sleep(buildSleepTimeout);
                 while (System.currentTimeMillis() - currentTime < buildResultWaitTimeout) {
-                    touchInstance(remoteInstanceConfig.getInstanceId());
+                    keepInstanceAlive(remoteInstanceConfig.getInstanceId());
                     HttpGet statusRequest = new HttpGet(String.format("%s/job_status?jobId=%s", remoteInstanceConfig.getUrl(), jobId));
                     try (CloseableHttpResponse statusResponse = httpClient.execute(statusRequest)) {
                         int statusCode = statusResponse.getStatusLine().getStatusCode();
@@ -281,7 +329,7 @@ public class RemoteEngineBuilder {
             boolean successful = buildResult.exists();
             progressReporter.terminal(successful, successful ? "Build succeeded" : "Build failed");
             tmpUploadArchive.delete();
-            metricsWriter.measureRemoteEngineBuild(buildTimer.start(), platform);
+            metricsWriter.measureRemoteEngineBuild(wakeTime + buildTimer.start(), platform);
             // Delete temporary upload directory
             if (!keepJobDirectory) {
                 LOGGER.info("Deleting job directory");
@@ -318,7 +366,7 @@ public class RemoteEngineBuilder {
         final String resultUrl = String.format("%s/job_result?jobId=%s", remoteInstanceConfig.getUrl(), jobId);
         final HttpHost builderHost = URIUtils.extractHost(URI.create(remoteInstanceConfig.getUrl()));
         for (int attempt = 0; ; ++attempt) {
-            touchInstance(remoteInstanceConfig.getInstanceId());
+            keepInstanceAlive(remoteInstanceConfig.getInstanceId());
             try (CloseableHttpResponse resultResponse = httpClient.execute(new HttpGet(resultUrl))) {
                 int resultStatusCode = resultResponse.getStatusLine().getStatusCode();
                 if (resultStatusCode != HttpStatus.SC_OK) {
@@ -399,6 +447,16 @@ public class RemoteEngineBuilder {
                 instanceService.touchInstance(instanceId);
             } catch(Exception exc) {
                 LOGGER.error(Markers.INSTANCE_MANAGER_ERROR, String.format("Exception during touch instance '%s'", instanceId), exc);
+            }
+        }
+    }
+
+    private void keepInstanceAlive(String instanceId) {
+        if (instanceService != null) {
+            try {
+                instanceService.keepInstanceAlive(instanceId);
+            } catch(Exception exc) {
+                LOGGER.error(Markers.INSTANCE_MANAGER_ERROR, String.format("Exception during keep alive of instance '%s'", instanceId), exc);
             }
         }
     }

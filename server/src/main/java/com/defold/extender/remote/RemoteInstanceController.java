@@ -13,14 +13,26 @@ import java.util.concurrent.TimeoutException;
  */
 public interface RemoteInstanceController {
 
-    /** Whether the instance is managed by this controller (instances marked alwaysOn are not). */
+    /**
+     * Whether the instance is managed by this controller (instances marked alwaysOn are not).
+     * {@code instanceId} is null for platforms configured without an id.
+     */
     boolean isInstanceControlled(String instanceId);
 
     /**
      * Records activity for the instance and, if it is suspended, wakes it and blocks until it is
-     * ready. Called before every request a build sends to the instance, so it doubles as a heartbeat.
+     * ready. Called before a build is sent to the instance.
      */
     void touchInstance(String instanceId) throws InterruptedException, ExecutionException, TimeoutException;
+
+    /**
+     * Records activity for an instance that is already running a build. Called before every status and
+     * result request of that build, so a wait here delays or loses its result: override this if
+     * {@link #touchInstance}, the default, can block for long.
+     */
+    default void keepInstanceAlive(String instanceId) throws InterruptedException, ExecutionException, TimeoutException {
+        touchInstance(instanceId);
+    }
 
     boolean isInstanceRunning(String instanceId);
 

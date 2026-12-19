@@ -11,6 +11,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import org.apache.http.HttpResponse;
 import org.apache.http.client.HttpClient;
@@ -81,20 +82,6 @@ public class HealthReporterService {
             try {
             for (Map.Entry<String, RemoteInstanceConfig> entry : remoteBuilderPlatformMappings.entrySet()) {
                 String instanceId = entry.getValue().getInstanceId();
-                String platform = getPlatform(entry.getKey());
-                // if instance controlled by instanceService and is currently suspended or suspending - mark it as 'operational'
-                if (instanceService != null && instanceService.isInstanceControlled(instanceId)) {
-                    if (instanceService.isInstanceSuspended(instanceId)
-                    || instanceService.isInstanceSuspending(instanceId)
-                    || instanceService.isInstanceStarting(instanceId)) {
-                        updateOperationalStatus(platformOperationalStatus, platform, true);
-                        continue;
-                    } else if (!instanceService.isInstanceRunning(instanceId)) {
-                        updateOperationalStatus(platformOperationalStatus, platform, false);
-                        continue;
-                    }
-                }
-
                 // if instance is not located in GCP - make http request to it asynchronously
                 final String healthUrl = String.format("%s/health_report", entry.getValue().getUrl());
                 final HttpGet request = new HttpGet(healthUrl);
@@ -106,7 +93,7 @@ public class HealthReporterService {
                         .setConnectionRequestTimeout(this.connectionTimeout)
                         .build());
                 runningRequests.add(request);
-                CompletableFuture<Boolean> innerRequest = CompletableFuture.supplyAsync(() -> {
+                Supplier<CompletableFuture<Boolean>> probe = () -> CompletableFuture.supplyAsync(() -> {
                     JSONParser parser = new JSONParser();
                     try {
                         HttpResponse response = httpClient.execute(request);
@@ -126,7 +113,15 @@ public class HealthReporterService {
                         return Boolean.FALSE;
                     }
                 }, healthCheckPool).completeOnTimeout(Boolean.FALSE, this.connectionTimeout, TimeUnit.MILLISECONDS);
-                reportResults.put(entry.getKey(), innerRequest);
+                // The controller may ask a remote API, so it runs on the pool too. The probe's timeout
+                // starts after it, otherwise a slow answer about a cold builder would count as unreachable.
+                if (instanceService != null && instanceService.isInstanceControlled(instanceId)) {
+                    reportResults.put(entry.getKey(), CompletableFuture
+                            .supplyAsync(() -> statusWithoutProbe(instanceId), healthCheckPool)
+                            .thenCompose(known -> known.map(CompletableFuture::completedFuture).orElseGet(probe)));
+                } else {
+                    reportResults.put(entry.getKey(), probe.get());
+                }
             }
             for (Map.Entry<String, CompletableFuture<Boolean>> status : reportResults.entrySet()) {
                 String platform = getPlatform(status.getKey());
@@ -159,6 +154,16 @@ public class HealthReporterService {
         } else {
             return JSONObject.toJSONString(Collections.singletonMap("status", OperationalStatus.Operational.toString()));
         }
+    }
+
+    // if instance is currently suspended, suspending or starting - it's 'operational'; empty if it's running and has to be probed
+    private Optional<Boolean> statusWithoutProbe(String instanceId) {
+        if (instanceService.isInstanceSuspended(instanceId)
+            || instanceService.isInstanceSuspending(instanceId)
+            || instanceService.isInstanceStarting(instanceId)) {
+            return Optional.of(Boolean.TRUE);
+        }
+        return instanceService.isInstanceRunning(instanceId) ? Optional.empty() : Optional.of(Boolean.FALSE);
     }
 
     private String getPlatform(String hostId) {

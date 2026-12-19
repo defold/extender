@@ -23,9 +23,9 @@ public sealed interface TouchApiResponse {
         UNAUTHORIZED,
         /** 404: the operator has no such builder — a configuration mismatch, retrying won't help. */
         UNKNOWN_BUILDER,
-        /** Other 4xx, unexpected status or body: a bug on one side, retrying won't help. */
+        /** Other 4xx, unexpected 2xx/3xx or body: a bug on one side, retrying won't help. */
         REJECTED,
-        /** 429/500/503 (not_leader, store_timeout): the operator is there but can't answer now. */
+        /** 429 or any 5xx (not_leader, store_timeout): the operator is there but can't answer now. */
         RETRYABLE,
         /** No HTTP response (refused, timeout, DNS). */
         UNREACHABLE;

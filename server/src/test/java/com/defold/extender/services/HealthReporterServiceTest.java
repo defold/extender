@@ -4,6 +4,7 @@ import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -13,8 +14,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.io.FileUtils;
 import org.json.simple.JSONObject;
@@ -271,5 +275,44 @@ public class HealthReporterServiceTest {
         assertEquals(JSONObject.toJSONString(Map.of("linux", "Operational")), result);
         verify(controller).isInstanceControlled("linux-latest");
         verifyNoMoreInteractions(controller);
+    }
+
+    // A controller may ask a remote API: one slow answer per instance must not add up over all of them.
+    @Test
+    public void testControllerIsAskedAboutInstancesInParallel() throws Exception {
+        int count = 5;
+        CountDownLatch allAsked = new CountDownLatch(count);
+        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        when(controller.isInstanceControlled(anyString())).thenReturn(true);
+        when(controller.isInstanceSuspended(anyString())).thenAnswer(invocation -> {
+            allAsked.countDown();
+            return allAsked.await(10, TimeUnit.SECONDS);
+        });
+        Map<String, RemoteInstanceConfig> conf = new HashMap<>();
+        Map<String, String> expected = new HashMap<>();
+        for (int i = 0; i < count; i++) {
+            conf.put("p" + i + "-latest", new RemoteInstanceConfig(NO_LISTENER_URL, "b" + i, false));
+            expected.put("p" + i, "Operational");
+        }
+
+        assertEquals(expected, new JSONParser().parse(serviceWith(controller).collectHealthReport(true, conf)));
+    }
+
+    // The connection timeout bounds the probe, not the controller's answer.
+    @Test
+    public void testSlowControllerAnswerIsNotCutOffByTheProbeTimeout() {
+        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        when(controller.isInstanceControlled("linux-latest")).thenReturn(true);
+        when(controller.isInstanceSuspended("linux-latest")).thenAnswer(invocation -> {
+            Thread.sleep(500);
+            return true;
+        });
+        HealthReporterService controlled = serviceWith(controller);
+        controlled.connectionTimeout = 100;
+
+        String result = controlled.collectHealthReport(true, Map.of(
+            "linux-latest", new RemoteInstanceConfig(NO_LISTENER_URL, "linux-latest", false)));
+
+        assertEquals(JSONObject.toJSONString(Map.of("linux", "Operational")), result);
     }
 }
