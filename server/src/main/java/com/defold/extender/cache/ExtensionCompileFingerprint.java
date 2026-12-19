@@ -43,7 +43,7 @@ public final class ExtensionCompileFingerprint {
             "-fno-unwind-tables", "-fno-threadsafe-statics", "-fno-unused-command-line-argument", "-fpermissive",
             "-fvisibility=hidden", "-fvisibility-inlines-hidden", "-fdebug-compilation-dir=.", "-pipe", "-pthread",
             "-Wa,--noexecstack", "-nostdinc++", "-Wno-error", "-ansi", "--ansi", "-msimd128",
-            "-ffp-contract=off", "-fno-fast-math");
+            "-ffp-contract=off", "-fno-fast-math", "-mno-nontrapping-fptoint");
     private static final List<String> COMPILER_ENVIRONMENT = List.of("PATH", "LANG", "LC_ALL", "LC_CTYPE",
             "SOURCE_DATE_EPOCH", "CC", "CXX", "SDKROOT", "SYSROOT");
     private static final List<String> UNSUPPORTED_ENVIRONMENT = List.of("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH",

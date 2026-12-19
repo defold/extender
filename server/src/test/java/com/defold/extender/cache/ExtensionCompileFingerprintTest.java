@@ -242,6 +242,8 @@ public class ExtensionCompileFingerprintTest {
             "-s DISABLE_EXCEPTION_CATCHING=1 -pthread").family());
         assertNotEquals(original.family(), webKeys(webFingerprint(job, "wasm-web", Map.of()), job,
             "-s DISABLE_EXCEPTION_CATCHING=1 -ffp-contract=off -fno-fast-math").family());
+        assertNotEquals(original.family(), webKeys(webFingerprint(job, "wasm-web", Map.of()), job,
+            "-s DISABLE_EXCEPTION_CATCHING=1 -mno-nontrapping-fptoint").family());
         assertNotEquals(original.family(), webKeys(webFingerprint(job, "wasm-web", Map.of("EMSCRIPTEN_BIN", "/another-toolchain")), job,
             "-s DISABLE_EXCEPTION_CATCHING=1").family());
     }
