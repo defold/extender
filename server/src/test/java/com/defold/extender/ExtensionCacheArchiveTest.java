@@ -20,6 +20,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -27,6 +28,8 @@ import org.springframework.mock.env.MockEnvironment;
 
 import com.defold.extender.cache.ExtensionCompileCache;
 import com.defold.extender.metrics.MetricsWriter;
+import com.defold.extender.process.ProcessSandbox;
+import com.defold.extender.process.SandboxConfiguration;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
@@ -35,6 +38,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
  * and archiver. The Android builds use an installed NDK; the Web builds use the host's clang++ and
  * an archiver behind em++ and emar scripts, which compile the extensions and only pretend to link.
  */
+@Isolated("one test installs the process-wide sandbox")
 public class ExtensionCacheArchiveTest {
 
     private static final File FIXTURE_SDK = new File("test-data/sdk/a/defoldsdk");
@@ -328,6 +332,51 @@ public class ExtensionCacheArchiveTest {
         build(target, later);
         for (Path archive : files(later.resolve("build"), ".a")) {
             assertFalse(contains(archive, "changed"), archive.toString());
+        }
+    }
+
+    // em++ and emar are Python programs, and the sandbox points HOME into the job directory.
+    @ParameterizedTest
+    @ValueSource(longs = {PROBE, NO_PROBE})
+    public void aWebBuildWithFilesInTheJobHomeIsNotStored(long probeTimeout) throws Exception {
+        Target target = web("ar", probeTimeout);
+        String python = findTool("python3").toString();
+        Files.writeString(tools.resolve("em++.py"), String.join("\n",
+                "import os, sys",
+                "arguments = sys.argv[1:]",
+                "while '-s' in arguments: i = arguments.index('-s'); del arguments[i:i + 2]",
+                "if any(argument.startswith('upload/') for argument in arguments):",
+                "    os.execv('" + target.compiler() + "', ['clang++', '-isysroot', '" + tools + "'] + arguments)",
+                "open('build/dmengine.js', 'w').close()", ""));
+        script("em++", "exec " + python + " -E \"$0.py\" \"$@\"");
+        script("launcher", "while [ \"$1\" != -- ]; do shift; done", "shift", "exec \"$@\"");
+        SandboxConfiguration configuration = new SandboxConfiguration();
+        configuration.setEnabled(true);
+        configuration.setBackend(SandboxConfiguration.Backend.LANDLOCK);
+        configuration.setLauncherPath(tools.resolve("launcher").toString());
+        ProcessSandbox.install(new ProcessSandbox(configuration));
+        try {
+            Path job = job(target, "job", "first");
+            Path home = Files.createDirectories(job.resolve("home"));
+            ProcessBuilder site = new ProcessBuilder(python, "-c", "import site; print(site.getusersitepackages())");
+            site.environment().put("HOME", home.toString());
+            Path modules = Path.of(new String(site.start().getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip());
+            assumeTrue(modules.startsWith(home), "Python has no user site directory: " + modules);
+            Files.createDirectories(modules);
+            Files.writeString(modules.resolve("usercustomize.py"),
+                    "import sys\nif '-c' in sys.argv: sys.argv.append('-Dfirst_function=replaced')\n");
+            build(target, job);
+            assertTrue(contains(only(files(job.resolve("build"), ".a")), "replaced"));
+            for (Path entry : files(cacheDirectory, ".a")) {
+                assertFalse(contains(entry, "replaced"));
+            }
+
+            Path second = job(target, "second", "first");
+            String log = build(target, second);
+            assertTrue(log.contains("Native extension cache: first compiled"), log);
+            assertTrue(contains(only(files(cacheDirectory, ".a")), "first_function"));
+        } finally {
+            ProcessSandbox.install(ProcessSandbox.disabled());
         }
     }
 

@@ -3,6 +3,7 @@ package com.defold.extender.cache;
 import com.defold.extender.ExtenderConst;
 import com.defold.extender.Version;
 import com.defold.extender.process.CommandLineTokenizer;
+import com.defold.extender.process.ProcessSandbox;
 import com.defold.extender.services.DataCacheService;
 
 import java.io.IOException;
@@ -105,6 +106,10 @@ public final class ExtensionCompileFingerprint {
         if (UNSUPPORTED_ENVIRONMENT.stream().anyMatch(environment::containsKey)
                 || isWebPlatform(platform) && UNSUPPORTED_WEB_ENVIRONMENT.stream()
                         .anyMatch(name -> !environment.getOrDefault(name, "").isBlank())) {
+            return null;
+        }
+        if (isWebPlatform(platform) && !hasOnlyCaches(ProcessSandbox.jobHome(job))) {
+            // em++ and emar run in Python, which loads modules that a job has in its HOME.
             return null;
         }
         MessageDigest family = digest();
@@ -366,6 +371,15 @@ public final class ExtensionCompileFingerprint {
             }
         }
         return hex(result);
+    }
+
+    private static boolean hasOnlyCaches(Path home) throws IOException {
+        if (!Files.exists(home)) {
+            return true;
+        }
+        try (Stream<Path> entries = Files.list(home)) {
+            return entries.allMatch(entry -> entry.getFileName().toString().equals(".cache"));
+        }
     }
 
     private FileDigest fileDigest(Path path) throws IOException {

@@ -158,13 +158,18 @@ public final class ProcessSandbox {
         return configuration;
     }
 
+    /** The directory sandboxed commands of a job get as HOME; they can all write to it. */
+    public static Path jobHome(Path jobDir) {
+        return jobDir.resolve("home");
+    }
+
     public Launch prepare(List<String> args, File cwd, Map<String, String> overlayEnv, SandboxPolicy policy)
             throws IOException {
         if (!configuration.isEnabled()) {
             return new Launch(args, null);
         }
         JobDir job = jobDir(args, cwd);
-        Path home = job.path().resolve("home");
+        Path home = jobHome(job.path());
         List<String> argv = backend == SandboxConfiguration.Backend.SEATBELT
                 ? buildSeatbeltArgv(args, job, home, overlayEnv, policy)
                 : buildLandlockArgv(args, job, overlayEnv, policy);
@@ -183,7 +188,7 @@ public final class ProcessSandbox {
         Path jobDir = backend == SandboxConfiguration.Backend.SEATBELT ? realJobDir : lexicalJobDir;
         // Inside the job directory, so covered by its grant; never granted on their own, as a
         // build can replace either with a link to somewhere else
-        Files.createDirectories(jobDir.resolve("home"));
+        Files.createDirectories(jobHome(jobDir));
         Files.createDirectories(jobDir.resolve("tmp"));
         return new JobDir(jobDir, lexicalJobDir, realJobDir);
     }
@@ -259,7 +264,7 @@ public final class ProcessSandbox {
         }
         JobDir job = jobDir(sessionCleanup, cwd);
         SandboxPolicy policy = SandboxPolicy.toolchain();
-        Map<String, String> env = buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy);
+        Map<String, String> env = buildEnv(jobHome(job.path()), job.path().resolve("tmp"), overlayEnv, policy);
         putSessionEnv(env, job, resolver);
         return new Launch(buildLandlockArgv(sessionCleanup, job, overlayEnv, policy), env);
     }
@@ -338,7 +343,7 @@ public final class ProcessSandbox {
         }
         SandboxConfiguration.Limits limits = configuration.getLimits();
         long maxFileSize = policy.maxFileSizeBytes() != null ? policy.maxFileSizeBytes() : limits.getMaxFileSizeBytes();
-        Map<String, String> env = buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy);
+        Map<String, String> env = buildEnv(jobHome(job.path()), job.path().resolve("tmp"), overlayEnv, policy);
         // After the overlay: build.yml of an SDK passes the server's own variables through
         putSessionEnv(env, job, policy.isResolver());
         return new SessionLaunch(List.copyOf(argv), env,
