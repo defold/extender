@@ -6,8 +6,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.NoSuchFileException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
@@ -43,18 +41,15 @@ public class GradleServiceTest {
         verify(delegate, times(1)).getCacheSize();
     }
 
-    // Verifies that a failed measurement, e.g. files deleted during the walk, keeps the last known size.
+    // Verifies that a failed measurement keeps the last known size.
     @Test
     public void testFailedUpdateKeepsPreviousSize() throws Exception {
         when(delegate.getCacheSize())
                 .thenReturn(42L)
-                .thenThrow(new UncheckedIOException(new NoSuchFileException("deleted")))
                 .thenThrow(new IOException("failed"))
                 .thenReturn(43L);
 
         service.updateCacheSize();
-        service.updateCacheSize();
-        assertEquals(42, gauge.value());
         service.updateCacheSize();
         assertEquals(42, gauge.value());
         service.updateCacheSize();

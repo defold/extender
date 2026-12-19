@@ -2,7 +2,6 @@ package com.defold.extender.services;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
 
@@ -49,8 +48,7 @@ public class GradleService {
     public void updateCacheSize() {
         try {
             cacheSize = gradleService.getCacheSize();
-        } catch (IOException | UncheckedIOException exc) {
-            // a running build can delete files during the walk
+        } catch (IOException exc) {
             LOGGER.warn("Failed to measure the Gradle cache size, keeping the previous value", exc);
         }
     }
