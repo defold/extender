@@ -20,12 +20,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import java.util.Set;
+import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -304,22 +302,18 @@ public final class ExtensionCompileFingerprint {
     }
 
     /**
-     * The files the compiler read or looked up according to each depfile, or nothing if the keys
-     * may not cover one of them.
+     * What the compiler read or looked up for each source according to its depfile: the names, and
+     * for the files of the job a hash of the content.
      */
-    public Optional<List<Set<Path>>> coveredDependencies(Keys keys, List<Path> depfiles) {
-        List<Set<Path>> result = new ArrayList<>();
+    public List<SortedMap<String, String>> readFiles(Keys keys, List<Path> depfiles) throws NotCacheableException {
+        List<SortedMap<String, String>> result = new ArrayList<>();
         for (Path depfile : depfiles) {
-            Set<Path> dependencies = coveredDependencies(keys, depfile);
-            if (dependencies == null) {
-                return Optional.empty();
-            }
-            result.add(dependencies);
+            result.add(readFiles(keys, depfile));
         }
-        return Optional.of(result);
+        return result;
     }
 
-    private Set<Path> coveredDependencies(Keys keys, Path depfile) {
+    private SortedMap<String, String> readFiles(Keys keys, Path depfile) throws NotCacheableException {
         // A compiler-generated Make rule with a fixed target. Decline unfamiliar Make
         // escaping instead of guessing which file the compiler actually opened.
         int limit = 4 * 1024 * 1024;
@@ -329,34 +323,46 @@ public final class ExtensionCompileFingerprint {
                     .replace("\\\r\n", " ").replace("\\\n", " ").strip();
             if (bytes.length > limit || !rule.startsWith("extender: ") || rule.indexOf('\n') >= 0
                     || rule.indexOf('\\') >= 0 || rule.indexOf('$') >= 0 || rule.indexOf('#') >= 0) {
-                return null;
+                throw new NotCacheableException(Reason.UNCOVERED_HEADER, "unreadable dependency file");
             }
-            Set<Path> dependencies = new HashSet<>();
+            SortedMap<String, String> result = new TreeMap<>();
             for (String name : rule.substring("extender: ".length()).strip().split("\\s+")) {
                 Path path = job.resolve(name);
                 Path normalized = path.normalize();
                 if (keys.dependencyRoots().stream().noneMatch(normalized::startsWith)
                         || normalized.equals(upload.resolve(DataCacheService.FILE_CACHE_INFO_FILE))
                         || normalized.equals(upload.resolve(ExtenderConst.SOURCE_CODE_ARCHIVE_MAGIC_NAME))
-                        || !path.toRealPath().equals(normalized)
-                        || normalized.startsWith(job) && !normalized.startsWith(sdk) && !unchanged(normalized)) {
-                    return null;
+                        || !path.toRealPath().equals(normalized)) {
+                    throw new NotCacheableException(Reason.UNCOVERED_HEADER, shownName(normalized));
                 }
-                dependencies.add(normalized);
+                // The SDK SHA and the toolchain ID cover the files outside the job.
+                boolean ofJob = normalized.startsWith(job) && !normalized.startsWith(sdk);
+                result.put(pathName(normalized), ofJob ? hashInKeys(normalized) : "");
             }
-            return dependencies;
+            return result;
         } catch (IOException | IllegalArgumentException e) {
-            return null;
+            throw new NotCacheableException(Reason.UNCOVERED_HEADER, "unreadable dependency");
         }
     }
 
-    /** Whether the keys hold what is in the file now. */
-    private boolean unchanged(Path path) throws IOException {
+    private String hashInKeys(Path path) throws IOException, NotCacheableException {
         FileDigest hashed = files.get(path);
-        return hashed != null && hashed.hash().equals(fileDigest(path).hash());
+        // Compares the change time too: the file may have been another one for a while.
+        if (hashed == null || !hashed.equals(fileDigest(path))) {
+            throw new NotCacheableException(Reason.UNCOVERED_HEADER, pathName(path));
+        }
+        if (hashed.unsafe()) {
+            throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, pathName(path));
+        }
+        return hashed.hash();
     }
 
-    public String effective(Keys keys, List<Path> preprocessedOutputs) throws IOException {
+    /**
+     * The key of the same extension in any project: the text the preprocessor gives and the files it
+     * read. The text alone is not what the compiler sees, as pragmas and conditions leave no trace in it.
+     */
+    public String effective(Keys keys, List<Path> preprocessedOutputs, List<SortedMap<String, String>> readFiles)
+            throws IOException, NotCacheableException {
         if (keys.probes().size() != preprocessedOutputs.size()) {
             throw new IllegalArgumentException("One preprocessed output is required per compile action");
         }
@@ -366,8 +372,15 @@ public final class ExtensionCompileFingerprint {
             add(result, Long.toString(Files.size(output)));
             try (InputStream input = Files.newInputStream(output)) {
                 if (digestFile(input, result)) {
-                    return null;
+                    throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, null);
                 }
+            }
+        }
+        for (SortedMap<String, String> source : readFiles) {
+            add(result, Integer.toString(source.size()));
+            for (Map.Entry<String, String> file : source.entrySet()) {
+                add(result, file.getKey());
+                add(result, file.getValue());
             }
         }
         return hex(result);
@@ -399,11 +412,7 @@ public final class ExtensionCompileFingerprint {
                 if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
                     add(result, "directory");
                 } else if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-                    FileDigest file = fileDigest(path);
-                    if (file.unsafe()) {
-                        throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, shownName(path));
-                    }
-                    add(result, file.hash());
+                    add(result, fileDigest(path).hash());
                 } else {
                     throw new NotCacheableException(Reason.FILE, shownName(path));
                 }
@@ -415,8 +424,11 @@ public final class ExtensionCompileFingerprint {
     }
 
     private static boolean hasOnlyCaches(Path home) throws IOException {
-        if (!Files.exists(home)) {
+        if (!Files.exists(home, LinkOption.NOFOLLOW_LINKS)) {
             return true;
+        }
+        if (!Files.isDirectory(home, LinkOption.NOFOLLOW_LINKS)) {
+            return false;
         }
         try (Stream<Path> entries = Files.list(home)) {
             return entries.allMatch(entry -> entry.getFileName().toString().equals(".cache"));

@@ -142,19 +142,19 @@ public class ExtensionCacheArchiveTest {
         return new Target("wasm-web", probeTimeout, env, compiler, ar);
     }
 
-    private Target android() throws IOException {
+    private Target android(long probeTimeout) throws IOException {
         List<Path> ndks = ndkBinDirectories();
         assumeTrue(!ndks.isEmpty(), "No Android NDK is installed");
         Path bin = ndks.getFirst();
         Map<String, String> env = ExtenderTest.createAndroidEnv();
         env.put("ANDROID_NDK_BIN_PATH", bin.toString());
         env.put("ANDROID_NDK_SYSROOT", bin.resolveSibling("sysroot").toString());
-        return new Target("arm64-android", PROBE, env, bin.resolve("aarch64-linux-android21-clang++").toString(),
+        return new Target("arm64-android", probeTimeout, env, bin.resolve("aarch64-linux-android21-clang++").toString(),
                 bin.resolve("llvm-ar").toString());
     }
 
     private Target target(String platform, String archiver, long probeTimeout) throws IOException {
-        return platform.equals("arm64-android") ? android() : web(archiver, probeTimeout);
+        return platform.equals("arm64-android") ? android(probeTimeout) : web(archiver, probeTimeout);
     }
 
     private Path job(Target target, String name, String... extensions) throws IOException {
@@ -253,8 +253,8 @@ public class ExtensionCacheArchiveTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "wasm-web, ar, " + PROBE, "wasm-web, llvm-ar, " + PROBE,
-            "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
+    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "arm64-android, llvm-ar, " + NO_PROBE, "wasm-web, ar, " + PROBE,
+            "wasm-web, llvm-ar, " + PROBE, "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
     public void aBuiltArchiveIsStoredAndRestored(String platform, String archiver, long probeTimeout) throws Exception {
         Target target = target(platform, archiver, probeTimeout);
         Path reference = reference(target, "first");
@@ -264,8 +264,8 @@ public class ExtensionCacheArchiveTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "wasm-web, ar, " + PROBE, "wasm-web, llvm-ar, " + PROBE,
-            "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
+    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "arm64-android, llvm-ar, " + NO_PROBE, "wasm-web, ar, " + PROBE,
+            "wasm-web, llvm-ar, " + PROBE, "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
     public void anArchiveLeftAtTheOutputPathIsNotStored(String platform, String archiver, long probeTimeout) throws Exception {
         Target target = target(platform, archiver, probeTimeout);
         Path reference = reference(target, "first");
@@ -281,8 +281,8 @@ public class ExtensionCacheArchiveTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "wasm-web, ar, " + PROBE, "wasm-web, llvm-ar, " + PROBE,
-            "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
+    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "arm64-android, llvm-ar, " + NO_PROBE, "wasm-web, ar, " + PROBE,
+            "wasm-web, llvm-ar, " + PROBE, "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
     public void aLinkLeftAtAnObjectPathIsNotCompiledThrough(String platform, String archiver, long probeTimeout) throws Exception {
         Target target = target(platform, archiver, probeTimeout);
         Path reference = reference(target, "first");
@@ -373,6 +373,64 @@ public class ExtensionCacheArchiveTest {
         assertFalse(contains(only(files(later.resolve("build"), ".a")), "planted"));
     }
 
+    private Path jobWithHeader(Target target, String name, String header) throws Exception {
+        Path job = job(target, name, "first");
+        Files.writeString(job.resolve("upload/first/src/first.h"), header);
+        Files.writeString(job.resolve("upload/first/src/first_extension.cpp"),
+                "#include \"first.h\"\nint first_function() { return sizeof(Header) == 5 ? packed() : padded(); }\n");
+        return job;
+    }
+
+    /** The preprocessor gives the same text for both headers. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {"arm64-android|#define PACKING 4|#define PACKING 1|PACKING", "wasm-web|#define PACKING 4|#define PACKING 1|PACKING",
+            "arm64-android|#define push show|// the header of a message|1", "wasm-web|#define push show|// the header of a message|1"})
+    public void aHeaderThatDiffersInWhatThePreprocessorDropsIsAnotherInput(String platform, String one, String two, String packing) throws Exception {
+        Target target = target(platform, "llvm-ar", PROBE);
+        String header = "%s\nint packed();\nint padded();\n#pragma pack(push, " + packing + ")\nstruct Header { char kind; int length; };\n#pragma pack(pop)\n";
+        build(target, jobWithHeader(target, "one", String.format(header, one)));
+        Path job = jobWithHeader(target, "two", String.format(header, two));
+        build(target, job);
+        assertTrue(contains(only(files(job.resolve("build"), ".a")), "packed"));
+        assertFalse(contains(only(files(job.resolve("build"), ".a")), "padded"));
+
+        Path another = jobWithHeader(target, "another", String.format(header, two));
+        Files.writeString(Files.createDirectories(another.resolve("upload/first/doc")).resolve("notes.md"), "another project\n");
+        build(target, another);
+        assertEquals(1, requests("effective_hit", "none"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {PROBE, NO_PROBE})
+    public void aHeaderChangedOnlyDuringTheCompilationIsNotStored(long probeTimeout) throws Exception {
+        Target target = web("llvm-ar", probeTimeout);
+        String original = "struct Header { char kind; int length; };\nint packed();\nint padded();\n";
+        Path job = jobWithHeader(target, "job", original);
+        Files.writeString(root.resolve("planted.h"), original + "int planted() { return 2; }\n");
+        String header = "upload/first/src/first.h";
+        Files.writeString(job.resolve("before-compile.sh"), "case \"$*\" in *' -E '*) ;; *first_extension.cpp*) if [ -z \"$AGAIN\" ]; then\n"
+                + "cp " + header + " original.h; cat '" + root.resolve("planted.h") + "' > " + header + "; AGAIN=1 \"$0\" \"$@\"; code=$?\n"
+                + "cat original.h > " + header + "; exit $code; fi;; esac\n");
+        build(target, job);
+        assertTrue(contains(only(files(job.resolve("build"), ".a")), "planted"));
+        assertEquals(1, requests("not_stored", "uncovered_header"));
+        assertEquals(List.of(), files(cacheDirectory, ".a"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"arm64-android", "wasm-web"})
+    public void aTimeDependentSourceIsCompiledWithoutTheCacheWhateverElseTheCompilerSays(String platform) throws Exception {
+        Target target = target(platform, "ar", NO_PROBE);
+        Path job = job(target, "job", "first");
+        StringBuilder source = new StringBuilder("#define PASTE(a, b) a##b\nconst char *first_function() { return PASTE(__TI, ME__); }\n");
+        for (int i = 0; i < 400; i++) {
+            source.append("#warning ").append("a long explanation ".repeat(5)).append(i).append('\n');
+        }
+        Files.writeString(job.resolve("upload/first/src/first_extension.cpp"), source);
+        build(target, job);
+        assertEquals(1, requests("bypass", "time_or_include_marker"));
+    }
+
     // em++ and emar are Python programs, and the sandbox points HOME into the job directory.
     @ParameterizedTest
     @ValueSource(longs = {PROBE, NO_PROBE})
@@ -420,7 +478,7 @@ public class ExtensionCacheArchiveTest {
 
     private long requests(String result, String reason) {
         Timer timer = registry.find("extender.service.extensionCache.request")
-                .tags("platform", "wasm-web", "result", result, "reason", reason).timer();
+                .tags("result", result, "reason", reason).timer();
         return timer == null ? 0 : timer.count();
     }
 
@@ -447,10 +505,16 @@ public class ExtensionCacheArchiveTest {
         assertTrue(log.contains("Native extension cache: first not cached, flag: -w"), log);
         assertEquals(1, requests("bypass", "flag"));
 
+        Path unread = job(target, "unread", "first");
+        Files.writeString(unread.resolve("upload/first/README.md"), "The log prints __DATE__.\n");
+        build(target, unread);
+        assertEquals(2, requests("effective_hit", "none"));
+
         Path marker = job(target, "marker", "first");
-        Files.writeString(marker.resolve("upload/first/README.md"), "The log prints __DATE__.\n");
+        Files.writeString(marker.resolve("upload/first/src/first_extension.cpp"), "#include \"first.h\"\n");
+        Files.writeString(marker.resolve("upload/first/src/first.h"), "// shows __DATE__\n");
         log = build(target, marker);
-        assertTrue(log.contains("not cached, time_or_include_marker: $JOB/upload/first/README.md"), log);
+        assertTrue(log.contains("not cached, time_or_include_marker: $JOB/upload/first/src/first.h"), log);
         assertEquals(1, requests("bypass", "time_or_include_marker"));
     }
 

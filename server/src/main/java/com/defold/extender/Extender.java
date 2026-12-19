@@ -37,6 +37,7 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.SortedMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -1456,27 +1457,33 @@ class Extender {
             return Optional.empty();
         }
 
-        ExtensionProbe probe = preprocessExtension(keys);
-        String effectiveKey = probe.key();
-        boolean directOnly = probe.failure() == Reason.PROBE_TIMEOUT && ExtensionCompileFingerprint.isWebPlatform(buildState.fullPlatform);
-        if (effectiveKey == null && !directOnly) {
-            return bypassExtensionCache(extensionName, probe.failure(), null, start);
+        // Empty when the preprocessor ran out of time. The compilation can still seed a hit for exactly
+        // the same inputs then.
+        Optional<ExtensionProbe> probe;
+        try {
+            probe = preprocessExtension(keys);
+        } catch (NotCacheableException e) {
+            return bypassExtensionCache(extensionName, e.reason(), e.getMessage(), start);
         }
 
-        // Large Web extensions can exceed the probe budget. Their normal compile can still
-        // seed an exact-input hit if the compiler confirms all dependencies are covered.
         try {
-            ExtensionCompileCache.Result result = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(), effectiveKey,
-                    archive.toPath(), () -> compileWithDependencyCheck(extensionName, commands, plan.objects(), keys,
-                            probe.dependencies(), archive, archiveContext));
+            ExtensionCompileCache.Result result = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(),
+                    probe.map(ExtensionProbe::key).orElse(null), archive.toPath(),
+                    () -> compileWithDependencyCheck(extensionName, commands, plan.objects(), keys, probe, archive, archiveContext));
             reportCachedExtension(extensionName, commands.size(), result, start);
             return Optional.empty();
         } catch (IOException e) {
-            if (directOnly && e.getMessage() != null && e.getMessage().contains("[-Werror,-Wdate-time]")) {
+            if (probe.isEmpty() && mayBeTimeDependent(e)) {
                 return bypassExtensionCache(extensionName, Reason.TIME_OR_INCLUDE_MARKER, "time-dependent source", start);
             }
             throw e;
         }
+    }
+
+    // Whether -Werror=date-time may have failed the compilation, also when the compiler said so in output that was cut.
+    private static boolean mayBeTimeDependent(IOException e) {
+        return !(e instanceof CommandTimeoutException) && e.getMessage() != null
+                && (e.getMessage().contains("[-Werror,-Wdate-time]") || e.getMessage().contains(ProcessExecutor.OUTPUT_TRUNCATED));
     }
 
     private void reportCachedExtension(String extensionName, int sourceCount, ExtensionCompileCache.Result result, long start) {
@@ -1518,9 +1525,8 @@ class Extender {
         return ExtensionCompileCache.holdsExactly(archive.toPath(), objects) ? null : Reason.UNEXPECTED_MEMBERS;
     }
 
-    // probed is what the preprocessor read for the effective key, or null without one.
     private Reason compileWithDependencyCheck(String extensionName, List<String> commands, List<String> objects,
-            ExtensionCompileFingerprint.Keys keys, List<Set<Path>> probed, File archive, Map<String, Object> archiveContext)
+            ExtensionCompileFingerprint.Keys keys, Optional<ExtensionProbe> probe, File archive, Map<String, Object> archiveContext)
             throws IOException, InterruptedException, ExtenderException {
         List<Path> dependencies = new ArrayList<>();
         try {
@@ -1528,17 +1534,19 @@ class Extender {
             for (String command : commands) {
                 Path depfile = Files.createTempFile(buildState.buildDir.toPath(), "extension-deps-", ".d");
                 dependencies.add(depfile);
-                checkedCommands.add(command + (probed == null ? " -Werror=date-time" : "") + " -MD -MT extender -MF "
+                checkedCommands.add(command + (probe.isEmpty() ? " -Werror=date-time" : "") + " -MD -MT extender -MF "
                         + CommandLineTokenizer.escapeWhitespace(depfile.toAbsolutePath().toString()));
             }
             Reason reason = compileAndArchive(extensionName, checkedCommands, objects, archive, archiveContext);
             if (reason != null) {
                 return reason;
             }
-            // A header can give the compiler another text than the preprocessor, for example once an object
-            // of this extension exists. The effective key stands for the text of the preprocessor only.
-            return extensionCompileFingerprint.coveredDependencies(keys, dependencies)
-                    .filter(compiled -> probed == null || probed.equals(compiled)).isPresent() ? null : Reason.UNCOVERED_HEADER;
+            // The effective key stands for the files the preprocessor read, and some may have come or gone since,
+            // such as an object of this extension.
+            List<SortedMap<String, String>> compiled = extensionCompileFingerprint.readFiles(keys, dependencies);
+            return probe.isEmpty() || probe.get().files().equals(compiled) ? null : Reason.UNCOVERED_HEADER;
+        } catch (NotCacheableException e) {
+            return e.reason();
         } finally {
             dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
         }
@@ -1551,19 +1559,14 @@ class Extender {
         processExecutor.putLog(message + "\n");
     }
 
-    private record ExtensionProbe(String key, List<Set<Path>> dependencies, Reason failure) {
-        private static ExtensionProbe failed(Reason reason) {
-            return new ExtensionProbe(null, null, reason);
-        }
-    }
+    private record ExtensionProbe(String key, List<SortedMap<String, String>> files) {}
 
-    private ExtensionProbe preprocessExtension(ExtensionCompileFingerprint.Keys keys) throws InterruptedException {
+    /** Returns nothing when the preprocessor takes longer than the cache allows. */
+    private Optional<ExtensionProbe> preprocessExtension(ExtensionCompileFingerprint.Keys keys)
+            throws InterruptedException, NotCacheableException {
         long timeout = extensionCompileCache.probeTimeoutMillis();
         if (timeout <= 0) {
-            return ExtensionProbe.failed(Reason.PROBE_TIMEOUT);
-        }
-        if (keys.probes().isEmpty()) {
-            return ExtensionProbe.failed(Reason.PROBE_FAILED);
+            return Optional.empty();
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         List<Path> outputs = new ArrayList<>();
@@ -1601,21 +1604,21 @@ class Extender {
                 }
             }
             if (System.nanoTime() >= deadline) {
-                return ExtensionProbe.failed(Reason.PROBE_TIMEOUT);
+                return Optional.empty();
             }
-            Optional<List<Set<Path>>> probed = extensionCompileFingerprint.coveredDependencies(keys, dependencies);
-            if (probed.isEmpty()) {
-                return ExtensionProbe.failed(Reason.UNCOVERED_HEADER);
-            }
-            return new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs), probed.get(), Reason.TIME_OR_INCLUDE_MARKER);
+            List<SortedMap<String, String>> files = extensionCompileFingerprint.readFiles(keys, dependencies);
+            return Optional.of(new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs, files), files));
         } catch (ExecutionException e) {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
             Throwable cause = e.getCause();
-            return ExtensionProbe.failed(cause instanceof CommandTimeoutException || cause instanceof TimeoutException
-                    ? Reason.PROBE_TIMEOUT : Reason.PROBE_FAILED);
+            if (cause instanceof CommandTimeoutException || cause instanceof TimeoutException) {
+                return Optional.empty();
+            }
+            throw new NotCacheableException(cause instanceof IOException failure && mayBeTimeDependent(failure)
+                    ? Reason.TIME_OR_INCLUDE_MARKER : Reason.PROBE_FAILED, null);
         } catch (IOException e) {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
-            return ExtensionProbe.failed(Reason.IO_ERROR);
+            throw new NotCacheableException(Reason.IO_ERROR, null);
         } finally {
             dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
             for (Path output : outputs) {

@@ -76,11 +76,11 @@ public class ExtensionCompileFingerprintTest {
             "# 1 \"upload/A/src/main.cpp\"\nint a() { return 1; }\n");
         Path secondPreprocessed = Files.writeString(second.resolve("build/main.ii"),
             "# 1 \"upload/A/src/main.cpp\"\nint a() { return 1; }\n");
-        assertEquals(firstFingerprint.effective(firstKeys, List.of(firstPreprocessed)),
-            secondFingerprint.effective(secondKeys, List.of(secondPreprocessed)));
+        assertEquals(firstFingerprint.effective(firstKeys, List.of(firstPreprocessed), List.of()),
+            secondFingerprint.effective(secondKeys, List.of(secondPreprocessed), List.of()));
         Files.writeString(secondPreprocessed, "int a() { return 2; }\n");
-        assertNotEquals(firstFingerprint.effective(firstKeys, List.of(firstPreprocessed)),
-            secondFingerprint.effective(secondKeys, List.of(secondPreprocessed)));
+        assertNotEquals(firstFingerprint.effective(firstKeys, List.of(firstPreprocessed), List.of()),
+            secondFingerprint.effective(secondKeys, List.of(secondPreprocessed), List.of()));
     }
 
     @Test
@@ -106,15 +106,15 @@ public class ExtensionCompileFingerprintTest {
         Path deps = job.resolve("build/main.d");
         String rule = "extender: upload/A/src/main.cpp \\\n ";
         Files.writeString(deps, rule + "upload/A/include/value.h\n");
-        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isPresent());
+        assertEquals(1, fingerprint.readFiles(keys, List.of(deps)).size());
 
         Path external = Files.writeString(directory.resolve("external.h"), "#define VALUE 1\n");
         Files.writeString(deps, rule + external.toString().replace('\\', '/') + "\n");
-        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+        assertNotCacheable(Reason.UNCOVERED_HEADER, () -> fingerprint.readFiles(keys, List.of(deps)));
         Files.writeString(external, "#define VALUE 2\n");
-        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+        assertNotCacheable(Reason.UNCOVERED_HEADER, () -> fingerprint.readFiles(keys, List.of(deps)));
         Files.writeString(deps, "");
-        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+        assertNotCacheable(Reason.UNCOVERED_HEADER, () -> fingerprint.readFiles(keys, List.of(deps)));
     }
 
     @Test
@@ -123,15 +123,18 @@ public class ExtensionCompileFingerprintTest {
         ExtensionCompileFingerprint fingerprint = fingerprint(job);
         ExtensionCompileFingerprint.Keys keys = keys(fingerprint, job, 0, "-DVALUE=1");
         Path deps = Files.writeString(job.resolve("build/main.d"), "extender: upload/A/src/main.cpp upload/A/include/value.h\n");
-        assertEquals(List.of(Set.of(job.resolve("upload/A/src/main.cpp"), job.resolve("upload/A/include/value.h"))),
-            fingerprint.coveredDependencies(keys, List.of(deps)).orElseThrow());
+        assertEquals(Set.of("$JOB/upload/A/src/main.cpp", "$JOB/upload/A/include/value.h"),
+            fingerprint.readFiles(keys, List.of(deps)).getFirst().keySet());
 
-        Files.writeString(job.resolve("upload/A/include/value.h"), "#define SOMETHING 2\n");
-        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+        Path header = job.resolve("upload/A/include/value.h");
+        String content = Files.readString(header);
+        Files.writeString(header, "#define SOMETHING 2\n");
+        Files.writeString(header, content);
+        assertNotCacheable(Reason.UNCOVERED_HEADER, () -> fingerprint.readFiles(keys, List.of(deps)));
 
         Files.writeString(job.resolve("upload/A/include/new.h"), "\n");
         Files.writeString(deps, "extender: upload/A/src/main.cpp upload/A/include/new.h\n");
-        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+        assertNotCacheable(Reason.UNCOVERED_HEADER, () -> fingerprint.readFiles(keys, List.of(deps)));
     }
 
     @Test
@@ -151,11 +154,11 @@ public class ExtensionCompileFingerprintTest {
     public void filesOfTheNdkAreNotNamed() throws IOException {
         Path job = job("job");
         Path include = Files.createDirectories(directory.resolve("ndk/include"));
-        Files.writeString(include.resolve("internal.h"), "const char *date = __DATE__;\n");
+        Files.createSymbolicLink(include.resolve("internal.h"), include);
         ExtensionCompileFingerprint fingerprint = new ExtensionCompileFingerprint(job, job.resolve("upload"), directory.resolve("sdk"),
             SDK, "ndk-test-v1", Map.of("NDK_PATH", directory.resolve("ndk").toString()), "arm64-android");
         NotCacheableException error = assertThrows(NotCacheableException.class, () -> keys(fingerprint, job, 0, "-I" + include));
-        assertEquals(Reason.TIME_OR_INCLUDE_MARKER, error.reason());
+        assertEquals(Reason.FILE, error.reason());
         assertEquals("outside the job", error.getMessage());
     }
 
@@ -202,9 +205,9 @@ public class ExtensionCompileFingerprintTest {
         ExtensionCompileFingerprint fingerprint = fingerprint(job);
         ExtensionCompileFingerprint.Keys keys = keys(fingerprint, job, 0, "-DVALUE=1");
         Path output = Files.writeString(job.resolve("build/main.ii"), "const char *p = \"C:\\\\literal\";\n");
-        String backslashes = fingerprint.effective(keys, List.of(output));
+        String backslashes = fingerprint.effective(keys, List.of(output), List.of());
         Files.writeString(output, "const char *p = \"C:/literal\";\n");
-        assertNotEquals(backslashes, fingerprint.effective(keys, List.of(output)));
+        assertNotEquals(backslashes, fingerprint.effective(keys, List.of(output), List.of()));
     }
 
     @Test
@@ -269,6 +272,25 @@ public class ExtensionCompileFingerprintTest {
         assertTrue(ExtensionCompileFingerprint.isWebPlatform("wasm-web"));
         assertTrue(ExtensionCompileFingerprint.isWebPlatform("wasm_pthread-web"));
         assertFalse(ExtensionCompileFingerprint.isWebPlatform("arm64-android"));
+    }
+
+    @Test
+    public void aMarkerCountsOnlyInFilesTheCompilerReads() throws IOException, NotCacheableException {
+        Path job = job("job");
+        Files.writeString(job.resolve("upload/A/include/value.h"), "// replaces __DATE__\n");
+        ExtensionCompileFingerprint fingerprint = fingerprint(job);
+        ExtensionCompileFingerprint.Keys keys = keys(fingerprint, job, 0, "-DVALUE=1");
+        Path deps = Files.writeString(job.resolve("build/main.d"), "extender: upload/A/src/main.cpp\n");
+        assertEquals(1, fingerprint.readFiles(keys, List.of(deps)).size());
+        Files.writeString(deps, "extender: upload/A/src/main.cpp upload/A/include/value.h\n");
+        assertNotCacheable(Reason.TIME_OR_INCLUDE_MARKER, () -> fingerprint.readFiles(keys, List.of(deps)));
+    }
+
+    @Test
+    public void aHomeThatIsALinkIsNotRead() throws IOException {
+        Path job = job("web");
+        Files.createSymbolicLink(job.resolve("home"), Files.createDirectories(directory.resolve("another")));
+        assertNotCacheable(Reason.HOME, () -> webKeys(webFingerprint(job, "wasm-web", Map.of()), job, "-s DISABLE_EXCEPTION_CATCHING=1"));
     }
 
     private static void assertNotCacheable(Reason reason, Executable keys) {
