@@ -26,6 +26,7 @@ import org.json.simple.parser.JSONParser;
 import org.json.simple.parser.ParseException;
 
 import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -334,8 +335,14 @@ public class ExtenderClient {
                 checkJobResponse(resultRequest, response, "job_result", jobId, traceId, log);
                 if (jobStatus == 1) {
                     log("Job %s completed successfully. Writing result to %s", jobId, destination);
-                    try(OutputStream os = new FileOutputStream(destination)) {
-                        response.getEntity().writeTo(os);
+                    try(DataOutputStream os = new DataOutputStream(new FileOutputStream(destination))) {
+                        if (response.getEntity() != null) {
+                            response.getEntity().writeTo(os);
+                        }
+                        // a chunked response doesn't tell its length in advance
+                        if (os.size() == 0) {
+                            throw jobRequestError("job_result request returned an empty body", jobId, traceId, log);
+                        }
                     }
                 } else {
                     log("Job %s did not complete successfully. Writing log to %s", jobId, log);

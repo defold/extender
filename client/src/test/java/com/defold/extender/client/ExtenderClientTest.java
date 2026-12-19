@@ -31,6 +31,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -167,7 +168,7 @@ public class ExtenderClientTest extends Mockito {
         when(response.getStatusLine()).thenReturn(
                 new BasicStatusLine(new ProtocolVersion("HTTP", 1, 1), statusCode, ""));
         when(response.getEntity()).thenReturn(
-                EntityBuilder.create().setStream(new ByteArrayInputStream(body)).build());
+                body == null ? null : EntityBuilder.create().setStream(new ByteArrayInputStream(body)).build());
         for (Header header : headers) {
             when(response.getFirstHeader(header.getName())).thenReturn(header);
         }
@@ -318,7 +319,7 @@ public class ExtenderClientTest extends Mockito {
                 return response;
             }
             if (path.equals("/job_result")) {
-                return mockResponse(resultCode, resultBody.getBytes());
+                return mockResponse(resultCode, resultBody == null ? null : resultBody.getBytes());
             }
             return mockResponse(404, new byte[0]);
         });
@@ -420,6 +421,56 @@ public class ExtenderClientTest extends Mockito {
     public void testJobResultHttpError(String jobStatus, int resultCode) throws Exception {
         BuildRun run = runBuild(200, jobStatus, resultCode, "<!doctype html>Error");
         assertPollingError(run, "job_result", String.valueOf(resultCode));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    public void testEmptyJobResult(String resultBody) throws Exception {
+        BuildRun run = runBuild(200, "1", 200, resultBody);
+        assertNotNull(run.error, "the build must fail");
+        assertEquals("job_result request returned an empty body: jobId - job123, traceId - trace123", run.error.getMessage());
+        assertEquals(run.error.getMessage(), Files.readString(run.log.toPath()));
+        assertFalse(run.cached, "a failed build must not be cached");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testEmptyJobResultIsNotCached(boolean chunked) throws Exception {
+        List<String> results = Collections.synchronizedList(new ArrayList<>(List.of("", "zipcontent")));
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/", exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("X-TraceId", "trace123");
+            String body = path.equals("/job_result") ? results.remove(0) : path.startsWith("/build_async") ? "job123" : "1";
+            // 0 is a chunked response, -1 is "Content-Length: 0"
+            long length = chunked ? 0 : body.isEmpty() ? -1 : body.length();
+            exchange.sendResponseHeaders(path.equals("/query") ? 404 : 200, length);
+            if (!body.isEmpty()) {
+                exchange.getResponseBody().write(body.getBytes());
+            }
+            exchange.close();
+        });
+        server.start();
+        String oldSleepTimeout = System.setProperty("com.defold.extender.client.build-sleep-timeout", "10");
+        try {
+            String url = "http://localhost:" + server.getAddress().getPort();
+            File cacheDir = Files.createDirectory(tempDir.resolve("cache")).toFile();
+            Path destination = tempDir.resolve("build.zip");
+            Path log = tempDir.resolve("build.log");
+            List<ExtenderResource> sources = progressTestSources(tempDir.toFile());
+
+            ExtenderClientException error = assertThrows(ExtenderClientException.class, () ->
+                new ExtenderClient(url, cacheDir).build("x86_64-linux", "testsdk", sources, destination.toFile(), log.toFile()));
+            assertTrue(error.getMessage().contains("empty body: jobId - job123, traceId - trace123"), error.getMessage());
+            assertEquals(error.getMessage(), Files.readString(log));
+
+            new ExtenderClient(url, cacheDir).build("x86_64-linux", "testsdk", sources, destination.toFile(), log.toFile());
+            assertEquals("zipcontent", Files.readString(destination));
+        } finally {
+            server.stop(0);
+            restoreProperty("com.defold.extender.client.build-sleep-timeout", oldSleepTimeout);
+        }
     }
 
     @ParameterizedTest
