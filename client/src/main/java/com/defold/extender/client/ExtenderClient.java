@@ -26,6 +26,7 @@ import org.json.simple.parser.JSONParser;
 import org.json.simple.parser.ParseException;
 
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -183,6 +184,24 @@ public class ExtenderClient {
         }
     }
 
+    // Gives the connection back without waiting for the rest of the body,
+    // the connection stays open if the body was already read to the end
+    private void release(HttpRequestBase request, HttpResponse response) {
+        try {
+            if (request != null) {
+                request.abort();
+            }
+            // aborting isn't enough if the HttpClient is a wrapper that sends a copy of the request
+            if (response instanceof Closeable) {
+                ((Closeable) response).close();
+            } else if (response != null) {
+                EntityUtils.consume(response.getEntity());
+            }
+        } catch (Exception e) {
+            log("Failed to release a connection: %s", e.getMessage());
+        }
+    }
+
     String queryCache(List<ExtenderResource> sourceResources) throws ExtenderClientException {
         JSONArray files = new JSONArray();
         for (ExtenderResource resource : sourceResources) {
@@ -198,23 +217,26 @@ public class ExtenderClient {
 
         String data = root.toJSONString().replace("\\/", "/");
 
+        HttpPost request = null;
+        HttpResponse response = null;
         try {
             String url = String.format("%s/query", extenderBaseUrl);
-            HttpPost request = createPostRequest(url);
+            request = createPostRequest(url);
             request.setEntity(new ByteArrayEntity(data.getBytes()));
             request.setHeader("Accept", "application/json");
             request.setHeader("Content-type", "application/json");
 
-            HttpResponse response = httpClient.execute(request);
+            response = httpClient.execute(request);
 
             if (response.getStatusLine().getStatusCode() == HttpStatus.SC_OK) {
                 return EntityUtils.toString(response.getEntity()).replace("\\/", "/");
             } else {
-                EntityUtils.consumeQuietly(response.getEntity());
                 return null; // Caching is not supported
             }
         } catch (Exception e) {
             throw new ExtenderClientException("Failed to communicate with Extender service.", e);
+        } finally {
+            release(request, response);
         }
     }
 
@@ -279,16 +301,25 @@ public class ExtenderClient {
         }
     }
 
+    // HttpEntity.writeTo() would wait for the rest of the body after a failed write
+    private static void writeBody(HttpResponse response, OutputStream os) throws IOException {
+        response.getEntity().getContent().transferTo(os);
+    }
+
     private void build_async(String platform, String sdkVersion, HttpEntity entity, File destination, File log, ExtenderProgressListener progressListener) throws ExtenderClientException {
         ExtenderProgressConsumer progressConsumer = null;
+        // only the last response may be unread, the earlier ones were read to the end
+        HttpRequestBase lastRequest = null;
+        HttpResponse response = null;
         try {
             String url = String.format("%s/build_async/%s/%s", extenderBaseUrl, platform, sdkVersion);
             HttpPost request = createPostRequest(url);
+            lastRequest = request;
             request.setEntity(entity);
 
             log("Sending async build request to %s", url);
 
-            HttpResponse response = httpClient.execute(request);
+            response = httpClient.execute(request);
 
             StatusLine statusLine = response.getStatusLine();
             final int statusCode = statusLine.getStatusCode();
@@ -311,6 +342,7 @@ public class ExtenderClient {
                 log("Waiting for job %s to finish", jobId);
                 while (System.currentTimeMillis() - currentTime < buildResultWaitTimeout) {
                     HttpGet statusRequest = createJobRequest("job_status", jobId);
+                    lastRequest = statusRequest;
                     response = httpClient.execute(statusRequest);
                     checkJobResponse(statusRequest, response, "job_status", jobId, traceId, log);
                     String jobStatusBody = new String(EntityUtils.toByteArray(response.getEntity()), StandardCharsets.UTF_8);
@@ -331,13 +363,14 @@ public class ExtenderClient {
 
                 log("Checking job result for job %s", jobId);
                 HttpGet resultRequest = createJobRequest("job_result", jobId);
+                lastRequest = resultRequest;
                 response = httpClient.execute(resultRequest);
                 checkJobResponse(resultRequest, response, "job_result", jobId, traceId, log);
                 if (jobStatus == 1) {
                     log("Job %s completed successfully. Writing result to %s", jobId, destination);
                     try(DataOutputStream os = new DataOutputStream(new FileOutputStream(destination))) {
                         if (response.getEntity() != null) {
-                            response.getEntity().writeTo(os);
+                            writeBody(response, os);
                         }
                         // a chunked response doesn't tell its length in advance
                         if (os.size() == 0) {
@@ -348,7 +381,7 @@ public class ExtenderClient {
                     log("Job %s did not complete successfully. Writing log to %s", jobId, log);
                     try(OutputStream os = new FileOutputStream(log)) {
                         os.write(String.format("Job id: %s; traceId: %s", jobId, traceId == null ? "null" : traceId).getBytes());
-                        response.getEntity().writeTo(os);
+                        writeBody(response, os);
                     }
                     throw new ExtenderClientException(String.format("Failed to build source: jobId - %s, traceId - %s", jobId, traceId == null ? "null" : traceId));
                 }
@@ -367,7 +400,7 @@ public class ExtenderClient {
                 log(result);
                 try (OutputStream os = new FileOutputStream(log)) {
                     os.write(result.getBytes());
-                    response.getEntity().writeTo(os);
+                    writeBody(response, os);
                 }
                 throw new ExtenderClientException("Failed to build source.");
             }
@@ -377,6 +410,8 @@ public class ExtenderClient {
         catch (Exception e) {
             throw new ExtenderClientException("Failed to communicate with Extender service.", e);
         } finally {
+            // before stop(), which waits for a running listener callback
+            release(lastRequest, response);
             if (progressConsumer != null) {
                 progressConsumer.stop();
             }
@@ -471,7 +506,7 @@ public class ExtenderClient {
     public boolean health() throws IOException {
         HttpGet request = createGetRequest(extenderBaseUrl);
         HttpResponse response = httpClient.execute(request);
-        EntityUtils.consumeQuietly(response.getEntity());
+        release(request, response);
         if (response.getStatusLine().getStatusCode() == HttpStatus.SC_OK) {
             return true;
         }
