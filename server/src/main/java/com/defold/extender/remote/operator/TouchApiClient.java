@@ -5,6 +5,9 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -43,13 +46,15 @@ public final class TouchApiClient implements AutoCloseable {
     static final int MAX_CONNECTIONS = 100;
     static final int MAX_BODY_BYTES = 4096;
     static final Duration MAX_RETRY_AFTER = Duration.ofSeconds(60);
-    static final Duration IDLE_EVICTION = Duration.ofSeconds(30);
+    static final Duration MAX_CONNECTION_AGE = Duration.ofSeconds(30);
     private static final Pattern BUILDER_NAME = Pattern.compile("[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?");
     private static final Pattern ERROR_CODE = Pattern.compile("[a-z_]{1,40}");
 
     private final URI base;
     private final TokenProvider tokens;
     private final CloseableHttpClient http;
+    private final Duration requestTimeout;
+    private final ScheduledThreadPoolExecutor timeouts;
     private final JsonMapper json = JsonMapper.builder().build();
 
     public TouchApiClient(URI base, TokenProvider tokens) {
@@ -66,17 +71,20 @@ public final class TouchApiClient implements AutoCloseable {
                 .setSocketTimeout(Math.toIntExact(readTimeout.toMillis()))
                 .setRedirectsEnabled(false)
                 .build();
-        PoolingHttpClientConnectionManager pool = new PoolingHttpClientConnectionManager();
+        this.requestTimeout = connectTimeout.plus(readTimeout);
+        this.timeouts = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().daemon().name("operator-request-timeout").factory());
+        timeouts.setRemoveOnCancelPolicy(true);
+        // The operator's server closes idle keep-alive connections after 60s; don't reuse ours that long, so
+        // a request never races that close (retries are off, it would surface as a failure).
+        PoolingHttpClientConnectionManager pool = new PoolingHttpClientConnectionManager(
+                MAX_CONNECTION_AGE.toSeconds(), TimeUnit.SECONDS);
         pool.setMaxTotal(MAX_CONNECTIONS);
         pool.setDefaultMaxPerRoute(MAX_CONNECTIONS);
         pool.setValidateAfterInactivity(2_000);
         this.http = HttpClients.custom()
                 .setConnectionManager(pool)
                 .setDefaultRequestConfig(config)
-                // The operator's server closes idle keep-alive connections after 60s; drop ours first so
-                // a request never races that close (retries are off, it would surface as a failure).
-                .evictIdleConnections(IDLE_EVICTION.toSeconds(), TimeUnit.SECONDS)
-                .setConnectionTimeToLive(IDLE_EVICTION.toSeconds(), TimeUnit.SECONDS)
+                .evictExpiredConnections()
                 .disableAutomaticRetries()
                 .disableRedirectHandling()
                 .disableCookieManagement()
@@ -109,6 +117,13 @@ public final class TouchApiClient implements AutoCloseable {
     private TouchApiResponse call(HttpRequestBase request) {
         request.setHeader("Authorization", "Bearer " + tokens.token());
         request.setHeader("Accept", "application/json");
+        ScheduledFuture<?> timeout;
+        try {
+            // The read timeout starts over with every byte; this one bounds the whole request.
+            timeout = timeouts.schedule(request::abort, requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            return Failure.of(Kind.UNREACHABLE, 0, "client closed");
+        }
         try (CloseableHttpResponse response = http.execute(request)) {
             int status = response.getStatusLine().getStatusCode();
             byte[] body = read(response.getEntity());
@@ -124,6 +139,8 @@ public final class TouchApiClient implements AutoCloseable {
         } catch (IllegalStateException e) {
             // Pool already shut down (router stopping): don't leak a RuntimeException into the health report.
             return Failure.of(Kind.UNREACHABLE, 0, "client closed");
+        } finally {
+            timeout.cancel(false);
         }
     }
 
@@ -192,6 +209,7 @@ public final class TouchApiClient implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        timeouts.shutdownNow();
         http.close();
     }
 

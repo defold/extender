@@ -28,7 +28,8 @@ import org.springframework.boot.convert.DurationUnit;
  *
  * <p>{@code wait-timeouts.<instanceId>} overrides {@code wait-timeout} for single builders (e.g. a
  * cold Android builder that needs a new node and a large image pull). Ids that match no controlled
- * builder are logged as a WARN at startup.
+ * builder are logged as a WARN at startup. Clients give up 20 minutes after submitting a build by default
+ * ({@code com.defold.extender.client.build-wait-timeout}), so the wait and the build have to fit into that.
  */
 @ConfigurationProperties(OperatorControllerProperties.PREFIX)
 public record OperatorControllerProperties(
@@ -43,6 +44,8 @@ public record OperatorControllerProperties(
 
     public static final String PREFIX = "extender.operator.controller";
     static final String DEFAULT_TOKEN_FILE = "/var/run/secrets/extender-operator/token";
+    /** Far above any sensible value, and safe to convert to nanoseconds. */
+    private static final Duration MAX_DURATION = Duration.ofDays(30);
     private static final Set<String> SCHEMES = Set.of("http", "https");
 
     public OperatorControllerProperties {
@@ -126,6 +129,9 @@ public record OperatorControllerProperties(
     private static void requirePositive(String name, Duration value) {
         if (value == null || value.isZero() || value.isNegative()) {
             throw invalid(name, "must be a positive duration, got " + value);
+        }
+        if (value.compareTo(MAX_DURATION) > 0) {
+            throw invalid(name, "must be at most " + MAX_DURATION.toDays() + " days, got " + value);
         }
     }
 

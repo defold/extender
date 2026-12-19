@@ -1,5 +1,6 @@
 package com.defold.extender.tracing;
 
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -20,6 +21,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.TimeUnit;
 
 @Configuration(proxyBeanMethods = false)
 class ExtenderExecutor {
@@ -87,8 +89,25 @@ class ExtenderExecutor {
      * For remote builds that wait for their instance to wake up. Not limited by
      * extender.tasks.executor.pool-size: a wait can take minutes and must not hold up other builds.
      */
-    @Bean(name = "remoteBuildWaitExecutor", destroyMethod = "shutdownNow")
-    ExecutorService remoteBuildWaitExecutor() {
-        return ContextExecutorService.wrap(Executors.newVirtualThreadPerTaskExecutor(), SNAPSHOT_FACTORY);
+    @Bean(name = "remoteBuildWaitExecutor")
+    RemoteBuildWaitExecutor remoteBuildWaitExecutor() {
+        return new RemoteBuildWaitExecutor();
+    }
+
+    static class RemoteBuildWaitExecutor implements Executor, DisposableBean {
+        private final ExecutorService threads =
+            ContextExecutorService.wrap(Executors.newVirtualThreadPerTaskExecutor(), SNAPSHOT_FACTORY);
+
+        @Override
+        public void execute(Runnable task) {
+            threads.execute(task);
+        }
+
+        // Interrupts the waiting builds and gives them some time to report the failure.
+        @Override
+        public void destroy() throws InterruptedException {
+            threads.shutdownNow();
+            threads.awaitTermination(5, TimeUnit.SECONDS);
+        }
     }
 }

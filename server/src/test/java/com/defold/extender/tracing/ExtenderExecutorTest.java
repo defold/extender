@@ -66,5 +66,8 @@ public class ExtenderExecutorTest {
                 assertThat(context.getBean(ThreadPoolTaskScheduler.class).submit(() -> "ran").get(10, TimeUnit.SECONDS))
                     .isEqualTo("ran");
             });
+
+        // The context is closed: the interrupted build reported its failure before close() returned.
+        assertThat(tmpDir.resolve("results").resolve("job").resolve("error.txt")).content().contains("shutting down");
     }
 }

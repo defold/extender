@@ -46,7 +46,12 @@ public class OperatorControllerConfiguration {
     @Bean
     @ConditionalOnMissingBean
     TokenProvider operatorTokenProvider(OperatorControllerProperties properties) {
-        TokenProvider provider = new TokenProvider(properties.tokenFile());
+        TokenProvider provider;
+        try {
+            provider = new TokenProvider(properties.tokenFile());
+        } catch (IllegalStateException e) {
+            throw new IllegalStateException(OperatorControllerProperties.PREFIX + ".token-file: " + e.getMessage(), e);
+        }
         log.info("Extender operator integration enabled: url={}, token-file={}", properties.url(), properties.tokenFile());
         return provider;
     }

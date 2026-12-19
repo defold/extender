@@ -230,6 +230,8 @@ class OperatorControllerConfigurationTest {
                 Arguments.of("extender.operator.controller.wait-timeouts.linux-latest=0s", "wait-timeouts.linux-latest must be a positive"),
                 Arguments.of("extender.operator.controller.wait-timeouts.linux-latest=1s", "wait-timeouts.linux-latest must be longer than poll-interval"),
                 Arguments.of("extender.operator.controller.wait-timeouts.linux-latest=soon", "wait-timeouts.linux-latest is not a duration"),
+                Arguments.of("extender.operator.controller.wait-timeout=9223372036854775807ms", "wait-timeout must be at most 30 days"),
+                Arguments.of("extender.operator.controller.state-cache-ttl=200000d", "state-cache-ttl must be at most 30 days"),
                 Arguments.of("extender.operator.controller.poll-interval=-1s", "poll-interval must be a positive"),
                 Arguments.of("extender.operator.controller.state-cache-ttl=0ms", "state-cache-ttl must be a positive"),
                 Arguments.of("extender.operator.controller.poll-interval=20m", "must be shorter than wait-timeout"),
@@ -259,6 +261,7 @@ class OperatorControllerConfigurationTest {
         runner.withPropertyValues(enabled()).run(ctx -> {
             assertThat(ctx).hasFailed();
             assertThat(ctx.getStartupFailure()).rootCause().hasMessageContaining("token file is empty");
+            assertThat(ctx.getStartupFailure()).hasStackTraceContaining("extender.operator.controller.token-file: ");
         });
     }
 

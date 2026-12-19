@@ -18,10 +18,13 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
@@ -38,6 +41,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
@@ -160,6 +165,21 @@ public class RemoteEngineBuilderTest {
             Propagator.NOOP);
         builders.add(builder);
         return builder;
+    }
+
+    private static RemoteInstanceController readyInstances() throws Exception {
+        RemoteInstanceController controller = mock(RemoteInstanceController.class);
+        when(controller.tryTouchInstance(anyString())).thenReturn(true);
+        return controller;
+    }
+
+    private void stubResult() {
+        builderMock.stubFor(get(urlPathEqualTo("/job_result"))
+                .willReturn(aResponse().withStatus(200).withBody(new byte[] {0x50, 0x4b, 0x03, 0x04})));
+    }
+
+    private boolean resultAppears(Path resultDir) throws InterruptedException {
+        return waitFor(() -> resultDir.resolve(BuilderConstants.BUILD_RESULT_FILENAME).toFile().exists(), 15_000);
     }
 
     private double reconnectCount(String operation) {
@@ -474,7 +494,7 @@ public class RemoteEngineBuilderTest {
         builderMock.stubFor(get(urlPathEqualTo("/job_result"))
                 .willReturn(aResponse().withStatus(200).withBody(new byte[] {0x50, 0x4b, 0x03, 0x04})));
 
-        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        RemoteInstanceController instanceService = readyInstances();
         doThrow(new TimeoutException("touch timed out")).when(instanceService).touchInstance(anyString());
         doThrow(new TimeoutException("touch timed out")).when(instanceService).keepInstanceAlive(anyString());
         RemoteEngineBuilder builder = createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT);
@@ -501,7 +521,7 @@ public class RemoteEngineBuilderTest {
         // not exist while the instance is still waking up.
         Path expectedResultDir = resultLocation.resolve("job_awake");
         AtomicBoolean createdTooEarly = new AtomicBoolean();
-        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        RemoteInstanceController instanceService = readyInstances();
         doAnswer(invocation -> {
             createdTooEarly.set(Files.exists(expectedResultDir));
             return null;
@@ -525,7 +545,7 @@ public class RemoteEngineBuilderTest {
         builderMock.stubFor(get(urlPathEqualTo("/job_result"))
                 .willReturn(aResponse().withStatus(200).withBody(new byte[] {0x50, 0x4b, 0x03, 0x04})));
         CountDownLatch awake = new CountDownLatch(1);
-        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        RemoteInstanceController instanceService = readyInstances();
         doAnswer(invocation -> {
             awake.await();
             return null;
@@ -552,7 +572,7 @@ public class RemoteEngineBuilderTest {
         stubSuccessfulJobPipeline("queued-job");
         builderMock.stubFor(get(urlPathEqualTo("/job_result"))
                 .willReturn(aResponse().withStatus(200).withBody(new byte[] {0x50, 0x4b, 0x03, 0x04})));
-        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        RemoteInstanceController instanceService = readyInstances();
         CountDownLatch threadIsFree = new CountDownLatch(1);
         try (ExecutorService singleThread = Executors.newSingleThreadExecutor()) {
             singleThread.submit(() -> {
@@ -569,6 +589,75 @@ public class RemoteEngineBuilderTest {
             threadIsFree.countDown();
             assertTrue(waitFor(() -> queued.resolve(BuilderConstants.BUILD_RESULT_FILENAME).toFile().exists(), 15_000));
         }
+    }
+
+    // The instance was ready, but restarted while the build waited for a thread.
+    @Test
+    @Timeout(60)
+    public void buildGivesItsThreadBackIfTheInstanceIsNotReadyAnymore() throws Exception {
+        stubSuccessfulJobPipeline("restarted-job");
+        stubResult();
+        CountDownLatch awakeAgain = new CountDownLatch(1);
+        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        when(instanceService.tryTouchInstance(anyString())).thenReturn(false, true);
+        doNothing().doAnswer(invocation -> {
+            awakeAgain.await();
+            return null;
+        }).when(instanceService).touchInstance(anyString());
+
+        try (ExecutorService singleThread = Executors.newSingleThreadExecutor()) {
+            buildExecutor = singleThread;
+            Path resultDir = submitBuild(createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT), "restarted");
+            verify(instanceService, timeout(5_000).times(2)).touchInstance("osx-latest");
+            assertEquals("ran", singleThread.submit(() -> "ran").get(5, TimeUnit.SECONDS));
+            assertEquals(0, receivedBuildRequests());
+
+            awakeAgain.countDown();
+            assertTrue(resultAppears(resultDir));
+            assertEquals(1, receivedBuildRequests());
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    public void buildIsSentEvenIfTheInstanceKeepsRestarting() throws Exception {
+        stubSuccessfulJobPipeline("flapping-job");
+        stubResult();
+        RemoteInstanceController instanceService = mock(RemoteInstanceController.class); // tryTouchInstance: false
+        assertTrue(resultAppears(submitBuild(createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT), "flapping")));
+        assertEquals(1, receivedBuildRequests());
+        verify(instanceService, times(3)).touchInstance("osx-latest");
+    }
+
+    // On shutdown the build threads refuse new tasks first, while accepted builds still wait for their instance.
+    @Test
+    @Timeout(60)
+    public void acceptedBuildFinishesWhenBuildThreadsTakeNoNewTasks() throws Exception {
+        stubSuccessfulJobPipeline("late-job");
+        stubResult();
+        buildExecutor = task -> { throw new RejectedExecutionException("shut down"); };
+        assertTrue(resultAppears(submitBuild(createBuilder(1), "late")));
+    }
+
+    @Test
+    @Timeout(60)
+    public void interruptedWaitEndsWithAnErrorFile() throws Exception {
+        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        doThrow(new InterruptedException()).when(instanceService).touchInstance(anyString());
+        Path resultDir = submitBuild(createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT), "interrupted");
+        assertTrue(errorFileAppears(resultDir));
+        assertTrue(readError(resultDir).contains("shutting down"));
+        assertEquals(0, receivedBuildRequests());
+    }
+
+    @Test
+    @Timeout(60)
+    public void failureBeforeTheUploadEndsWithAnErrorFile() throws Exception {
+        File jobDirectory = Files.createDirectories(tmpDir.resolve("job_nosource")).toFile();
+        createBuilder(1).buildAsync(mockInstanceConfig(), tmpDir.resolve("missing").toFile(), "arm64-ios", "testsdk",
+            jobDirectory, new MetricsWriter(new SimpleMeterRegistry()));
+        assertTrue(readError(resultLocation.resolve("job_nosource")).contains("Failed to build remotely."));
+        assertFalse(jobDirectory.exists());
     }
 
     // buildHttpEntity is exercised on the happy path of every build; #974 left it untested. These

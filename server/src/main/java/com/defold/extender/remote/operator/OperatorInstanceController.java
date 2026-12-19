@@ -6,6 +6,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongSupplier;
 
@@ -26,10 +27,11 @@ import com.defold.extender.remote.operator.TouchApiResponse.Ok;
  * sent; it blocks until the builder is Ready or {@code wait-timeout} passes ({@link TimeoutException},
  * like the GCP controller). Upstream RemoteEngineBuilder logs any exception and sends the request
  * anyway, so waiting only decides how long a build is delayed. While the build runs,
- * {@link #keepInstanceAlive} sends the same touch but never waits.
+ * {@link #keepInstanceAlive} sends the same touch in the background.
  *
  * <p>Waiting polls with touch, not state: touch is the heartbeat the scaler's idle clock runs on, so
- * a slow wake can't be scaled away mid-start.
+ * a slow wake can't be scaled away mid-start. Builds waiting for the same builder share the polling,
+ * so the request rate doesn't grow with their number.
  *
  * <p>Fail-open: if the operator can't answer (unreachable, 5xx, 429, 401) and the builder was seen
  * warm within {@link #FAIL_OPEN_MAX_AGE} (and no newer answer said otherwise), the build proceeds with a
@@ -38,12 +40,18 @@ import com.defold.extender.remote.operator.TouchApiResponse.Ok;
  */
 public final class OperatorInstanceController implements RemoteInstanceController {
 
-    /** Repeated failures are logged at most this often per builder (401 once for all builders). */
+    /** Failures are logged at most this often per builder (401 once for all builders). */
     static final Duration LOG_INTERVAL = Duration.ofMinutes(1);
     /** Trust a "warm" observation this long; below the operator's default idleTTL (15m). */
     static final Duration FAIL_OPEN_MAX_AGE = Duration.ofMinutes(5);
     private static final Logger log = LoggerFactory.getLogger(OperatorInstanceController.class);
+    /** The health report asks its questions about a builder within this time. */
+    static final Duration SAME_REPORT = Duration.ofSeconds(1);
     private static final String UNAUTHORIZED_LOG_KEY = "\u0000unauthorized";
+
+    private static final String FAIL_OPEN = "it was warm, proceeding (fail-open)";
+    private static final String WAITING = "waiting for it";
+    private static final String NOT_WAITING = "builds are sent to it without waiting";
 
     /** Sleeps for the controller; replaceable in tests. */
     @FunctionalInterface
@@ -78,6 +86,10 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
     private record Entry(BuilderState state, long seenAt, long answeredAt, Long lookupFailedAt) {
     }
 
+    /** A touch that was sent at {@code start} and its outcome. */
+    private record Touch(long start, TouchApiResponse response) {
+    }
+
     /** Start and end of a state lookup that got no HTTP response. */
     private record Outage(long start, long end) {
     }
@@ -91,22 +103,34 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
     private final Map<String, Long> lastLogged = new ConcurrentHashMap<>();
     /** One lock per builder, so concurrent health reports share a state lookup. */
     private final Map<String, Object> lookupLocks = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastAskedAt = new ConcurrentHashMap<>();
+    private final Map<String, Touch> lastTouches = new ConcurrentHashMap<>();
+    /** Builders with a keep-alive that isn't answered yet. */
+    private final Set<String> keepAlivesInFlight = ConcurrentHashMap.newKeySet();
+    private final Executor keepAliveExecutor;
     /** The latest state lookup that got no HTTP response; null if none. */
     private volatile Outage outage;
     /** Start of the latest request that got any HTTP response; null if none. */
     private volatile Long operatorAnsweredAt;
 
     public OperatorInstanceController(TouchApiClient client, Set<String> controlledInstanceIds, Timing timing) {
-        this(client, controlledInstanceIds, timing, System::nanoTime, d -> Thread.sleep(d));
+        this(client, controlledInstanceIds, timing, System::nanoTime, d -> Thread.sleep(d),
+                Thread::startVirtualThread);
     }
 
     OperatorInstanceController(TouchApiClient client, Set<String> controlledInstanceIds, Timing timing,
             LongSupplier nanoTime, Sleeper sleeper) {
+        this(client, controlledInstanceIds, timing, nanoTime, sleeper, Runnable::run);
+    }
+
+    OperatorInstanceController(TouchApiClient client, Set<String> controlledInstanceIds, Timing timing,
+            LongSupplier nanoTime, Sleeper sleeper, Executor keepAliveExecutor) {
         this.client = Objects.requireNonNull(client, "client");
         this.controlled = Set.copyOf(controlledInstanceIds);
         this.timing = Objects.requireNonNull(timing, "timing");
         this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
         this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
+        this.keepAliveExecutor = Objects.requireNonNull(keepAliveExecutor, "keepAliveExecutor");
         for (String id : controlled) {
             if (!TouchApiClient.validName(id)) {
                 throw new IllegalArgumentException("instance id '" + id + "' is not a DNS-1123 label (ExtenderBuilder name)");
@@ -127,24 +151,28 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         }
         long start = nanoTime.getAsLong();
         long deadline = start + timing.waitTimeoutFor(instanceId).toNanos();
+        Touch touch = null;
         while (true) {
-            long requestStart = nanoTime.getAsLong();
-            TouchApiResponse response = touch(instanceId, requestStart);
+            Touch latest = lastTouches.get(instanceId);
+            boolean sentByOther = touch != null && latest != null && latest.start() - touch.start() > 0;
+            touch = sentByOther ? latest : touch(instanceId);
+            TouchApiResponse response = touch.response();
             Duration wait = timing.pollInterval();
             if (response instanceof Ok ok) {
-                if (ok.state().warm()) {
+                // a newer request may have been answered Waking already
+                if (ok.state().warm() && !knownNotWarm(instanceId)) {
                     return;
                 }
             } else if (response instanceof Failure failure) {
                 if (!failure.kind().transientFailure()) {
                     // 404/other rejection: retrying can't help, and upstream would log an exception
-                    // with a stack trace on every touch (every few seconds per build) and proceed anyway.
-                    logRejection(instanceId, failure);
+                    // with a stack trace and proceed anyway.
+                    logFailure(instanceId, failure, NOT_WAITING);
                     return;
                 }
                 // Decided now, not before the loop: a Waking/Draining answer during this wait cancels it.
-                boolean warm = recentlyWarm(instanceId, requestStart);
-                logFailure(instanceId, failure, warm ? "it was warm, proceeding (fail-open)" : "waiting for it");
+                boolean warm = recentlyWarm(instanceId, touch.start());
+                logFailure(instanceId, failure, warm ? FAIL_OPEN : WAITING);
                 if (warm) {
                     return; // fail-open: the builder was serving moments ago
                 }
@@ -165,22 +193,49 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         if (!isInstanceControlled(instanceId)) {
             return;
         }
-        if (touch(instanceId, nanoTime.getAsLong()) instanceof Failure failure) {
-            if (failure.kind().transientFailure()) {
-                logFailure(instanceId, failure, "its build is already running, not waiting");
-            } else {
-                logRejection(instanceId, failure);
-            }
+        // In the background: an operator that doesn't answer would cost the build a read timeout each time.
+        if (keepAlivesInFlight.add(instanceId)) {
+            keepAliveExecutor.execute(() -> {
+                try {
+                    if (touch(instanceId).response() instanceof Failure failure) {
+                        logFailure(instanceId, failure, "keep-alive failed");
+                    }
+                } finally {
+                    keepAlivesInFlight.remove(instanceId);
+                }
+            });
         }
     }
 
-    private TouchApiResponse touch(String instanceId, long requestStart) {
+    @Override
+    public boolean tryTouchInstance(String instanceId) {
+        if (!isInstanceControlled(instanceId)) {
+            return true;
+        }
+        Touch touch = touch(instanceId);
+        if (touch.response() instanceof Ok ok) {
+            return ok.state().warm();
+        }
+        Failure failure = (Failure) touch.response();
+        if (!failure.kind().transientFailure()) {
+            logFailure(instanceId, failure, NOT_WAITING);
+            return true;
+        }
+        boolean warm = recentlyWarm(instanceId, touch.start());
+        logFailure(instanceId, failure, warm ? FAIL_OPEN : WAITING);
+        return warm;
+    }
+
+    private Touch touch(String instanceId) {
+        long requestStart = nanoTime.getAsLong();
         TouchApiResponse response = client.touch(instanceId);
         if (response instanceof Ok ok) {
             remember(instanceId, ok.state(), requestStart);
         }
         noteAnswer(response, requestStart);
-        return response;
+        Touch touch = new Touch(requestStart, response);
+        lastTouches.merge(instanceId, touch, (old, fresh) -> fresh.start() - old.start() >= 0 ? fresh : old);
+        return touch;
     }
 
     @Override
@@ -215,6 +270,12 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         synchronized (lookupLocks.computeIfAbsent(instanceId, id -> new Object())) {
             long now = nanoTime.getAsLong();
             long ttl = timing.stateCacheTtl().toNanos();
+            Long askedAt = lastAskedAt.put(instanceId, now);
+            if (askedAt != null && now - askedAt < SAME_REPORT.toNanos()) {
+                // Don't change the answer between two questions of one report: "not suspended" while
+                // Draining and "not running" once Cold would add up to unreachable.
+                ttl += SAME_REPORT.toNanos();
+            }
             Entry entry = entries.get(instanceId);
             if (entry != null && entry.state() != null && now - entry.answeredAt() < ttl) {
                 return effectivePhase(entry.state());
@@ -248,6 +309,11 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         return state.alwaysOn() ? Phase.READY : state.phase();
     }
 
+    private boolean knownNotWarm(String instanceId) {
+        Entry entry = entries.get(instanceId);
+        return entry != null && entry.state() != null && !entry.state().warm();
+    }
+
     private boolean recentlyWarm(String instanceId, long now) {
         Entry entry = entries.get(instanceId);
         return entry != null && entry.state() != null && entry.state().warm()
@@ -262,8 +328,10 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
 
     private void lookupFailed(String instanceId, Failure failure, long requestStart) {
         long end = nanoTime.getAsLong();
-        entries.merge(instanceId, new Entry(null, 0, 0, end),
-                (old, fresh) -> new Entry(old.state(), old.seenAt(), old.answeredAt(), end));
+        Entry unknown = new Entry(null, 0, 0, end);
+        entries.merge(instanceId, unknown, (old, fresh) -> failure.kind() == Kind.UNKNOWN_BUILDER
+                ? unknown // the operator does answer: it has no such builder anymore
+                : new Entry(old.state(), old.seenAt(), old.answeredAt(), end));
         if (failure.kind() == Kind.UNREACHABLE) {
             outage = new Outage(requestStart, end);
         }
@@ -303,14 +371,6 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
         return failure.status() == 0 ? failure.detail() : failure.status() + " " + failure.detail();
     }
 
-    private void logRejection(String instanceId, Failure failure) {
-        if (shouldLog(instanceId + "\u0000" + failure.kind())) {
-            log.error("Extender operator refused touch for builder '{}' ({}); not waiting for it."
-                    + " Check that an ExtenderBuilder with this name exists in the router's namespace.",
-                    instanceId, describe(failure));
-        }
-    }
-
     private void logFailure(String instanceId, Failure failure, String outcome) {
         if (failure.kind() == Kind.UNAUTHORIZED) {
             // Never the token itself; C1: a fresh token may be rejected until the operator re-reads it.
@@ -320,7 +380,13 @@ public final class OperatorInstanceController implements RemoteInstanceControlle
             }
             return;
         }
-        if (shouldLog(instanceId)) {
+        if (!shouldLog(instanceId)) {
+            return;
+        }
+        if (!failure.kind().transientFailure()) {
+            log.error("Extender operator refused a request for builder '{}' ({}); {}. Check that an ExtenderBuilder"
+                    + " with this name exists in the router's namespace.", instanceId, describe(failure), outcome);
+        } else {
             log.warn("Extender operator can't answer for builder '{}' ({}); {}", instanceId, describe(failure), outcome);
         }
     }

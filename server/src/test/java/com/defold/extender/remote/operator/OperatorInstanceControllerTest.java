@@ -277,6 +277,67 @@ class OperatorInstanceControllerTest {
         assertThat(sleeps).isEmpty();
     }
 
+    @Test
+    void keepAliveRunsInTheBackgroundOneAtATime() {
+        operator.onTouch(ready());
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        List<Runnable> background = new ArrayList<>();
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now,
+                sleeps::add, background::add);
+        c.keepInstanceAlive(BUILDER);
+        c.keepInstanceAlive(BUILDER);
+        assertThat(operator.seen()).isEmpty();
+        assertThat(background).hasSize(1);
+        background.remove(0).run();
+        assertThat(operator.count("POST")).isEqualTo(1);
+        c.keepInstanceAlive(BUILDER);
+        assertThat(background).hasSize(1);
+    }
+
+    // --- one attempt ---
+
+    @ParameterizedTest(name = "{0} {1}")
+    @CsvSource({"200, Ready, true", "202, Waking, false", "200, Cold, false", "503, not_leader, false",
+            "404, unknown_builder, true"})
+    void tryTouchAsksOnceAndTellsWhetherABuildCanBeSent(int status, String answer, boolean canBeSent) {
+        operator.onTouch(status < 300 ? new StubOperator.Reply(status, "{\"phase\":\"" + answer + "\"}", Map.of())
+                : error(status, answer));
+        assertThat(controller().tryTouchInstance(BUILDER)).isEqualTo(canBeSent);
+        assertThat(operator.count("POST")).isEqualTo(1);
+        assertThat(sleeps).isEmpty();
+    }
+
+    @Test
+    void tryTouchFailsOpenForARecentlyWarmBuilder() {
+        operator.onTouch(ready(), error(503, "not_leader"));
+        OperatorInstanceController c = controller();
+        assertThat(c.tryTouchInstance(BUILDER)).isTrue();
+        assertThat(c.tryTouchInstance(BUILDER)).isTrue();
+        assertThat(c.tryTouchInstance("mac-external")).isTrue();
+        assertThat(operator.count("POST")).isEqualTo(2);
+    }
+
+    // --- shared polling ---
+
+    @Test
+    void buildsWaitingForOneBuilderSharePolling() throws Exception {
+        operator.onTouch(waking());
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER),
+                new OperatorInstanceController.Timing(Duration.ofSeconds(2), Duration.ofMillis(200), Duration.ofSeconds(10)));
+        int builds = 20;
+        try (ExecutorService waiting = Executors.newFixedThreadPool(builds)) {
+            waiting.invokeAll(Collections.nCopies(builds, () -> {
+                c.touchInstance(BUILDER);
+                return null;
+            }));
+        }
+        // one request each to start with, then about one per 200ms for all of them; 220 if each polled alone
+        assertThat(operator.count("POST")).isBetween((long) builds, builds + 60L);
+    }
+
     // --- fail-open ---
 
     @Test
@@ -474,6 +535,28 @@ class OperatorInstanceControllerTest {
             }
         }
         assertThat(operator.count("GET")).isEqualTo(1);
+    }
+
+    @Test
+    void unknownBuilderAnswerReplacesTheOldPhase() {
+        operator.onState(state("Cold", false), error(404, "unknown_builder"));
+        OperatorInstanceController c = controller();
+        assertThat(c.isInstanceSuspended(BUILDER)).isTrue();
+        advance(TIMING.stateCacheTtl());
+        assertThat(c.isInstanceSuspended(BUILDER)).isFalse();
+    }
+
+    @Test
+    void answerDoesNotChangeBetweenTheQuestionsOfOneReport() {
+        operator.onState(state("Draining", false), state("Cold", false));
+        OperatorInstanceController c = controller();
+        assertThat(c.isInstanceSuspending(BUILDER)).isTrue();
+        advance(TIMING.stateCacheTtl().minusMillis(1));
+        assertThat(c.isInstanceSuspended(BUILDER)).isFalse();
+        advance(Duration.ofMillis(1)); // the cached answer expires here
+        assertThat(c.isInstanceSuspending(BUILDER)).isTrue();
+        advance(OperatorInstanceController.SAME_REPORT);
+        assertThat(c.isInstanceSuspended(BUILDER)).isTrue();
     }
 
     @Test

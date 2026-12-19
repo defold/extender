@@ -7,9 +7,8 @@ import java.util.concurrent.TimeoutException;
  * Controls the lifecycle of remote builder instances that can be suspended when idle and
  * woken on demand. Instance ids are {@link RemoteInstanceConfig#getInstanceId()} values.
  *
- * <p>{@code GCPInstanceService} implements this for GCE VMs. Other implementations (e.g. one
- * that scales Kubernetes builders from zero) can be provided as a Spring bean, typically from
- * an auto-configuration in a jar added via {@code loader.path}.
+ * <p>{@code GCPInstanceService} implements this for GCE VMs, {@code OperatorInstanceController} for
+ * Kubernetes builders scaled from zero. The router uses at most one implementation.
  */
 public interface RemoteInstanceController {
 
@@ -24,6 +23,16 @@ public interface RemoteInstanceController {
      * ready. Called before a build is sent to the instance.
      */
     void touchInstance(String instanceId) throws InterruptedException, ExecutionException, TimeoutException;
+
+    /**
+     * Like {@link #touchInstance}, but for a build that holds a build thread already: makes one attempt
+     * instead of waiting. Returns false if the instance is known not to be ready, so that the build
+     * gives the thread back and waits with {@link #touchInstance}. The default waits and returns true.
+     */
+    default boolean tryTouchInstance(String instanceId) throws InterruptedException, ExecutionException, TimeoutException {
+        touchInstance(instanceId);
+        return true;
+    }
 
     /**
      * Records activity for an instance that is already running a build. Called before every status and
