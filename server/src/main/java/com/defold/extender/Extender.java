@@ -1436,6 +1436,7 @@ class Extender {
         if (keys == null) {
             return false;
         }
+        JobFiles.requireWithin(buildState.jobDir, archive.getParentFile());
         if (extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath())) {
             reportRestoredSources(extensionName, commands.size());
             logExtensionCache(extensionName, "direct hit", start);
@@ -1456,11 +1457,9 @@ class Extender {
             boolean restored = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(), effectiveKey,
                     archive.toPath(), () -> {
                         if (directOnly) {
-                            return compileWithDependencyCheck(extensionName, commands, keys, archiveContext);
+                            return compileWithDependencyCheck(extensionName, commands, plan.objects(), keys, archive, archiveContext);
                         }
-                        compileExtensionSourceFiles(extensionName, commands);
-                        executeCommand(platformConfig.libCmd, archiveContext);
-                        return true;
+                        return compileAndArchive(extensionName, commands, plan.objects(), archive, archiveContext);
                     });
             if (restored) {
                 reportRestoredSources(extensionName, commands.size());
@@ -1483,8 +1482,27 @@ class Extender {
         }
     }
 
-    private boolean compileWithDependencyCheck(String extensionName, List<String> commands,
-            ExtensionCompileFingerprint.Keys keys, Map<String, Object> archiveContext)
+    // An entry may depend only on what its key covers, so nothing that an earlier command of the job
+    // left at an output path may reach the compiler or the archiver.
+    private boolean compileAndArchive(String extensionName, List<String> commands, List<String> objects,
+            File archive, Map<String, Object> archiveContext) throws IOException, InterruptedException, ExtenderException {
+        for (String object : objects) {
+            JobFiles.deleteIfExists(buildState.jobDir, new File(buildState.jobDir, object));
+        }
+        compileExtensionSourceFiles(extensionName, commands);
+        JobFiles.deleteIfExists(buildState.jobDir, archive);
+        executeCommand(platformConfig.libCmd, archiveContext);
+        if (!ExtensionCompileCache.holdsExactly(archive.toPath(), objects)) {
+            String message = String.format("Native extension cache: %s not stored, the members of its archive are not the compiled objects", extensionName);
+            LOGGER.warn(message);
+            processExecutor.putLog(message + "\n");
+            return false;
+        }
+        return true;
+    }
+
+    private boolean compileWithDependencyCheck(String extensionName, List<String> commands, List<String> objects,
+            ExtensionCompileFingerprint.Keys keys, File archive, Map<String, Object> archiveContext)
             throws IOException, InterruptedException, ExtenderException {
         List<Path> dependencies = new ArrayList<>();
         try {
@@ -1495,9 +1513,8 @@ class Extender {
                 checkedCommands.add(command + " -Werror=date-time -MD -MT extender -MF "
                         + CommandLineTokenizer.escapeWhitespace(depfile.toAbsolutePath().toString()));
             }
-            compileExtensionSourceFiles(extensionName, checkedCommands);
-            executeCommand(platformConfig.libCmd, archiveContext);
-            return dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path));
+            return compileAndArchive(extensionName, checkedCommands, objects, archive, archiveContext)
+                    && dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path));
         } finally {
             dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
         }

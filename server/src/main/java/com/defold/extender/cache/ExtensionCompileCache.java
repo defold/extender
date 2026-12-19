@@ -2,6 +2,7 @@ package com.defold.extender.cache;
 
 import com.defold.extender.ExtenderException;
 
+import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -13,10 +14,13 @@ import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 
+import org.apache.commons.compress.archivers.ar.ArArchiveEntry;
+import org.apache.commons.compress.archivers.ar.ArArchiveInputStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -27,6 +31,8 @@ import org.springframework.stereotype.Component;
 public class ExtensionCompileCache {
     private static final Logger LOGGER = LoggerFactory.getLogger(ExtensionCompileCache.class);
     private static final String KEY_PATTERN = "[0-9a-f]{64}";
+    // The "/" member of the GNU format is read as an empty name.
+    private static final Set<String> SYMBOL_TABLES = Set.of("", "__.SYMDEF", "__.SYMDEF SORTED");
 
     private final Path directory;
     private final String toolchainId;
@@ -137,6 +143,26 @@ public class ExtensionCompileCache {
             }
             builds.computeIfPresent(lockKey, (key, current) -> --current.users == 0 ? null : current);
         }
+    }
+
+    /** Whether {@code archive} is a self-contained archive of exactly {@code objects}, in their order. */
+    public static boolean holdsExactly(Path archive, List<String> objects) {
+        List<String> members = new ArrayList<>();
+        try (ArArchiveInputStream input = new ArArchiveInputStream(new BufferedInputStream(
+                Files.newInputStream(archive, LinkOption.NOFOLLOW_LINKS)))) {
+            ArArchiveEntry entry;
+            while ((entry = input.getNextEntry()) != null) {
+                // The BSD format pads long names with zeros.
+                members.add(entry.getName().replaceFirst("\0+$", ""));
+            }
+        } catch (IOException | IllegalArgumentException e) {
+            LOGGER.debug("Could not read the members of {}", archive, e);
+            return false;
+        }
+        if (!members.isEmpty() && SYMBOL_TABLES.contains(members.getFirst())) {
+            members.removeFirst();
+        }
+        return members.equals(objects.stream().map(object -> Path.of(object).getFileName().toString()).toList());
     }
 
     @FunctionalInterface

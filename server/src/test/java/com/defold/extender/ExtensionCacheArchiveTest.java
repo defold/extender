@@ -1,0 +1,352 @@
+package com.defold.extender;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.mock.env.MockEnvironment;
+
+import com.defold.extender.cache.ExtensionCompileCache;
+import com.defold.extender.metrics.MetricsWriter;
+
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+
+/**
+ * What whole builds publish in the native extension cache and restore from it, with a real compiler
+ * and archiver. The Android builds use an installed NDK; the Web builds use the host's clang++ and
+ * an archiver behind em++ and emar scripts, which compile the extensions and only pretend to link.
+ */
+public class ExtensionCacheArchiveTest {
+
+    private static final File FIXTURE_SDK = new File("test-data/sdk/a/defoldsdk");
+    private static final String SDK_VERSION = "0123456789012345678901234567890123456789";
+    private static final long PROBE = 60000;
+    private static final long NO_PROBE = 0;
+
+    @TempDir
+    Path temporary;
+
+    private Path root;
+    private Path tools;
+    private Path cacheDirectory;
+
+    @BeforeEach
+    void createTools() throws IOException {
+        root = temporary.toRealPath();
+        tools = Files.createDirectories(root.resolve("tools"));
+        cacheDirectory = root.resolve("cache");
+        Files.createFile(root.resolve("emscripten.config"));
+    }
+
+    private static List<Path> ndkBinDirectories() throws IOException {
+        List<Path> ndks = new ArrayList<>();
+        for (String name : List.of("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT")) {
+            if (System.getenv(name) != null) {
+                ndks.add(Path.of(System.getenv(name)));
+            }
+        }
+        String home = System.getProperty("user.home");
+        for (Path installed : List.of(Path.of(home, "Library/Android/sdk/ndk"), Path.of(home, "Android/Sdk/ndk"))) {
+            if (Files.isDirectory(installed)) {
+                try (Stream<Path> versions = Files.list(installed)) {
+                    ndks.addAll(versions.toList());
+                }
+            }
+        }
+        List<Path> result = new ArrayList<>();
+        for (Path ndk : ndks) {
+            Path hosts = ndk.resolve("toolchains/llvm/prebuilt");
+            if (Files.isDirectory(hosts)) {
+                try (Stream<Path> bins = Files.list(hosts)) {
+                    result.addAll(bins.map(host -> host.resolve("bin"))
+                            .filter(bin -> Files.isExecutable(bin.resolve("llvm-ar"))
+                                    && Files.isExecutable(bin.resolve("aarch64-linux-android21-clang++")))
+                            .toList());
+                }
+            }
+        }
+        return result;
+    }
+
+    private static Path findTool(String name) throws IOException {
+        List<Path> directories = new ArrayList<>();
+        for (String directory : System.getenv("PATH").split(File.pathSeparator)) {
+            directories.add(Path.of(directory));
+        }
+        directories.add(Path.of("/opt/homebrew/opt/llvm/bin"));
+        directories.addAll(ndkBinDirectories());
+        Path tool = directories.stream().map(directory -> directory.resolve(name)).filter(Files::isExecutable)
+                .findFirst().orElse(null);
+        assumeTrue(tool != null, name + " is not installed");
+        return tool;
+    }
+
+    private void script(String name, String... lines) throws IOException {
+        Path script = Files.writeString(tools.resolve(name), "#!/bin/sh\n" + String.join("\n", lines) + "\n");
+        assertTrue(script.toFile().setExecutable(true));
+    }
+
+    /** One platform's tools and settings; the job's own commands run through them. */
+    private record Target(String platform, long probeTimeout, Map<String, String> env, String compiler, String archiver) {}
+
+    private Target web(String archiver, long probeTimeout) throws IOException {
+        String compiler = findTool("clang++").toString();
+        String ar = findTool(archiver).toString();
+        script("em++",
+                "extension=; skip=; count=$#",
+                "while [ $count -gt 0 ]; do",
+                "  argument=$1; shift; count=$((count - 1))",
+                "  if [ -n \"$skip\" ]; then skip=; continue; fi",
+                "  case \"$argument\" in -s) skip=1; continue;; upload/*) extension=1;; esac",
+                "  set -- \"$@\" \"$argument\"",
+                "done",
+                "if [ -z \"$extension\" ]; then touch build/dmengine.js; exit; fi",
+                "exec " + compiler + " -isysroot " + tools + " \"$@\"");
+        script("emar", "exec " + ar + " \"$@\"");
+        Map<String, String> env = ExtenderTest.createEnv();
+        env.put("EMSCRIPTEN_CACHE_3_1_65", root.resolve("emscripten-cache").toString());
+        env.put("EMSCRIPTEN_CONFIG_3_1_65", root.resolve("emscripten.config").toString());
+        env.put("EMSCRIPTEN_PYTHON_3_1_65", "python3");
+        env.put("EMSCRIPTEN_PATH_3_1_65", tools.toString());
+        env.put("EMSCRIPTEN_HOME_3_1_65", tools.toString());
+        env.put("EMSCRIPTEN_BIN_3_1_65", tools.toString());
+        return new Target("wasm-web", probeTimeout, env, compiler, ar);
+    }
+
+    private Target android() throws IOException {
+        List<Path> ndks = ndkBinDirectories();
+        assumeTrue(!ndks.isEmpty(), "No Android NDK is installed");
+        Path bin = ndks.getFirst();
+        Map<String, String> env = ExtenderTest.createAndroidEnv();
+        env.put("ANDROID_NDK_BIN_PATH", bin.toString());
+        env.put("ANDROID_NDK_SYSROOT", bin.resolveSibling("sysroot").toString());
+        return new Target("arm64-android", PROBE, env, bin.resolve("aarch64-linux-android21-clang++").toString(),
+                bin.resolve("llvm-ar").toString());
+    }
+
+    private Target target(String platform, String archiver, long probeTimeout) throws IOException {
+        return platform.equals("arm64-android") ? android() : web(archiver, probeTimeout);
+    }
+
+    private Path job(Target target, String name, String... extensions) throws IOException {
+        Path job = Files.createDirectories(root.resolve(name));
+        Files.createDirectories(job.resolve("build"));
+        for (String extension : extensions) {
+            Path source = Files.createDirectories(job.resolve("upload").resolve(extension).resolve("src"));
+            Files.writeString(source.resolveSibling("ext.manifest"), "name: " + extension + "\n");
+            Files.writeString(source.resolve(extension + "_extension.cpp"), "int " + extension + "_function() { return 1; }\n");
+        }
+        if (target.platform().equals("arm64-android")) {
+            // only the native library: the Android resources and classes need the rest of the Android SDK
+            Files.writeString(job.resolve("upload/app.manifest"), "context:\n    buildArtifacts: library\n");
+        }
+        return job;
+    }
+
+    private String build(Target target, Path job, Path cacheDirectory) throws Exception {
+        MockEnvironment environment = new MockEnvironment()
+                .withProperty("extender.extension-cache.platforms." + target.platform(), "true");
+        Extender extender = new Extender.Builder()
+                .setPlatform(target.platform())
+                .setSdk(FIXTURE_SDK)
+                .setJobDirectory(job.toFile())
+                .setUploadDirectory(job.resolve("upload").toFile())
+                .setBuildDirectory(job.resolve("build").toFile())
+                .setEnv(target.env())
+                .setMetricsWriter(new MetricsWriter(new SimpleMeterRegistry()))
+                .setExtensionCompileCache(new ExtensionCompileCache(cacheDirectory.toString(), "toolchain", 1 << 30,
+                        target.probeTimeout(), environment), SDK_VERSION)
+                .build();
+        extender.build();
+        return extender.getLog();
+    }
+
+    private String build(Target target, Path job) throws Exception {
+        return build(target, job, cacheDirectory);
+    }
+
+    private static List<Path> files(Path directory, String suffix) throws IOException {
+        if (!Files.exists(directory)) {
+            return List.of();
+        }
+        try (Stream<Path> files = Files.walk(directory)) {
+            return files.filter(path -> path.getFileName().toString().endsWith(suffix)).sorted().toList();
+        }
+    }
+
+    private static Path only(List<Path> files) {
+        assertEquals(1, files.size(), files.toString());
+        return files.getFirst();
+    }
+
+    private static String run(Path directory, String... command) throws IOException, InterruptedException {
+        Process process = new ProcessBuilder(command).directory(directory.toFile()).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, process.waitFor(), output);
+        return output;
+    }
+
+    private List<String> members(Target target, Path archive) throws IOException, InterruptedException {
+        return run(root, target.archiver(), "t", archive.toString()).lines()
+                .filter(name -> !name.startsWith("__.SYMDEF")).toList();
+    }
+
+    private static boolean contains(Path archive, String symbol) throws IOException {
+        return Files.readString(archive, StandardCharsets.ISO_8859_1).contains(symbol);
+    }
+
+    private Path compile(Target target, String function) throws IOException, InterruptedException {
+        Path source = Files.writeString(root.resolve(function + ".cpp"), "int " + function + "() { return 2; }\n");
+        Path object = root.resolve(function + ".o");
+        run(root, target.compiler(), "-c", source.toString(), "-o", object.toString());
+        return object;
+    }
+
+    /** Builds the same upload with a cache of its own, to learn the names of the build's files. */
+    private Path reference(Target target, String... extensions) throws Exception {
+        Path job = job(target, "reference", extensions);
+        build(target, job, root.resolve("reference-cache"));
+        return job.resolve("build");
+    }
+
+    private void assertHonestEntry(Target target, Path reference) throws Exception {
+        Path object = only(files(reference, ".cpp_0.o"));
+        Path entry = only(files(cacheDirectory, ".a"));
+        assertEquals(List.of(object.getFileName().toString()), members(target, entry));
+        assertTrue(contains(entry, "first_function"));
+
+        Path second = job(target, "second", "first");
+        String log = build(target, second);
+        assertTrue(log.contains("Native extension cache: first direct hit"), log);
+        assertArrayEquals(Files.readAllBytes(entry), Files.readAllBytes(only(files(second.resolve("build"), ".a"))));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "wasm-web, ar, " + PROBE, "wasm-web, llvm-ar, " + PROBE,
+            "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
+    public void aBuiltArchiveIsStoredAndRestored(String platform, String archiver, long probeTimeout) throws Exception {
+        Target target = target(platform, archiver, probeTimeout);
+        Path reference = reference(target, "first");
+        String log = build(target, job(target, "job", "first"));
+        assertTrue(log.contains("Native extension cache: first compiled"), log);
+        assertHonestEntry(target, reference);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "wasm-web, ar, " + PROBE, "wasm-web, llvm-ar, " + PROBE,
+            "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
+    public void anArchiveLeftAtTheOutputPathIsNotStored(String platform, String archiver, long probeTimeout) throws Exception {
+        Target target = target(platform, archiver, probeTimeout);
+        Path reference = reference(target, "first");
+        Path job = job(target, "job", "first");
+        Path archive = job.resolve("build").resolve(only(files(reference, ".a")).getFileName());
+        run(root, target.archiver(), "rcs", archive.toString(), compile(target, "leftover").toString());
+
+        build(target, job);
+
+        assertFalse(contains(only(files(cacheDirectory, ".a")), "leftover"));
+        assertFalse(contains(archive, "leftover"));
+        assertHonestEntry(target, reference);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"arm64-android, llvm-ar, " + PROBE, "wasm-web, ar, " + PROBE, "wasm-web, llvm-ar, " + PROBE,
+            "wasm-web, ar, " + NO_PROBE, "wasm-web, llvm-ar, " + NO_PROBE})
+    public void aLinkLeftAtAnObjectPathIsNotCompiledThrough(String platform, String archiver, long probeTimeout) throws Exception {
+        Target target = target(platform, archiver, probeTimeout);
+        Path reference = reference(target, "first");
+        Path job = job(target, "job", "first");
+        Path object = job.resolve("build").resolve(only(files(reference, ".cpp_0.o")).getFileName());
+        Files.createSymbolicLink(object, Path.of("/dev/null"));
+
+        build(target, job);
+
+        assertHonestEntry(target, reference);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ar, " + PROBE, "llvm-ar, " + PROBE, "ar, " + NO_PROBE, "llvm-ar, " + NO_PROBE})
+    public void anArchiveWithAnUnplannedMemberIsKeptByTheJobOnly(String archiver, long probeTimeout) throws Exception {
+        Target target = web(archiver, probeTimeout);
+        Path extra = compile(target, "unplanned");
+        script("emar", target.archiver() + " \"$@\" " + extra);
+
+        Path job = job(target, "job", "first");
+        String log = build(target, job);
+
+        assertTrue(contains(only(files(job.resolve("build"), ".a")), "unplanned"));
+        assertEquals(List.of(), files(cacheDirectory, ".a"));
+        assertEquals(List.of(), files(cacheDirectory, ".ref"));
+        assertTrue(log.contains("Native extension cache: first not stored"), log);
+
+        script("emar", "exec " + target.archiver() + " \"$@\"");
+        Path second = job(target, "second", "first");
+        log = build(target, second);
+        assertTrue(log.contains("Native extension cache: first compiled"), log);
+        assertFalse(contains(only(files(second.resolve("build"), ".a")), "unplanned"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gnu", "darwin", "bsd"})
+    public void onlyTheExactObjectsPassInEveryArchiveFormat(String format) throws Exception {
+        Target target = web("llvm-ar", PROBE);
+        String first = compile(target, "a_name_longer_than_the_header_field").toString();
+        String second = compile(target, "brief").toString();
+        List<String> objects = List.of(first, second);
+        Path archive = root.resolve("archive.a");
+        String formatOption = "--format=" + format;
+        run(root, target.archiver(), formatOption, "rcs", archive.toString(), first, second);
+        assertTrue(ExtensionCompileCache.holdsExactly(archive, objects));
+        assertFalse(ExtensionCompileCache.holdsExactly(archive, List.of(first)));
+        assertFalse(ExtensionCompileCache.holdsExactly(archive, List.of(second)));
+        assertFalse(ExtensionCompileCache.holdsExactly(archive, List.of(second, first)));
+
+        run(root, target.archiver(), formatOption, "qcs", archive.toString(), second);
+        assertFalse(ExtensionCompileCache.holdsExactly(archive, objects), "a repeated member");
+
+        Path link = Files.createSymbolicLink(root.resolve("link.a"), archive);
+        assertFalse(ExtensionCompileCache.holdsExactly(link, List.of(first, second, second)), "a link");
+    }
+
+    @Test
+    public void aThinArchiveIsNotSelfContained() throws Exception {
+        Target target = web("llvm-ar", PROBE);
+        String object = compile(target, "thin_function").toString();
+        Path archive = root.resolve("thin.a");
+        run(root, target.archiver(), "rcsT", archive.toString(), object);
+        assertFalse(ExtensionCompileCache.holdsExactly(archive, List.of(object)));
+    }
+
+    @Test
+    public void aHitIsNotWrittenThroughALinkOutOfTheJob() throws Exception {
+        Target target = web("ar", PROBE);
+        build(target, job(target, "job", "first"));
+        Path second = job(target, "second", "first");
+        Path outside = Files.createDirectories(root.resolve("outside"));
+        Files.delete(second.resolve("build"));
+        Files.createSymbolicLink(second.resolve("build"), outside);
+
+        assertThrows(ExtenderException.class, () -> build(target, second));
+
+        assertEquals(List.of(), files(outside, ".a"));
+    }
+}
