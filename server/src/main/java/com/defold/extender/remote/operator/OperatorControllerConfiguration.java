@@ -64,9 +64,21 @@ public class OperatorControllerConfiguration {
         Set<String> controlled = controlledInstanceIds(remoteHosts.getPlatforms());
         log.info("Extender operator controls builders {} (wait timeout {}, overrides {})", controlled,
                 properties.waitTimeout(), properties.waitTimeoutOverrides());
+        Set<String> unknown = unknownOverrides(properties.waitTimeoutOverrides().keySet(), controlled);
+        if (!unknown.isEmpty()) {
+            log.warn("{}.wait-timeouts has no effect for {}: not among the controlled builders {}",
+                    OperatorControllerProperties.PREFIX, unknown, controlled);
+        }
         return new OperatorInstanceController(client, controlled, new OperatorInstanceController.Timing(
                 properties.waitTimeout(), properties.pollInterval(), properties.stateCacheTtl(),
                 properties.waitTimeoutOverrides()));
+    }
+
+    /** Override ids that match no controlled builder, e.g. misspelled ones. */
+    static Set<String> unknownOverrides(Set<String> overrides, Set<String> controlled) {
+        Set<String> unknown = new TreeSet<>(overrides);
+        unknown.removeAll(controlled);
+        return unknown;
     }
 
     /**

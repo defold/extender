@@ -27,7 +27,8 @@ import org.springframework.boot.convert.DurationUnit;
  * operator's default). Durations without a unit are seconds.
  *
  * <p>{@code wait-timeouts.<instanceId>} overrides {@code wait-timeout} for single builders (e.g. a
- * cold Android builder that needs a new node and a large image pull).
+ * cold Android builder that needs a new node and a large image pull). Ids that match no controlled
+ * builder are logged as a WARN at startup.
  */
 @ConfigurationProperties(OperatorControllerProperties.PREFIX)
 public record OperatorControllerProperties(

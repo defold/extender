@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -180,6 +181,15 @@ class OperatorControllerConfigurationTest {
                     assertThat(p.waitTimeoutFor("linux-latest")).isEqualTo(Duration.ofMinutes(20));
                     assertThat(p.waitTimeoutFor("other")).isEqualTo(Duration.ofMinutes(15));
                 });
+    }
+
+    @Test
+    void misspelledWaitTimeoutOverrideIsReportedButDoesNotFailStartup() {
+        assertThat(OperatorControllerConfiguration.unknownOverrides(
+                Set.of("linux-latets", "android-ndk25-sdk36"), Set.of("linux-latest", "android-ndk25-sdk36")))
+                .containsExactly("linux-latets");
+        runner.withPropertyValues(enabled("extender.operator.controller.wait-timeouts.linux-latets=25m"))
+                .run(ctx -> assertThat(ctx).hasNotFailed());
     }
 
     @Test
