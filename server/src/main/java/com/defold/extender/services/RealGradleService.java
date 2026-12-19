@@ -29,6 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
@@ -147,7 +148,7 @@ public class RealGradleService implements GradleServiceInterface {
         return calculateDirectorySize(Paths.get(this.gradleHome));
     }
 
-    // Running builds change the Gradle home, so entries that disappear during the walk are skipped
+    // Running builds change the Gradle home, so entries deleted or replaced during the walk are skipped
     static long calculateDirectorySize(Path root) throws IOException {
         AtomicLong size = new AtomicLong();
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
@@ -161,21 +162,24 @@ public class RealGradleService implements GradleServiceInterface {
 
             @Override
             public FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
-                return skipIfDeleted(file, exc);
+                return skipIfChanged(file, exc);
             }
 
             @Override
             public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
-                return exc == null ? FileVisitResult.CONTINUE : skipIfDeleted(dir, exc);
+                return exc == null ? FileVisitResult.CONTINUE : skipIfChanged(dir, exc);
             }
 
-            private FileVisitResult skipIfDeleted(Path path, IOException exc) throws IOException {
-                if (exc instanceof NoSuchFileException && !path.equals(root)) {
+            private FileVisitResult skipIfChanged(Path path, IOException exc) throws IOException {
+                boolean isChanged = exc instanceof NoSuchFileException || exc instanceof NotDirectoryException;
+                if (isChanged && !path.equals(root)) {
                     return FileVisitResult.CONTINUE;
                 }
                 throw exc;
             }
         });
+        // without the root the rest of the walk is skipped entry by entry, which leaves a partial sum
+        Files.readAttributes(root, BasicFileAttributes.class);
         return size.get();
     }
 
