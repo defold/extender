@@ -82,7 +82,7 @@ public class HealthReporterService {
             try {
             for (Map.Entry<String, RemoteInstanceConfig> entry : remoteBuilderPlatformMappings.entrySet()) {
                 String instanceId = entry.getValue().getInstanceId();
-                // if instance is not located in GCP - make http request to it asynchronously
+                // http request for instances that are running or not controlled, made asynchronously
                 final String healthUrl = String.format("%s/health_report", entry.getValue().getUrl());
                 final HttpGet request = new HttpGet(healthUrl);
                 // Bound the blocking execute() so a stuck builder releases its worker

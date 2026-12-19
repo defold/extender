@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.longThat;
 import static org.mockito.Mockito.atLeast;
@@ -69,6 +70,7 @@ import com.defold.extender.ExtenderConst;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.metrics.MetricsWriter;
 import com.defold.extender.progress.BuildProgressService;
+import com.defold.extender.progress.ProgressReporter;
 import com.defold.extender.services.DataCacheService;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
@@ -135,6 +137,9 @@ public class RemoteEngineBuilderTest {
         builderMock.stop();
     }
 
+    // progress reporting off: most of these tests cover the plain remote build flow
+    private BuildProgressService progressService = new BuildProgressService(false, 1000, 16, 4, 1000);
+
     private RemoteEngineBuilder createBuilder(int resultDownloadRetries) {
         return createBuilder(resultDownloadRetries, BUILD_RESULT_WAIT_TIMEOUT);
     }
@@ -153,8 +158,7 @@ public class RemoteEngineBuilderTest {
                                               int socketTimeout) {
         RemoteEngineBuilder builder = new RemoteEngineBuilder(
             instanceService,
-            // progress reporting off: these tests cover the plain remote build flow
-            new BuildProgressService(false, 1000, 16, 4, 1000),
+            progressService,
             buildExecutor,
             resultLocation.toString(),
             BUILD_SLEEP_TIMEOUT,
@@ -745,6 +749,28 @@ public class RemoteEngineBuilderTest {
             assertTrue(errorFileAppears(resultDir));
             assertTrue(readError(resultDir).contains("HTTP 500 for job_status"));
         }
+    }
+
+    @Test
+    @Timeout(60)
+    public void terminalEventWaitsForTheSecondAttemptToWriteTheErrorFile() throws Exception {
+        stubSuccessfulJobPipeline("late-error");
+        builderMock.stubFor(get(urlPathEqualTo("/job_status")).willReturn(aResponse().withStatus(500)));
+        Path resultDir = resultLocation.resolve("job_late-error");
+        Path blocker = Files.createDirectories(resultDir.resolve(BuilderConstants.BUILD_ERROR_FILENAME + ".tmp"));
+        MetricsWriter metricsWriter = mock(MetricsWriter.class);
+        doAnswer(invocation -> Files.deleteIfExists(blocker)).when(metricsWriter).measureRemoteEngineBuild(anyLong(), anyString());
+        List<Boolean> errorFileAtTerminal = new CopyOnWriteArrayList<>();
+        ProgressReporter reporter = mock(ProgressReporter.class);
+        doAnswer(invocation -> errorFileAtTerminal.add(Files.exists(resultDir.resolve(BuilderConstants.BUILD_ERROR_FILENAME))))
+                .when(reporter).terminal(anyBoolean(), anyString());
+        progressService = mock(BuildProgressService.class);
+        when(progressService.reporterFor(anyString())).thenReturn(reporter);
+        Path projectDirectory = Files.createDirectories(tmpDir.resolve("late-error").resolve("upload"));
+        Files.writeString(projectDirectory.resolve("main.cpp"), "int main() { return 0; }");
+        File jobDirectory = Files.createDirectories(tmpDir.resolve("late-error").resolve("job_late-error")).toFile();
+        createBuilder(0).buildAsync(mockInstanceConfig(), projectDirectory.toFile(), "arm64-ios", "testsdk", jobDirectory, metricsWriter);
+        assertEquals(List.of(true), errorFileAtTerminal);
     }
 
     @Test

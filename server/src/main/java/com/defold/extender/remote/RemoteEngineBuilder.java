@@ -322,6 +322,7 @@ public class RemoteEngineBuilder {
 
         ProgressReporter progressReporter = buildProgressService.reporterFor(jobName);
         RemoteProgressRelay relay = null;
+        boolean outcomeWritten = true;
         try {
             final String serverUrl = String.format("%s/build_async/%s/%s", remoteInstanceConfig.getUrl(), platform, sdkVersion);
             final HttpPost request = new HttpPost(serverUrl);
@@ -390,10 +391,12 @@ public class RemoteEngineBuilder {
                 downloadResult(remoteInstanceConfig, jobId, jobStatus, resultDir);
             }
         } catch (Throwable e) {
+            outcomeWritten = false;
             writeErrorFile(resultDir, writer -> {
                 writer.write("Failed to communicate with Extender service.");
                 e.printStackTrace(writer);
             });
+            outcomeWritten = true;
             progressReporter.terminal(false, "Failed to communicate with remote builder");
         } finally {
             if (relay != null) {
@@ -403,9 +406,12 @@ public class RemoteEngineBuilder {
             // terminal event from the file keeps /job_status consistent for clients
             // reacting to it. terminal() is idempotent, so paths that reported a more
             // specific reason (timeout, communication failure) keep their message.
-            File buildResult = new File(resultDir, BuilderConstants.BUILD_RESULT_FILENAME);
-            boolean successful = buildResult.exists();
-            progressReporter.terminal(successful, successful ? "Build succeeded" : "Build failed");
+            // If even the error file could not be written, failBuild() tries again and reports.
+            if (outcomeWritten) {
+                File buildResult = new File(resultDir, BuilderConstants.BUILD_RESULT_FILENAME);
+                boolean successful = buildResult.exists();
+                progressReporter.terminal(successful, successful ? "Build succeeded" : "Build failed");
+            }
             tmpUploadArchive.delete();
             metricsWriter.measureRemoteEngineBuild(wakeTime + buildTimer.start(), platform);
             // Delete temporary upload directory
