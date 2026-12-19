@@ -721,6 +721,46 @@ public class RemoteEngineBuilderTest {
         assertTrue(readError(resultDir).contains("Failed to communicate with Extender service."));
     }
 
+    // The cleanup deletes result directories older than extender.job-result.lifetime, also the one of a long build.
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(60)
+    public void outcomeIsWrittenAfterTheResultDirectoryExpired(boolean successful) throws Exception {
+        stubSuccessfulJobPipeline("expired");
+        stubResult();
+        if (!successful) {
+            builderMock.stubFor(get(urlPathEqualTo("/job_status")).willReturn(aResponse().withStatus(500)));
+        }
+        String jobName = "expired-" + successful;
+        Path resultDir = resultLocation.resolve("job_" + jobName);
+        RemoteInstanceController instanceService = readyInstances();
+        doAnswer(invocation -> {
+            Files.deleteIfExists(resultDir);
+            return null;
+        }).when(instanceService).keepInstanceAlive(anyString());
+        submitBuild(createBuilder(Optional.of(instanceService), 0, BUILD_RESULT_WAIT_TIMEOUT), jobName);
+        if (successful) {
+            assertTrue(resultAppears(resultDir));
+        } else {
+            assertTrue(errorFileAppears(resultDir));
+            assertTrue(readError(resultDir).contains("HTTP 500 for job_status"));
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    public void waitThreadGetsItsNameBackAfterARejectedBuild() throws Exception {
+        stubSuccessfulJobPipeline("wait-name");
+        stubResult();
+        buildExecutor = task -> { throw new RejectedExecutionException("shut down"); };
+        List<String> names = new CopyOnWriteArrayList<>();
+        RemoteInstanceController instanceService = mock(RemoteInstanceController.class);
+        doAnswer(invocation -> names.add(Thread.currentThread().getName())).when(instanceService).touchInstance(anyString());
+        when(instanceService.tryTouchInstance(anyString())).thenReturn(false, true);
+        assertTrue(resultAppears(submitBuild(createBuilder(Optional.of(instanceService), 1, BUILD_RESULT_WAIT_TIMEOUT), "wait-name")));
+        assertEquals(List.of("remote-build-wait-job_wait-name", "remote-build-wait-job_wait-name"), names);
+    }
+
     @Test
     @Timeout(60)
     public void secondCheckRunsUnderTheNameOfItsJob() throws Exception {

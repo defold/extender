@@ -17,7 +17,7 @@ import org.slf4j.LoggerFactory;
  * Touch API bearer token from {@code token-file}, re-read at most every {@link #REFRESH_INTERVAL}.
  *
  * <p>Kubernetes rotates a mounted Secret by swapping a symlink, so a plain periodic re-read picks
- * up the new value; the operator keeps accepting the previous token for {@link #OPERATOR_GRACE}
+ * up the new value; the operator keeps accepting the previous token for {@link #OPERATOR_GRACE},
  * far longer than the refresh interval. If a re-read fails the last good token is
  * kept; once it is older than the grace period the operator rejects it, so that is logged as ERROR.
  * Ages use a monotonic clock, so wall-clock steps (NTP, VM resume) can't stall refreshes.

@@ -6,13 +6,16 @@ import static com.defold.extender.remote.operator.StubOperator.state;
 import static com.defold.extender.remote.operator.StubOperator.waking;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -25,7 +28,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.AfterEach;
@@ -484,33 +487,121 @@ class OperatorInstanceControllerTest {
         assertThat(operator.count("POST")).isEqualTo(1);
     }
 
+    // Every byte restarts the read timeout, so a trickled answer needs a limit for the whole request.
     @Test
-    void keepAliveThatCannotStartDoesNotFailOtherBuilds() throws Exception {
+    void trickledAnswerIsCutOff() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread.startVirtualThread(() -> {
+                try (Socket socket = server.accept()) {
+                    socket.getOutputStream().write("HTTP/1.1 200 OK\r\nX-Slow: ".getBytes(StandardCharsets.US_ASCII));
+                    while (true) {
+                        socket.getOutputStream().write('x');
+                        Thread.sleep(50);
+                    }
+                } catch (IOException | InterruptedException e) {
+                    // the client is gone
+                }
+            });
+            TouchApiClient client = new TouchApiClient(URI.create("http://127.0.0.1:" + server.getLocalPort()), tokens,
+                    Duration.ofMillis(500), Duration.ofMillis(500));
+            clients.add(client);
+            TouchApiResponse answer = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> client.touch(BUILDER));
+            assertThat(((TouchApiResponse.Failure) answer).kind()).isEqualTo(TouchApiResponse.Kind.UNREACHABLE);
+        }
+    }
+
+    @Test
+    void touchThatCannotStartIsRetried() throws Exception {
         operator.onTouch(ready());
         TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
         clients.add(client);
-        CountDownLatch joined = new CountDownLatch(1);
-        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now,
-                sleeps::add, task -> {
-                    try {
-                        joined.await();
-                    } catch (InterruptedException e) {
-                        throw new IllegalStateException(e);
-                    }
-                    throw new RejectedExecutionException("no thread");
-                });
-        try (ExecutorService builds = Executors.newFixedThreadPool(2)) {
-            Future<?> keepAlive = builds.submit(() -> c.keepInstanceAlive(BUILDER));
-            Future<Boolean> other = builds.submit(() -> {
-                Thread.sleep(200);
-                return c.tryTouchInstance(BUILDER);
+        List<Runnable> started = new ArrayList<>();
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING, () -> now, d -> {
+            sleeps.add(d);
+            now += d.toNanos();
+        }, task -> {
+            started.add(task);
+            if (started.size() == 1) {
+                throw new OutOfMemoryError("unable to create native thread");
+            }
+            task.run();
+        });
+        c.touchInstance(BUILDER);
+        assertThat(sleeps).containsExactly(TIMING.pollInterval());
+        assertThat(operator.count("POST")).isEqualTo(1);
+    }
+
+    @Test
+    void interruptedBuildDoesNotEndTheTouchOfOthers() throws Exception {
+        operator.onTouch(ready()).hang(Duration.ofSeconds(1));
+        TouchApiClient client = new TouchApiClient(operator.uri(), tokens);
+        clients.add(client);
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER), TIMING);
+        try (ExecutorService builds = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<?> first = builds.submit(() -> {
+                c.touchInstance(BUILDER);
+                return null;
             });
-            Thread.sleep(500);
-            assertThat(other.isDone()).isFalse();
-            joined.countDown();
-            assertThatThrownBy(keepAlive::get).hasCauseInstanceOf(RejectedExecutionException.class);
-            assertThat(other.get()).isTrue();
+            while (operator.count("POST") == 0) {
+                Thread.sleep(10);
+            }
+            Future<Boolean> second = builds.submit(() -> c.tryTouchInstance(BUILDER));
+            Thread.sleep(200);
+            first.cancel(true);
+            assertThat(second.get()).isTrue();
         }
+        assertThat(operator.count("POST")).isEqualTo(1);
+    }
+
+    @Test
+    void newerReadyReleasesABuildWhoseTouchHangs() throws Exception {
+        CountDownLatch released = new CountDownLatch(1);
+        TouchApiClient client = mock(TouchApiClient.class);
+        when(client.touch(BUILDER)).thenAnswer(invocation -> {
+            released.await();
+            return answer("WAKING");
+        });
+        when(client.state(BUILDER)).thenReturn(answer("READY"));
+        OperatorInstanceController c = new OperatorInstanceController(client, Set.of(BUILDER),
+                new OperatorInstanceController.Timing(Duration.ofSeconds(20), Duration.ofMillis(100), Duration.ofSeconds(10)));
+        try (ExecutorService builds = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<?> build = builds.submit(() -> {
+                c.touchInstance(BUILDER);
+                return null;
+            });
+            try {
+                Thread.sleep(300);
+                assertThat(build.isDone()).isFalse();
+                c.getInstanceState(BUILDER);
+                build.get(5, TimeUnit.SECONDS);
+            } finally {
+                released.countDown(); // before close(), which waits for the build
+            }
+        }
+    }
+
+    @Test
+    void stateLookupHonorsItsRetryAfter() {
+        operator.onState(error(429, "rate_limited", Map.of("Retry-After", "30")));
+        OperatorInstanceController c = controller();
+        c.getInstanceState(BUILDER);
+        advance(Duration.ofSeconds(29));
+        c.getInstanceState(BUILDER);
+        assertThat(operator.count("GET")).isEqualTo(1);
+        advance(Duration.ofSeconds(1));
+        c.getInstanceState(BUILDER);
+        assertThat(operator.count("GET")).isEqualTo(2);
+    }
+
+    @Test
+    void failOpenEndsDuringALongRetryAfter() throws Exception {
+        operator.onTouch(ready(), error(429, "rate_limited", Map.of("Retry-After", "60")));
+        OperatorInstanceController c = controller();
+        c.touchInstance(BUILDER);
+        advance(OperatorInstanceController.FAIL_OPEN_MAX_AGE.minusSeconds(1));
+        assertThat(c.tryTouchInstance(BUILDER)).isTrue();
+        advance(Duration.ofSeconds(1));
+        assertThat(c.tryTouchInstance(BUILDER)).isFalse();
     }
 
     // --- fail-open ---

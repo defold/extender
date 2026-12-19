@@ -10,7 +10,7 @@ public sealed interface TouchApiResponse {
     record Ok(BuilderState state) implements TouchApiResponse {
     }
 
-    /** Anything else. {@code status} is 0 when no HTTP response was received. */
+    /** Anything else. {@code status} is 0 when no usable HTTP response was received. */
     record Failure(Kind kind, int status, String detail, Optional<Duration> retryAfter) implements TouchApiResponse {
 
         static Failure of(Kind kind, int status, String detail) {
@@ -27,7 +27,7 @@ public sealed interface TouchApiResponse {
         REJECTED,
         /** 429 or any 5xx (not_leader, store_timeout): the operator is there but can't answer now. */
         RETRYABLE,
-        /** No HTTP response (refused, timeout, DNS). */
+        /** No usable HTTP response (refused, timeout, DNS, oversized). */
         UNREACHABLE;
 
         /** Whether waiting and retrying can change the answer. */

@@ -37,7 +37,7 @@ public class OperatorControllerConfiguration {
     public OperatorControllerConfiguration(Environment environment) {
         // Two RemoteInstanceController beans would break the router's Optional injection with an
         // obscure error; say what is wrong instead.
-        if (environment.getProperty(GCP_CONTROLLER_PROPERTY, Boolean.class, false)) {
+        if ("true".equalsIgnoreCase(environment.getProperty(GCP_CONTROLLER_PROPERTY))) {
             throw new IllegalStateException(GCP_CONTROLLER_PROPERTY + " and " + OperatorControllerProperties.PREFIX
                     + ".enabled are mutually exclusive: both provide the router's RemoteInstanceController");
         }

@@ -187,7 +187,6 @@ public class RemoteEngineBuilder {
                         final String sdkVersion,
                         File jobDirectory, MetricsWriter metricsWriter) {
 
-        Thread.currentThread().setName(String.format("remote-build-wait-%s", jobDirectory.getName()));
         String instanceId = remoteInstanceConfig.getInstanceId();
         // Whoever sets it first owns the outcome of the job: the build or the failed wait.
         AtomicBoolean claimed = new AtomicBoolean();
@@ -195,6 +194,7 @@ public class RemoteEngineBuilder {
         Timer wakeTimer = new Timer();
         try {
             for (int attempt = 1; ; ++attempt) {
+                Thread.currentThread().setName(String.format("remote-build-wait-%s", jobDirectory.getName()));
                 wakeTimer.start();
                 boolean ready = touchInstance(instanceId);
                 wakeTime.addAndGet(wakeTimer.start());
@@ -423,6 +423,7 @@ public class RemoteEngineBuilder {
     // error.txt makes /job_status report ERROR and /job_result serve its content, so it must not be
     // visible before it is complete. Same temporary file and atomic move as build.zip.
     private static void writeErrorFile(File resultDir, ErrorBody body) throws IOException {
+        resultDir.mkdirs(); // a long build can outlive extender.job-result.lifetime
         File tmpError = new File(resultDir, BuilderConstants.BUILD_ERROR_FILENAME + ".tmp");
         try (PrintWriter writer = new PrintWriter(tmpError)) {
             body.write(writer);
@@ -451,6 +452,7 @@ public class RemoteEngineBuilder {
                 }
                 if (jobStatus == BuilderConstants.JobStatus.SUCCESS.ordinal()) {
                     // Write zip file to result directory
+                    resultDir.mkdirs();
                     File tmpResult = new File(resultDir, BuilderConstants.BUILD_RESULT_FILENAME + ".tmp");
                     try (OutputStream os = new FileOutputStream(tmpResult)) {
                         IOUtils.copy(resultResponse.getEntity().getContent(), os);

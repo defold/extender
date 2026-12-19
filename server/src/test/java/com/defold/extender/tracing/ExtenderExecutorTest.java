@@ -106,6 +106,20 @@ public class ExtenderExecutorTest {
         assertThatThrownBy(() -> executor.get().execute(() -> { })).isInstanceOf(RejectedExecutionException.class);
     }
 
+    // Spring's test framework pauses and restarts cached contexts.
+    @Test
+    @Timeout(60)
+    public void waitExecutorCanBeRestarted() throws Exception {
+        ExtenderExecutor.RemoteBuildWaitExecutor executor = new ExtenderExecutor.RemoteBuildWaitExecutor();
+        executor.start();
+        executor.stop();
+        executor.start();
+        CountDownLatch ran = new CountDownLatch(1);
+        executor.execute(ran::countDown);
+        assertThat(ran.await(10, TimeUnit.SECONDS)).isTrue();
+        executor.destroy();
+    }
+
     @Test
     @Timeout(60)
     public void waitExecutorGivesInterruptedBuildsTimeToReport() throws Exception {

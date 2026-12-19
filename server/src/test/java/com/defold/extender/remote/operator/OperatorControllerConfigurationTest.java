@@ -74,6 +74,12 @@ class OperatorControllerConfigurationTest {
         });
     }
 
+    // The GCP controller is active for "true" only.
+    @Test
+    void otherGcpControllerValuesMeanDisabled() {
+        runner.withPropertyValues(enabled("extender.gcp.controller.enabled=off-for-now")).run(ctx -> assertThat(ctx).hasNotFailed());
+    }
+
     @Test
     void noControllerWhenDisabled() {
         runner.run(ctx -> assertThat(ctx).doesNotHaveBean(RemoteInstanceController.class));

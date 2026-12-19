@@ -96,13 +96,16 @@ class ExtenderExecutor {
     }
 
     /**
-     * Stops in the phase of extenderTaskExecutor: builds whose instance wakes up before the phase timeout
-     * still finish, like the ones that have a thread of that executor already.
+     * Stops in the phase of extenderTaskExecutor: builds whose instance wakes up can still finish within
+     * the phase timeout, like the ones that have a thread of that executor already.
      */
     static class RemoteBuildWaitExecutor implements Executor, SmartLifecycle, DisposableBean {
-        private final ExecutorService threads =
-            ContextExecutorService.wrap(Executors.newVirtualThreadPerTaskExecutor(), SNAPSHOT_FACTORY);
+        private volatile ExecutorService threads = newThreads();
         private volatile boolean running;
+
+        private static ExecutorService newThreads() {
+            return ContextExecutorService.wrap(Executors.newVirtualThreadPerTaskExecutor(), SNAPSHOT_FACTORY);
+        }
 
         @Override
         public int getPhase() {
@@ -111,6 +114,9 @@ class ExtenderExecutor {
 
         @Override
         public void start() {
+            if (threads.isShutdown()) {
+                threads = newThreads();
+            }
             running = true;
         }
 
@@ -128,8 +134,9 @@ class ExtenderExecutor {
         @Override
         public void stop(Runnable callback) {
             stop();
+            ExecutorService stopped = threads;
             Thread.startVirtualThread(() -> {
-                threads.close();
+                stopped.close();
                 callback.run();
             });
         }

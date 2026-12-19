@@ -5,10 +5,10 @@ import java.net.URI;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 import org.apache.http.Header;
@@ -54,7 +54,6 @@ public final class TouchApiClient implements AutoCloseable {
     private final TokenProvider tokens;
     private final CloseableHttpClient http;
     private final Duration requestTimeout;
-    private final ScheduledThreadPoolExecutor timeouts;
     private final JsonMapper json = JsonMapper.builder().build();
 
     public TouchApiClient(URI base, TokenProvider tokens) {
@@ -72,8 +71,6 @@ public final class TouchApiClient implements AutoCloseable {
                 .setRedirectsEnabled(false)
                 .build();
         this.requestTimeout = connectTimeout.plus(readTimeout);
-        this.timeouts = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().daemon().name("operator-request-timeout").factory());
-        timeouts.setRemoveOnCancelPolicy(true);
         // The operator's server closes idle keep-alive connections after 60s; don't reuse ours that long, so
         // a request never races that close (retries are off, it would surface as a failure).
         PoolingHttpClientConnectionManager pool = new PoolingHttpClientConnectionManager(
@@ -114,16 +111,30 @@ public final class TouchApiClient implements AutoCloseable {
         return URI.create(base + "/v1/builders/" + name + "/" + action);
     }
 
+    /**
+     * Bounds the whole request: the read timeout starts over with every byte, and nothing interrupts a name
+     * lookup, so that one is left behind on its own thread.
+     */
     private TouchApiResponse call(HttpRequestBase request) {
+        FutureTask<TouchApiResponse> answer = new FutureTask<>(() -> execute(request));
+        Thread.startVirtualThread(answer);
+        try {
+            return answer.get(requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            request.abort();
+            return Failure.of(Kind.UNREACHABLE, 0, "no complete answer within " + requestTimeout.toMillis() + "ms");
+        } catch (InterruptedException e) {
+            request.abort();
+            Thread.currentThread().interrupt();
+            return Failure.of(Kind.UNREACHABLE, 0, "interrupted");
+        } catch (ExecutionException e) {
+            throw new IllegalStateException(e.getCause());
+        }
+    }
+
+    private TouchApiResponse execute(HttpRequestBase request) {
         request.setHeader("Authorization", "Bearer " + tokens.token());
         request.setHeader("Accept", "application/json");
-        ScheduledFuture<?> timeout;
-        try {
-            // The read timeout starts over with every byte; this one bounds the whole request.
-            timeout = timeouts.schedule(request::abort, requestTimeout.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (RejectedExecutionException e) {
-            return Failure.of(Kind.UNREACHABLE, 0, "client closed");
-        }
         try (CloseableHttpResponse response = http.execute(request)) {
             int status = response.getStatusLine().getStatusCode();
             byte[] body = read(response.getEntity());
@@ -139,8 +150,6 @@ public final class TouchApiClient implements AutoCloseable {
         } catch (IllegalStateException e) {
             // Pool already shut down (router stopping): don't leak a RuntimeException into the health report.
             return Failure.of(Kind.UNREACHABLE, 0, "client closed");
-        } finally {
-            timeout.cancel(false);
         }
     }
 
@@ -209,7 +218,6 @@ public final class TouchApiClient implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        timeouts.shutdownNow();
         http.close();
     }
 
