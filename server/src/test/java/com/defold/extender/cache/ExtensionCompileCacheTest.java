@@ -6,6 +6,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.env.MockEnvironment;
 
@@ -270,16 +271,16 @@ public class ExtensionCompileCacheTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 10, 90, -1})
-    public void aDamagedEntryIsRemovedAndBuiltAgain(int length) throws Exception {
+    @CsvSource({"0, 0", "10, 0", "89, 0", "90, 0", "90, 7", "90, 25", "90, 26", "90, 89"})
+    public void aDamagedEntryIsRemovedAndBuiltAgain(int length, int damaged) throws Exception {
         ExtensionCompileCache cache = cache(1024);
         Path output = temporary.resolve("first.a");
         cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive"));
         Path entries = temporary.resolve("cache/native-archives-v1").resolve(FAMILY);
         byte[] content = Files.readAllBytes(entries.resolve(DIRECT + ".a"));
-        assertTrue(content.length > 90);
-        content[0]++;
-        Files.write(entries.resolve(DIRECT + ".a"), length < 0 ? content : Arrays.copyOf(content, length));
+        assertEquals(90, content.length);
+        content[damaged] = (byte) (content[damaged] == '9' ? '0' : '9');
+        Files.write(entries.resolve(DIRECT + ".a"), Arrays.copyOf(content, length));
 
         Path second = temporary.resolve("second.a");
         assertFalse(cache.restore(FAMILY, DIRECT, second).isPresent());
@@ -373,6 +374,20 @@ public class ExtensionCompileCacheTest {
         assertTrue(Files.exists(other));
         assertEquals(1, registry.get("extender.service.extensionCache.error").tag("operation", "cleanup").counter().count());
         assertEquals(4096, registry.get("extender.service.extensionCache.size").gauge().value());
+    }
+
+    @Test
+    public void cleanupFollowsALinkToItsOwnDirectory() throws Exception {
+        ExtensionCompileCache cache = cache(1 << 20);
+        Path output = temporary.resolve("output.a");
+        Path entries = temporary.resolve("cache/native-archives-v1");
+        Files.createDirectories(temporary.resolve("volume"));
+        Files.createDirectories(entries.getParent());
+        Files.createSymbolicLink(entries, temporary.resolve("volume"));
+        cache.buildOrRestore(FAMILY, DIRECT, null, output, () -> writeArchive(output, "archive"));
+        Files.setLastModifiedTime(entries.resolve(FAMILY).resolve(DIRECT + ".a"), FileTime.fromMillis(1000));
+        cache.cleanup();
+        assertFalse(Files.exists(entries.resolve(FAMILY).resolve(DIRECT + ".a")));
     }
 
     private static Reason writeArchive(Path output, String contents) throws IOException {

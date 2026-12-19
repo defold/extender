@@ -23,6 +23,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.security.DigestInputStream;
+import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -57,11 +58,10 @@ public class ExtensionCompileCache {
     private static final Logger LOGGER = LoggerFactory.getLogger(ExtensionCompileCache.class);
     private static final String KEY_PATTERN = "[0-9a-f]{64}";
     private static final int KEY_LENGTH = 64;
-    // An entry is the archive followed by its SHA-256 and how long it took to build, in one file,
-    // so that no reader can find one without the other.
-    private static final String TRAILER_FORMAT = "%s %019d\n";
-    private static final String TRAILER_PATTERN = KEY_PATTERN + " \\d{19}\n";
-    private static final int TRAILER_LENGTH = KEY_LENGTH + 21;
+    // An entry is the archive, how long it took to build and the SHA-256 of both, in one file,
+    // so that no reader can find one without the others.
+    private static final String COMPILE_MILLIS_FORMAT = "%019d";
+    private static final int COMPILE_MILLIS_LENGTH = 19;
     private static final String ENTRY_PATTERN = KEY_PATTERN + "\\.(?:a|ref)|publish-.*\\.tmp";
     private static final long DISK_BLOCK = 4096;
     private static final long TEMPORARY_TTL_MILLIS = TimeUnit.HOURS.toMillis(1);
@@ -156,14 +156,10 @@ public class ExtensionCompileCache {
         try {
             Object file = fileKey(entry);
             try (FileChannel channel = FileChannel.open(entry, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                markUsed(entry);
                 OptionalLong compileMillis = copyVerified(channel, output);
-                if (compileMillis.isPresent()) {
-                    markUsed(entry);
-                } else if (Objects.equals(file, fileKey(entry))) {
-                    // Otherwise another job has replaced it already.
-                    LOGGER.warn("Removing the damaged extension cache entry {}", entry);
-                    countError("checksum");
-                    Files.deleteIfExists(entry);
+                if (compileMillis.isEmpty()) {
+                    removeDamaged(entry, file);
                 }
                 return compileMillis;
             }
@@ -176,13 +172,34 @@ public class ExtensionCompileCache {
         }
     }
 
+    // Entries are replaced and removed under one lock, so that nothing removes an entry it has not looked at.
+    private synchronized void publish(Path temporary, Path target) throws IOException {
+        Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private synchronized void removeDamaged(Path entry, Object file) throws IOException {
+        if (Objects.equals(file, fileKey(entry))) {
+            LOGGER.warn("Removing the damaged extension cache entry {}", entry);
+            countError("checksum");
+            Files.deleteIfExists(entry);
+        }
+    }
+
+    private synchronized boolean removeUnused(Entry entry) throws IOException {
+        if (Files.getLastModifiedTime(entry.path(), LinkOption.NOFOLLOW_LINKS).toMillis() != entry.lastUsed()) {
+            return false;
+        }
+        Files.delete(entry.path());
+        return true;
+    }
+
     private static Object fileKey(Path path) throws IOException {
         return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
     }
 
-    /** Leaves the output alone and returns nothing unless the archive has the checksum stored with it. */
+    /** Leaves the output alone and returns nothing unless the entry has the checksum stored with it. */
     private static OptionalLong copyVerified(FileChannel entry, Path output) throws IOException {
-        long size = entry.size() - TRAILER_LENGTH;
+        long size = entry.size() - COMPILE_MILLIS_LENGTH - KEY_LENGTH;
         if (size < 0) {
             return OptionalLong.empty();
         }
@@ -190,16 +207,17 @@ public class ExtensionCompileCache {
         Path temporary = temporary(output);
         try {
             MessageDigest digest = digest();
-            InputStream input = Channels.newInputStream(entry);
+            InputStream input = new DigestInputStream(Channels.newInputStream(entry), digest);
             try (OutputStream target = Files.newOutputStream(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                IOUtils.copyLarge(new DigestInputStream(input, digest), target, 0, size);
+                IOUtils.copyLarge(input, target, 0, size);
             }
-            String trailer = new String(input.readNBytes(TRAILER_LENGTH), StandardCharsets.US_ASCII);
-            if (!trailer.matches(TRAILER_PATTERN) || !trailer.startsWith(HexFormat.of().formatHex(digest.digest()))) {
+            String compileMillis = new String(input.readNBytes(COMPILE_MILLIS_LENGTH), StandardCharsets.US_ASCII);
+            String checksum = HexFormat.of().formatHex(digest.digest());
+            if (!checksum.equals(new String(input.readNBytes(KEY_LENGTH), StandardCharsets.US_ASCII))) {
                 return OptionalLong.empty();
             }
             Files.move(temporary, output, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            return OptionalLong.of(Long.parseLong(trailer.substring(KEY_LENGTH + 1).strip()));
+            return OptionalLong.of(Long.parseLong(compileMillis));
         } finally {
             deleteTemporary(temporary);
         }
@@ -234,7 +252,8 @@ public class ExtensionCompileCache {
             buildLock.lock.lockInterruptibly();
             locked = true;
             if (buildLock.built) {
-                // The archive is in the cache by now, or the jobs can't share it and compile side by side.
+                // The archive is in the cache by now. If the first job failed or could not share it,
+                // the others compile side by side.
                 buildLock.lock.unlock();
                 locked = false;
             } else {
@@ -318,13 +337,14 @@ public class ExtensionCompileCache {
             Path temporary = temporary(target);
             try {
                 MessageDigest digest = digest();
-                try (InputStream input = new DigestInputStream(Files.newInputStream(output, LinkOption.NOFOLLOW_LINKS), digest);
-                        OutputStream entry = Files.newOutputStream(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                try (InputStream input = Files.newInputStream(output, LinkOption.NOFOLLOW_LINKS);
+                        OutputStream entry = new DigestOutputStream(Files.newOutputStream(temporary,
+                                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), digest)) {
                     input.transferTo(entry);
-                    entry.write(String.format(Locale.ROOT, TRAILER_FORMAT, HexFormat.of().formatHex(digest.digest()), compileMillis)
-                            .getBytes(StandardCharsets.US_ASCII));
+                    entry.write(String.format(Locale.ROOT, COMPILE_MILLIS_FORMAT, compileMillis).getBytes(StandardCharsets.US_ASCII));
+                    entry.write(HexFormat.of().formatHex(digest.digest()).getBytes(StandardCharsets.US_ASCII));
                 }
-                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                publish(temporary, target);
             } finally {
                 deleteTemporary(temporary);
             }
@@ -345,7 +365,7 @@ public class ExtensionCompileCache {
         Path temporary = temporary(alias);
         try {
             Files.writeString(temporary, artifactKey, StandardCharsets.US_ASCII, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-            Files.move(temporary, alias, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            publish(temporary, alias);
         } catch (IOException | SecurityException e) {
             LOGGER.warn("Could not publish extension cache alias {}", family, e);
             countError("store");
@@ -371,7 +391,7 @@ public class ExtensionCompileCache {
         List<Path> unusedFamilies = new ArrayList<>();
         List<Exception> failures = new ArrayList<>();
         try {
-            Files.walkFileTree(directory, new SimpleFileVisitor<>() {
+            Files.walkFileTree(directory.toRealPath(), new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attributes) {
                     if (path.getFileName().toString().matches(KEY_PATTERN) && attributes.lastModifiedTime().toMillis() < unusedSince) {
@@ -440,12 +460,10 @@ public class ExtensionCompileCache {
                 continue;
             }
             try {
-                if (Files.getLastModifiedTime(entry.path(), LinkOption.NOFOLLOW_LINKS).toMillis() != entry.lastUsed()) {
-                    // A job has used it since it was listed.
-                    continue;
+                // A job may have used it since it was listed.
+                if (removeUnused(entry)) {
+                    left -= entry.size();
                 }
-                Files.delete(entry.path());
-                left -= entry.size();
             } catch (NoSuchFileException e) {
                 left -= entry.size();
             } catch (IOException | SecurityException e) {

@@ -1467,12 +1467,8 @@ class Extender {
         // seed an exact-input hit if the compiler confirms all dependencies are covered.
         try {
             ExtensionCompileCache.Result result = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(), effectiveKey,
-                    archive.toPath(), () -> {
-                        if (directOnly) {
-                            return compileWithDependencyCheck(extensionName, commands, plan.objects(), keys, archive, archiveContext);
-                        }
-                        return compileAndArchive(extensionName, commands, plan.objects(), archive, archiveContext);
-                    });
+                    archive.toPath(), () -> compileWithDependencyCheck(extensionName, commands, plan.objects(), keys,
+                            probe.dependencies(), archive, archiveContext));
             reportCachedExtension(extensionName, commands.size(), result, start);
             return Optional.empty();
         } catch (IOException e) {
@@ -1522,8 +1518,9 @@ class Extender {
         return ExtensionCompileCache.holdsExactly(archive.toPath(), objects) ? null : Reason.UNEXPECTED_MEMBERS;
     }
 
+    // probed is what the preprocessor read for the effective key, or null without one.
     private Reason compileWithDependencyCheck(String extensionName, List<String> commands, List<String> objects,
-            ExtensionCompileFingerprint.Keys keys, File archive, Map<String, Object> archiveContext)
+            ExtensionCompileFingerprint.Keys keys, List<Set<Path>> probed, File archive, Map<String, Object> archiveContext)
             throws IOException, InterruptedException, ExtenderException {
         List<Path> dependencies = new ArrayList<>();
         try {
@@ -1531,15 +1528,17 @@ class Extender {
             for (String command : commands) {
                 Path depfile = Files.createTempFile(buildState.buildDir.toPath(), "extension-deps-", ".d");
                 dependencies.add(depfile);
-                checkedCommands.add(command + " -Werror=date-time -MD -MT extender -MF "
+                checkedCommands.add(command + (probed == null ? " -Werror=date-time" : "") + " -MD -MT extender -MF "
                         + CommandLineTokenizer.escapeWhitespace(depfile.toAbsolutePath().toString()));
             }
             Reason reason = compileAndArchive(extensionName, checkedCommands, objects, archive, archiveContext);
             if (reason != null) {
                 return reason;
             }
-            return dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path))
-                    ? null : Reason.UNCOVERED_HEADER;
+            // A header can give the compiler another text than the preprocessor, for example once an object
+            // of this extension exists. The effective key stands for the text of the preprocessor only.
+            return extensionCompileFingerprint.coveredDependencies(keys, dependencies)
+                    .filter(compiled -> probed == null || probed.equals(compiled)).isPresent() ? null : Reason.UNCOVERED_HEADER;
         } finally {
             dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
         }
@@ -1552,15 +1551,19 @@ class Extender {
         processExecutor.putLog(message + "\n");
     }
 
-    private record ExtensionProbe(String key, Reason failure) {}
+    private record ExtensionProbe(String key, List<Set<Path>> dependencies, Reason failure) {
+        private static ExtensionProbe failed(Reason reason) {
+            return new ExtensionProbe(null, null, reason);
+        }
+    }
 
     private ExtensionProbe preprocessExtension(ExtensionCompileFingerprint.Keys keys) throws InterruptedException {
         long timeout = extensionCompileCache.probeTimeoutMillis();
         if (timeout <= 0) {
-            return new ExtensionProbe(null, Reason.PROBE_TIMEOUT);
+            return ExtensionProbe.failed(Reason.PROBE_TIMEOUT);
         }
         if (keys.probes().isEmpty()) {
-            return new ExtensionProbe(null, Reason.PROBE_FAILED);
+            return ExtensionProbe.failed(Reason.PROBE_FAILED);
         }
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
         List<Path> outputs = new ArrayList<>();
@@ -1598,20 +1601,21 @@ class Extender {
                 }
             }
             if (System.nanoTime() >= deadline) {
-                return new ExtensionProbe(null, Reason.PROBE_TIMEOUT);
+                return ExtensionProbe.failed(Reason.PROBE_TIMEOUT);
             }
-            if (!dependencies.stream().allMatch(path -> extensionCompileFingerprint.coversDependencies(keys, path))) {
-                return new ExtensionProbe(null, Reason.UNCOVERED_HEADER);
+            Optional<List<Set<Path>>> probed = extensionCompileFingerprint.coveredDependencies(keys, dependencies);
+            if (probed.isEmpty()) {
+                return ExtensionProbe.failed(Reason.UNCOVERED_HEADER);
             }
-            return new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs), Reason.TIME_OR_INCLUDE_MARKER);
+            return new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs), probed.get(), Reason.TIME_OR_INCLUDE_MARKER);
         } catch (ExecutionException e) {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
             Throwable cause = e.getCause();
-            return new ExtensionProbe(null, cause instanceof CommandTimeoutException || cause instanceof TimeoutException
+            return ExtensionProbe.failed(cause instanceof CommandTimeoutException || cause instanceof TimeoutException
                     ? Reason.PROBE_TIMEOUT : Reason.PROBE_FAILED);
         } catch (IOException e) {
             LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
-            return new ExtensionProbe(null, Reason.IO_ERROR);
+            return ExtensionProbe.failed(Reason.IO_ERROR);
         } finally {
             dependencies.forEach(path -> FileUtils.deleteQuietly(path.toFile()));
             for (Path output : outputs) {

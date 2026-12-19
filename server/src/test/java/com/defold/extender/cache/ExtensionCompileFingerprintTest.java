@@ -5,12 +5,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -18,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 public class ExtensionCompileFingerprintTest {
     private static final String SDK = "0123456789012345678901234567890123456789";
@@ -99,15 +106,83 @@ public class ExtensionCompileFingerprintTest {
         Path deps = job.resolve("build/main.d");
         String rule = "extender: upload/A/src/main.cpp \\\n ";
         Files.writeString(deps, rule + "upload/A/include/value.h\n");
-        assertTrue(fingerprint.coversDependencies(keys, deps));
+        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isPresent());
 
         Path external = Files.writeString(directory.resolve("external.h"), "#define VALUE 1\n");
         Files.writeString(deps, rule + external.toString().replace('\\', '/') + "\n");
-        assertFalse(fingerprint.coversDependencies(keys, deps));
+        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
         Files.writeString(external, "#define VALUE 2\n");
-        assertFalse(fingerprint.coversDependencies(keys, deps));
+        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
         Files.writeString(deps, "");
-        assertFalse(fingerprint.coversDependencies(keys, deps));
+        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+    }
+
+    @Test
+    public void filesOfTheJobMustBeInTheKeysAsTheyAre() throws IOException, NotCacheableException {
+        Path job = job("job");
+        ExtensionCompileFingerprint fingerprint = fingerprint(job);
+        ExtensionCompileFingerprint.Keys keys = keys(fingerprint, job, 0, "-DVALUE=1");
+        Path deps = Files.writeString(job.resolve("build/main.d"), "extender: upload/A/src/main.cpp upload/A/include/value.h\n");
+        assertEquals(List.of(Set.of(job.resolve("upload/A/src/main.cpp"), job.resolve("upload/A/include/value.h"))),
+            fingerprint.coveredDependencies(keys, List.of(deps)).orElseThrow());
+
+        Files.writeString(job.resolve("upload/A/include/value.h"), "#define SOMETHING 2\n");
+        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+
+        Files.writeString(job.resolve("upload/A/include/new.h"), "\n");
+        Files.writeString(deps, "extender: upload/A/src/main.cpp upload/A/include/new.h\n");
+        assertTrue(fingerprint.coveredDependencies(keys, List.of(deps)).isEmpty());
+    }
+
+    @Test
+    public void aBackslashInAFileNameIsNotADirectory() throws IOException, NotCacheableException {
+        assumeTrue(File.separatorChar == '/');
+        Path first = job("first");
+        Path second = job("second");
+        for (Path job : List.of(first, second)) {
+            Files.createDirectories(job.resolve("upload/A/include/optional"));
+        }
+        Files.writeString(first.resolve("upload/A/include/optional\\value.h"), "\n");
+        Files.writeString(second.resolve("upload/A/include/optional/value.h"), "\n");
+        assertNotEquals(keys(first, 0, "-DVALUE=1").direct(), keys(second, 0, "-DVALUE=1").direct());
+    }
+
+    @Test
+    public void filesOfTheNdkAreNotNamed() throws IOException {
+        Path job = job("job");
+        Path include = Files.createDirectories(directory.resolve("ndk/include"));
+        Files.writeString(include.resolve("internal.h"), "const char *date = __DATE__;\n");
+        ExtensionCompileFingerprint fingerprint = new ExtensionCompileFingerprint(job, job.resolve("upload"), directory.resolve("sdk"),
+            SDK, "ndk-test-v1", Map.of("NDK_PATH", directory.resolve("ndk").toString()), "arm64-android");
+        NotCacheableException error = assertThrows(NotCacheableException.class, () -> keys(fingerprint, job, 0, "-I" + include));
+        assertEquals(Reason.TIME_OR_INCLUDE_MARKER, error.reason());
+        assertEquals("outside the job", error.getMessage());
+    }
+
+    @Test
+    public void anUnreadableDirectoryIsAnIOException() throws IOException {
+        Path job = job("job");
+        Path unreadable = Files.createDirectories(job.resolve("upload/A/unreadable"));
+        Files.setPosixFilePermissions(unreadable, Set.of());
+        try {
+            assumeFalse(Files.isReadable(unreadable), "root can read everything");
+            assertThrows(IOException.class, () -> keys(job, 0, "-DVALUE=1"));
+        } finally {
+            Files.setPosixFilePermissions(unreadable, PosixFilePermissions.fromString("rwxr-xr-x"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {".incbin \\\"a.bin\\\"|true", ".INCBIN \\\"a.bin\\\"|true", ".inc\" \"bin \\\"a.bin\\\"|true",
+        ".Include \\\"a.s\\\"|true", "names.includes(1)|false"})
+    public void assemblerIncludesBypassCache(String text, boolean declined) throws IOException, NotCacheableException {
+        Path job = job("job");
+        Files.writeString(job.resolve("upload/A/src/main.cpp"), "__asm__(\"" + text + "\");\n");
+        if (declined) {
+            assertNotCacheable(Reason.TIME_OR_INCLUDE_MARKER, () -> keys(job, 0, "-DVALUE=1"));
+        } else {
+            assertNotNull(keys(job, 0, "-DVALUE=1"));
+        }
     }
 
     @Test

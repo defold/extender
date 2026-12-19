@@ -7,8 +7,10 @@ import com.defold.extender.process.CommandLineTokenizer;
 import com.defold.extender.process.ProcessSandbox;
 import com.defold.extender.services.DataCacheService;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -18,10 +20,14 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /** Fingerprints compilation inputs, reading an unchanged file once per job. Unknown actions use the normal compiler. */
@@ -31,6 +37,8 @@ public final class ExtensionCompileFingerprint {
     private record FileDigest(Map<String, Object> version, String hash, boolean unsafe) {}
 
     private static final List<String> SEARCH_OPTIONS = List.of("-I", "-isystem", "-iquote", "-idirafter", "-F", "-iframework");
+    // Assemblers ignore the case of a directive, and the preprocessor leaves adjacent literals apart.
+    private static final Pattern ASSEMBLER_INCLUDE = Pattern.compile("(?i)\\.inc(?:(?:bin|lude)\\b|\"\\s*\")");
     private static final List<String> COMPILE_FLAGS = List.of("-fpic", "-fPIC", "-ffunction-sections", "-fdata-sections",
             "-fstack-protector", "-fstack-protector-strong", "-fomit-frame-pointer", "-fno-omit-frame-pointer",
             "-fno-strict-aliasing", "-funwind-tables", "-fno-exceptions", "-fexceptions", "-fno-rtti", "-frtti",
@@ -295,7 +303,23 @@ public final class ExtensionCompileFingerprint {
         return new Keys(familyKey, hex(search), List.copyOf(probes), searchDirectories.stream().distinct().toList());
     }
 
-    public boolean coversDependencies(Keys keys, Path depfile) {
+    /**
+     * The files the compiler read or looked up according to each depfile, or nothing if the keys
+     * may not cover one of them.
+     */
+    public Optional<List<Set<Path>>> coveredDependencies(Keys keys, List<Path> depfiles) {
+        List<Set<Path>> result = new ArrayList<>();
+        for (Path depfile : depfiles) {
+            Set<Path> dependencies = coveredDependencies(keys, depfile);
+            if (dependencies == null) {
+                return Optional.empty();
+            }
+            result.add(dependencies);
+        }
+        return Optional.of(result);
+    }
+
+    private Set<Path> coveredDependencies(Keys keys, Path depfile) {
         // A compiler-generated Make rule with a fixed target. Decline unfamiliar Make
         // escaping instead of guessing which file the compiler actually opened.
         int limit = 4 * 1024 * 1024;
@@ -305,22 +329,31 @@ public final class ExtensionCompileFingerprint {
                     .replace("\\\r\n", " ").replace("\\\n", " ").strip();
             if (bytes.length > limit || !rule.startsWith("extender: ") || rule.indexOf('\n') >= 0
                     || rule.indexOf('\\') >= 0 || rule.indexOf('$') >= 0 || rule.indexOf('#') >= 0) {
-                return false;
+                return null;
             }
+            Set<Path> dependencies = new HashSet<>();
             for (String name : rule.substring("extender: ".length()).strip().split("\\s+")) {
                 Path path = job.resolve(name);
                 Path normalized = path.normalize();
                 if (keys.dependencyRoots().stream().noneMatch(normalized::startsWith)
                         || normalized.equals(upload.resolve(DataCacheService.FILE_CACHE_INFO_FILE))
                         || normalized.equals(upload.resolve(ExtenderConst.SOURCE_CODE_ARCHIVE_MAGIC_NAME))
-                        || !path.toRealPath().equals(normalized)) {
-                    return false;
+                        || !path.toRealPath().equals(normalized)
+                        || normalized.startsWith(job) && !normalized.startsWith(sdk) && !unchanged(normalized)) {
+                    return null;
                 }
+                dependencies.add(normalized);
             }
-            return true;
+            return dependencies;
         } catch (IOException | IllegalArgumentException e) {
-            return false;
+            return null;
         }
+    }
+
+    /** Whether the keys hold what is in the file now. */
+    private boolean unchanged(Path path) throws IOException {
+        FileDigest hashed = files.get(path);
+        return hashed != null && hashed.hash().equals(fileDigest(path).hash());
     }
 
     public String effective(Keys keys, List<Path> preprocessedOutputs) throws IOException {
@@ -350,31 +383,33 @@ public final class ExtensionCompileFingerprint {
             return "missing";
         }
         if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-            throw new NotCacheableException(Reason.FILE, pathName(directory));
+            throw new NotCacheableException(Reason.FILE, shownName(directory));
         }
         MessageDigest result = digest();
         try (Stream<Path> entries = Files.walk(directory)) {
             for (Path path : entries.sorted(Comparator.comparing(p -> directory.relativize(p).toString())).toList()) {
                 if (Files.isSymbolicLink(path)) {
-                    throw new NotCacheableException(Reason.FILE, pathName(path));
+                    throw new NotCacheableException(Reason.FILE, shownName(path));
                 }
                 if (path.equals(upload.resolve(DataCacheService.FILE_CACHE_INFO_FILE))
                         || path.equals(upload.resolve(ExtenderConst.SOURCE_CODE_ARCHIVE_MAGIC_NAME))) {
                     continue;
                 }
-                add(result, directory.relativize(path).toString().replace('\\', '/'));
+                add(result, slashes(directory.relativize(path)));
                 if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
                     add(result, "directory");
                 } else if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
                     FileDigest file = fileDigest(path);
                     if (file.unsafe()) {
-                        throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, pathName(path));
+                        throw new NotCacheableException(Reason.TIME_OR_INCLUDE_MARKER, shownName(path));
                     }
                     add(result, file.hash());
                 } else {
-                    throw new NotCacheableException(Reason.FILE, pathName(path));
+                    throw new NotCacheableException(Reason.FILE, shownName(path));
                 }
             }
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         }
         return hex(result);
     }
@@ -411,7 +446,7 @@ public final class ExtensionCompileFingerprint {
         if (Files.isRegularFile(candidate)) {
             return candidate.toRealPath();
         }
-        for (String directory : environment.getOrDefault("PATH", "").split(java.io.File.pathSeparator)) {
+        for (String directory : environment.getOrDefault("PATH", "").split(File.pathSeparator)) {
             candidate = Path.of(directory).resolve(executable);
             if (Files.isRegularFile(candidate)) {
                 return candidate.toRealPath();
@@ -427,12 +462,22 @@ public final class ExtensionCompileFingerprint {
     private String pathName(Path path) {
         Path absolute = absolute(path);
         if (absolute.startsWith(sdk)) {
-            return "$SDK/" + sdk.relativize(absolute).toString().replace('\\', '/');
+            return "$SDK/" + slashes(sdk.relativize(absolute));
         }
         if (absolute.startsWith(job)) {
-            return "$JOB/" + job.relativize(absolute).toString().replace('\\', '/');
+            return "$JOB/" + slashes(job.relativize(absolute));
         }
-        return absolute.toString().replace('\\', '/');
+        return slashes(absolute);
+    }
+
+    // A backslash is a part of the name where it does not separate directories.
+    private static String slashes(Path path) {
+        return path.toString().replace(File.separatorChar, '/');
+    }
+
+    // The log of the job shows this.
+    private String shownName(Path path) {
+        return path.startsWith(job) ? pathName(path) : "outside the job";
     }
 
     private static String searchOption(String argument) {
@@ -462,7 +507,7 @@ public final class ExtensionCompileFingerprint {
             result.update(buffer, 0, count);
             String text = tail + new String(buffer, 0, count, StandardCharsets.ISO_8859_1);
             unsafe |= text.contains("__TIME__") || text.contains("__DATE__") || text.contains("__TIMESTAMP__")
-                    || text.contains(".incbin") || text.contains(".include");
+                    || ASSEMBLER_INCLUDE.matcher(text).find();
             tail = text.substring(Math.max(0, text.length() - 32));
         }
         return unsafe;

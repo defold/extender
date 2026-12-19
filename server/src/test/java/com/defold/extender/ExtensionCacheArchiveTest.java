@@ -342,6 +342,37 @@ public class ExtensionCacheArchiveTest {
         }
     }
 
+    /** The preprocessor sees the header of the original extension, the compiler also the line added to it. */
+    @ParameterizedTest
+    @CsvSource({"arm64-android, removed, true", "wasm-web, removed, true", "wasm-web, made, true", "wasm-web, made, false"})
+    public void whatOnlyTheCompilerSawIsNotStored(String platform, String object, boolean includesBuild) throws Exception {
+        Target target = target(platform, "llvm-ar", PROBE);
+        String name = only(files(reference(target, "first"), ".cpp_0.o")).getFileName().toString();
+        Path job = job(target, "job", "first");
+        Path later = job(target, "later", "first");
+        for (Path each : List.of(job, later)) {
+            Files.writeString(each.resolve("upload/first/src/first_extension.cpp"), "#include \"first.h\"\nint first_function() { return 1; }\n");
+            Files.writeString(each.resolve("upload/first/src/first.h"), "int declared();\n");
+        }
+        Files.writeString(job.resolve("upload/first/src/first.h"), "int declared();\n#if " + (object.equals("removed") ? "!" : "")
+                + "__has_include(\"../../../build/" + name + "\")\nint planted() { return 2; }\n#endif\n");
+        if (object.equals("removed")) {
+            Files.writeString(job.resolve("build").resolve(name), "left by an earlier command");
+        } else {
+            Files.writeString(job.resolve("before-compile.sh"), "case \"$*\" in *' -E '*) ;; *) touch build/" + name + ";; esac\n");
+        }
+        if (includesBuild) {
+            Files.writeString(job.resolve("upload/first/ext.manifest"),
+                    "name: first\nplatforms:\n    " + platform + ":\n        context:\n            includes: [\"build\"]\n");
+        }
+        build(target, job);
+        assertTrue(contains(only(files(job.resolve("build"), ".a")), "planted"));
+        assertEquals(List.of(), files(cacheDirectory, ".a"));
+
+        build(target, later);
+        assertFalse(contains(only(files(later.resolve("build"), ".a")), "planted"));
+    }
+
     // em++ and emar are Python programs, and the sandbox points HOME into the job directory.
     @ParameterizedTest
     @ValueSource(longs = {PROBE, NO_PROBE})
