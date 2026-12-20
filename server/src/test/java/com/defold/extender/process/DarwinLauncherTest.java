@@ -1,6 +1,7 @@
 package com.defold.extender.process;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -8,6 +9,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -113,6 +115,48 @@ public class DarwinLauncherTest {
                 SandboxPolicy.toolchain().withReadWriteExecPaths(List.of(plugins.toString()))));
     }
 
+    private static void compile(Path source, Path output, String... flags) throws Exception {
+        List<String> command = new ArrayList<>(List.of("/usr/bin/cc", "-o", output.toString(), source.toString()));
+        command.addAll(List.of(flags));
+        Process cc = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String out = new String(cc.getInputStream().readAllBytes());
+        assertTrue(cc.waitFor(2, TimeUnit.MINUTES) && cc.exitValue() == 0, "cc failed: " + out);
+    }
+
+    /**
+     * Loading a library runs its code just as running a binary does, so the writable job directory
+     * must not allow that either: a tool of the toolchain can be led to a library of the build
+     * through its input files. The path granted read-write-exec keeps the right, for the same
+     * reason it can run what it builds.
+     */
+    @Test
+    public void writableJobDirCannotLoadALibraryButANestedExecGrantCan(@TempDir Path jobDir) throws Exception {
+        Path plugins = Files.createDirectory(jobDir.resolve("plugins"));
+        Path loaderSource = Files.writeString(jobDir.resolve("loader.c"),
+                "#include <dlfcn.h>\n#include <stdio.h>\n"
+                + "int main(int argc, char** argv) {\n"
+                + "  (void)argc;\n"
+                + "  if (!dlopen(argv[1], RTLD_NOW)) { puts(dlerror()); return 1; }\n"
+                + "  puts(\"library-loaded\");\n  return 0;\n}\n");
+        Path librarySource = Files.writeString(jobDir.resolve("library.c"), "int library_value(void) { return 42; }\n");
+        Path loader = plugins.resolve("loader");
+        compile(loaderSource, loader);
+        Path inJobDir = jobDir.resolve("libinjobdir.dylib");
+        Path inPlugins = plugins.resolve("libinplugins.dylib");
+        compile(librarySource, inJobDir, "-dynamiclib");
+        compile(librarySource, inPlugins, "-dynamiclib");
+        SandboxPolicy policy = SandboxPolicy.toolchain().withReadWriteExecPaths(List.of(plugins.toString()));
+
+        ProcessExecutor denied = executor(jobDir);
+        IOException e = assertThrows(IOException.class, () -> denied.execute(List.of(loader.toString(), inJobDir.toString()), policy));
+        assertTrue(e.getMessage().contains("dlopen"), e.getMessage());
+        assertFalse(denied.getOutput().contains("library-loaded"), denied.getOutput());
+
+        ProcessExecutor allowed = executor(jobDir);
+        allowed.execute(List.of(loader.toString(), inPlugins.toString()), policy);
+        assertTrue(allowed.getOutput().contains("library-loaded"), allowed.getOutput());
+    }
+
     @Test
     public void systemTreesAreReadOnly(@TempDir Path jobDir) {
         ProcessExecutor pe = executor(jobDir);
@@ -213,10 +257,11 @@ public class DarwinLauncherTest {
         configuration.setReadWritePaths(List.of("/dev"));
         ProcessSandbox sandbox = new ProcessSandbox(configuration);
 
-        // a backgrounded straggler in the same process group keeps the launcher's cleanup
-        // (kill + reap) doing real work for a moment after the command itself has exited 0
+        // The command waits until its stdin closes, so it cannot finish before the test is ready.
+        // The launcher kills the straggler, which shares the command's process group, only after
+        // it has taken the command's exit status: its death marks the start of the cleanup.
         ProcessSandbox.Launch launch = sandbox.prepare(
-                List.of("/bin/sh", "-c", "(sleep 2 &); exit 0"),
+                List.of("/bin/sh", "-c", "sleep 120 & echo $! > straggler.pid; read go; exit 0"),
                 jobDir.toFile(), Map.of(), SandboxPolicy.toolchain());
 
         ProcessBuilder pb = new ProcessBuilder(launch.argv());
@@ -230,27 +275,35 @@ public class DarwinLauncherTest {
         pb.environment().clear();
         pb.environment().putAll(launch.env());
         Process p = pb.start();
+        ProcessHandle straggler = null;
         try {
-            // the launcher's direct child is the command itself (sandbox-exec execs into it,
-            // which replaces the process image but keeps the pid); watch that specific pid
-            // rather than a signal from inside it, so the launcher's own waitpid() is what
-            // decides the timing, not a race against the last bit of the command's own work
-            long deadline = System.currentTimeMillis() + 5000;
-            ProcessHandle child = null;
-            while (child == null && System.currentTimeMillis() < deadline) {
-                child = p.children().findFirst().orElse(null);
+            Path pidFile = jobDir.resolve("straggler.pid");
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (!Files.exists(pidFile) || !Files.readString(pidFile).endsWith("\n")) {
+                assertTrue(p.isAlive(), "launcher exited before the command started");
+                assertTrue(System.currentTimeMillis() < deadline, "command never started");
+                Thread.sleep(10);
             }
-            assertTrue(child != null, "launcher never reported a child process");
-            while (child.isAlive() && System.currentTimeMillis() < deadline) {
+            straggler = ProcessHandle.of(Long.parseLong(Files.readString(pidFile).trim())).orElseThrow();
+
+            p.getOutputStream().close();
+            deadline = System.currentTimeMillis() + 30_000;
+            while (straggler.isAlive()) {
                 // busy-wait: any added delay here risks missing the narrow cleanup window
+                assertTrue(System.currentTimeMillis() < deadline, "launcher never cleaned up");
             }
-            assertTrue(!child.isAlive(), "command never exited");
             p.destroy();
 
-            assertTrue(p.waitFor(10, TimeUnit.SECONDS), "launcher did not exit");
+            assertTrue(p.waitFor(30, TimeUnit.SECONDS), "launcher did not exit");
             assertEquals(0, p.exitValue(), "a late SIGTERM must not override the command's own successful exit");
         } finally {
+            // SIGTERM first: the launcher then kills the whole group, SIGKILL would orphan it
+            p.destroy();
+            p.waitFor(10, TimeUnit.SECONDS);
             p.destroyForcibly();
+            if (straggler != null) {
+                straggler.destroyForcibly();
+            }
         }
     }
 

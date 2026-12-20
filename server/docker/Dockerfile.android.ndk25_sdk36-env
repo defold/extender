@@ -4,6 +4,9 @@
 ARG ANDROID_BUILD_TOOLS_VERSION=36.1.0
 ARG ANDROID_SDK_VERSION=36
 ARG ANDROID_NDK_VERSION=25b
+# SHA-256 of the archives in DM_PACKAGES_URL
+ARG ANDROID_NDK_SHA256=f897dcdc74813f0197c74551a40bf0482cc365111f290b7454472f617bd9c75e
+ARG ANDROID_SDK_SHA256=06c32ca3b6f839461447f3682e8ed44b2097f1f2863bf70a51e6a404992dd41d
 ARG ANDROID_NDK_API_VERSION=19
 ARG ANDROID_64_NDK_API_VERSION=21
 ARG PLATFORMSDK_DIR=/opt/platformsdk
@@ -17,8 +20,9 @@ ARG ANDROID_SDK_HOME=/var/extender/.android
 ARG ANDROID_NDK_BIN_PATH=${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin
 ARG ANDROID_SDK_BUILD_TOOLS_PATH=${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}
 ARG R8_VERSION=9.5.23
+ARG R8_SHA256=2135549ea5b9fd875dd00192a1c1b053b16a3d4ac76e78bdfcd452adfd4a89cb
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:1.2.0 AS build
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:2.0.0 AS build
 
 ARG ANDROID_BUILD_TOOLS_VERSION
 ARG ANDROID_SDK_VERSION
@@ -33,13 +37,22 @@ ARG ANDROID_NDK_VERSION
 ARG ANDROID_NDK_API_VERSION
 ARG ANDROID_64_NDK_API_VERSION
 ARG ANDROID_NDK_FILENAME=android-ndk-r${ANDROID_NDK_VERSION}-linux.tar.gz
+ARG ANDROID_NDK_SHA256
+ARG ANDROID_SDK_SHA256
 ARG R8_VERSION
+ARG R8_SHA256
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   mkdir -p "${ANDROID_HOME}" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_NDK_FILENAME}" | tar xz -C "${ANDROID_ROOT}" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_SDK_FILENAME}" | tar xz -C "${ANDROID_HOME}" --strip-components=1 && \
+  wget -q -O /tmp/ndk.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_NDK_FILENAME}" && \
+  echo "${ANDROID_NDK_SHA256}  /tmp/ndk.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/ndk.tar.gz -C "${ANDROID_ROOT}" && \
+  rm /tmp/ndk.tar.gz && \
+  wget -q -O /tmp/sdk.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_SDK_FILENAME}" && \
+  echo "${ANDROID_SDK_SHA256}  /tmp/sdk.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/sdk.tar.gz -C "${ANDROID_HOME}" --strip-components=1 && \
+  rm /tmp/sdk.tar.gz && \
   rm -rf "${ANDROID_HOME}/extras" && \
   rm -rf "${ANDROID_NDK_PATH}/prebuilt" && \
   rm -rf "${ANDROID_NDK_PATH}/simpleperf" && \
@@ -47,11 +60,13 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   rm -rf "${ANDROID_NDK_PATH}/sources/third_party" && \
   rm -rf "${ANDROID_NDK_PATH}/sources/cxx-stl" && \
   rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/i686-linux-android" && \
-  rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/i686-*" && \
+  rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/"i686-* && \
   rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/i686-linux-android" && \
-  # legacy SDK tools (unused, ships vulnerable jars) and unused pip/setuptools in the NDK python
+  # legacy SDK tools (unused, ships vulnerable jars)
   rm -rf "${ANDROID_HOME}/tools" && \
-  rm -rf "${ANDROID_NDK_PATH}"/toolchains/llvm/prebuilt/linux-x86_64/python3/lib/python3.9/site-packages/{pip,pip-*,setuptools,setuptools-*,pkg_resources,_distutils_hack} && \
+  # the NDK python (3.9, vulnerable) serves only lldb and NDK scripts the builds do not run;
+  # nothing in the NDK links to libclang
+  rm -rf "${ANDROID_NDK_PATH}"/toolchains/llvm/prebuilt/linux-x86_64/{python3,lib/python3.9,lib64/python3,bin/lldb*,lib64/liblldb*,lib64/libclang.so*,lib64/libclang-cpp.so*} && \
   # fix permissions
   chmod +r -R "${ANDROID_ROOT}" && \
   chmod -R 755 "${ANDROID_ROOT}/android-ndk-r${ANDROID_NDK_VERSION}" && \
@@ -64,9 +79,10 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   # R8/D8 received fixes from time to time which not populated with build tools
   # It's ok that R8.jar downloaded but saved to D8.jar. Can't find D8 as separate utility.
   # R8 contains all classes of D8.
-  wget -q -O "${ANDROID_SDK_BUILD_TOOLS_PATH}/lib/d8.jar" "https://storage.googleapis.com/r8-releases/raw/${R8_VERSION}/r8.jar"
+  wget -q -O "${ANDROID_SDK_BUILD_TOOLS_PATH}/lib/d8.jar" "https://storage.googleapis.com/r8-releases/raw/${R8_VERSION}/r8.jar" && \
+  echo "${R8_SHA256}  ${ANDROID_SDK_BUILD_TOOLS_PATH}/lib/d8.jar" | sha256sum -c -
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-env:1.10.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-env:2.0.0
 
 ARG ANDROID_BUILD_TOOLS_VERSION
 ARG ANDROID_SDK_VERSION

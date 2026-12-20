@@ -5,6 +5,7 @@ import org.apache.http.HttpStatus;
 import org.apache.http.StatusLine;
 import org.apache.http.Header;
 import org.apache.http.HttpEntity;
+import org.apache.http.client.methods.Configurable;
 import org.apache.http.client.methods.HttpRequestBase;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
@@ -25,12 +26,15 @@ import org.json.simple.parser.JSONParser;
 import org.json.simple.parser.ParseException;
 
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UnsupportedEncodingException;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -53,6 +57,7 @@ public class ExtenderClient {
     private static final String TRACE_ID_HEADER_NAME = "X-TraceId";
     static final String SOURCE_CODE_ARCHIVE_MAGIC_NAME = "__source_code__.zip";
     static final String CACHE_INFO_NAME = "ne-cache-info.json";
+    private static final int MAX_ERROR_BODY_LENGTH = 256;
 
     private final String extenderBaseUrl;
     private ExtenderClientCache cache;
@@ -179,6 +184,24 @@ public class ExtenderClient {
         }
     }
 
+    // Gives the connection back without waiting for the rest of the body,
+    // the connection stays open if the body was already read to the end
+    private void release(HttpRequestBase request, HttpResponse response) {
+        try {
+            if (request != null) {
+                request.abort();
+            }
+            // aborting isn't enough if the HttpClient is a wrapper that sends a copy of the request
+            if (response instanceof Closeable) {
+                ((Closeable) response).close();
+            } else if (response != null) {
+                EntityUtils.consume(response.getEntity());
+            }
+        } catch (Exception e) {
+            log("Failed to release a connection: %s", e.getMessage());
+        }
+    }
+
     String queryCache(List<ExtenderResource> sourceResources) throws ExtenderClientException {
         JSONArray files = new JSONArray();
         for (ExtenderResource resource : sourceResources) {
@@ -194,23 +217,26 @@ public class ExtenderClient {
 
         String data = root.toJSONString().replace("\\/", "/");
 
+        HttpPost request = null;
+        HttpResponse response = null;
         try {
             String url = String.format("%s/query", extenderBaseUrl);
-            HttpPost request = createPostRequest(url);
+            request = createPostRequest(url);
             request.setEntity(new ByteArrayEntity(data.getBytes()));
             request.setHeader("Accept", "application/json");
             request.setHeader("Content-type", "application/json");
 
-            HttpResponse response = httpClient.execute(request);
+            response = httpClient.execute(request);
 
             if (response.getStatusLine().getStatusCode() == HttpStatus.SC_OK) {
                 return EntityUtils.toString(response.getEntity()).replace("\\/", "/");
             } else {
-                EntityUtils.consumeQuietly(response.getEntity());
                 return null; // Caching is not supported
             }
         } catch (Exception e) {
             throw new ExtenderClientException("Failed to communicate with Extender service.", e);
+        } finally {
+            release(request, response);
         }
     }
 
@@ -239,17 +265,61 @@ public class ExtenderClient {
         return cachedFiles;
     }
 
+    private static String truncate(String body) {
+        if (body.length() <= MAX_ERROR_BODY_LENGTH) {
+            return body;
+        }
+        boolean splitsCharacter = Character.isHighSurrogate(body.charAt(MAX_ERROR_BODY_LENGTH - 1));
+        return body.substring(0, splitsCharacter ? MAX_ERROR_BODY_LENGTH - 1 : MAX_ERROR_BODY_LENGTH) + "...";
+    }
+
+    private ExtenderClientException jobRequestError(String reason, String jobId, String traceId, File log) {
+        String error = String.format("%s: jobId - %s, traceId - %s", reason, jobId, traceId);
+        log("%s", error);
+        try (OutputStream os = new FileOutputStream(log)) {
+            os.write(error.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            log("Failed to write %s: %s", log, e.getMessage());
+        }
+        return new ExtenderClientException(error);
+    }
+
+    // a followed redirect would hide the status code and pass the credentials to another server
+    HttpGet createJobRequest(String endpoint, String jobId) throws UnsupportedEncodingException {
+        HttpGet request = createGetRequest(String.format("%s/%s?jobId=%s", extenderBaseUrl, endpoint, jobId));
+        request.setHeader("Accept", "*/*");
+        RequestConfig config = httpClient instanceof Configurable ? ((Configurable) httpClient).getConfig() : null;
+        request.setConfig(RequestConfig.copy(config != null ? config : RequestConfig.DEFAULT).setRedirectsEnabled(false).build());
+        return request;
+    }
+
+    void checkJobResponse(HttpGet request, HttpResponse response, String endpoint, String jobId, String traceId, File log) throws ExtenderClientException {
+        int statusCode = response.getStatusLine().getStatusCode();
+        if (statusCode != HttpStatus.SC_OK) {
+            request.abort();
+            throw jobRequestError(String.format("%s request failed with status code %s", endpoint, statusCode), jobId, traceId, log);
+        }
+    }
+
+    // HttpEntity.writeTo() would wait for the rest of the body after a failed write
+    private static void writeBody(HttpResponse response, OutputStream os) throws IOException {
+        response.getEntity().getContent().transferTo(os);
+    }
 
     private void build_async(String platform, String sdkVersion, HttpEntity entity, File destination, File log, ExtenderProgressListener progressListener) throws ExtenderClientException {
         ExtenderProgressConsumer progressConsumer = null;
+        // only the last response may be unread, the earlier ones were read to the end
+        HttpRequestBase lastRequest = null;
+        HttpResponse response = null;
         try {
             String url = String.format("%s/build_async/%s/%s", extenderBaseUrl, platform, sdkVersion);
             HttpPost request = createPostRequest(url);
+            lastRequest = request;
             request.setEntity(entity);
 
             log("Sending async build request to %s", url);
 
-            HttpResponse response = httpClient.execute(request);
+            response = httpClient.execute(request);
 
             StatusLine statusLine = response.getStatusLine();
             final int statusCode = statusLine.getStatusCode();
@@ -271,9 +341,16 @@ public class ExtenderClient {
                 Thread.sleep(buildSleepTimeout);
                 log("Waiting for job %s to finish", jobId);
                 while (System.currentTimeMillis() - currentTime < buildResultWaitTimeout) {
-                    HttpGet statusRequest = new HttpGet(String.format("%s/job_status?jobId=%s", extenderBaseUrl, jobId));
+                    HttpGet statusRequest = createJobRequest("job_status", jobId);
+                    lastRequest = statusRequest;
                     response = httpClient.execute(statusRequest);
-                    jobStatus = Integer.valueOf(EntityUtils.toString(response.getEntity()));
+                    checkJobResponse(statusRequest, response, "job_status", jobId, traceId, log);
+                    String jobStatusBody = new String(EntityUtils.toByteArray(response.getEntity()), StandardCharsets.UTF_8);
+                    try {
+                        jobStatus = Integer.valueOf(jobStatusBody.trim());
+                    } catch (NumberFormatException e) {
+                        throw jobRequestError(String.format("job_status request returned an unexpected body '%s'", truncate(jobStatusBody)), jobId, traceId, log);
+                    }
                     if (jobStatus != 0) {
                         break;
                     }
@@ -285,18 +362,26 @@ public class ExtenderClient {
                 }
 
                 log("Checking job result for job %s", jobId);
-                HttpGet resultRequest = new HttpGet(String.format("%s/job_result?jobId=%s", extenderBaseUrl, jobId));
+                HttpGet resultRequest = createJobRequest("job_result", jobId);
+                lastRequest = resultRequest;
                 response = httpClient.execute(resultRequest);
+                checkJobResponse(resultRequest, response, "job_result", jobId, traceId, log);
                 if (jobStatus == 1) {
                     log("Job %s completed successfully. Writing result to %s", jobId, destination);
-                    try(OutputStream os = new FileOutputStream(destination)) {
-                        response.getEntity().writeTo(os);
+                    try(DataOutputStream os = new DataOutputStream(new FileOutputStream(destination))) {
+                        if (response.getEntity() != null) {
+                            writeBody(response, os);
+                        }
+                        // a chunked response doesn't tell its length in advance
+                        if (os.size() == 0) {
+                            throw jobRequestError("job_result request returned an empty body", jobId, traceId, log);
+                        }
                     }
                 } else {
                     log("Job %s did not complete successfully. Writing log to %s", jobId, log);
                     try(OutputStream os = new FileOutputStream(log)) {
                         os.write(String.format("Job id: %s; traceId: %s", jobId, traceId == null ? "null" : traceId).getBytes());
-                        response.getEntity().writeTo(os);
+                        writeBody(response, os);
                     }
                     throw new ExtenderClientException(String.format("Failed to build source: jobId - %s, traceId - %s", jobId, traceId == null ? "null" : traceId));
                 }
@@ -315,7 +400,7 @@ public class ExtenderClient {
                 log(result);
                 try (OutputStream os = new FileOutputStream(log)) {
                     os.write(result.getBytes());
-                    response.getEntity().writeTo(os);
+                    writeBody(response, os);
                 }
                 throw new ExtenderClientException("Failed to build source.");
             }
@@ -325,6 +410,8 @@ public class ExtenderClient {
         catch (Exception e) {
             throw new ExtenderClientException("Failed to communicate with Extender service.", e);
         } finally {
+            // before stop(), which waits for a running listener callback
+            release(lastRequest, response);
             if (progressConsumer != null) {
                 progressConsumer.stop();
             }
@@ -419,7 +506,7 @@ public class ExtenderClient {
     public boolean health() throws IOException {
         HttpGet request = createGetRequest(extenderBaseUrl);
         HttpResponse response = httpClient.execute(request);
-        EntityUtils.consumeQuietly(response.getEntity());
+        release(request, response);
         if (response.getStatusLine().getStatusCode() == HttpStatus.SC_OK) {
             return true;
         }

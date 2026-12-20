@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -25,6 +26,7 @@ import java.security.NoSuchAlgorithmException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.lang.reflect.Field;
 
 import org.apache.commons.io.comparator.NameFileComparator;
@@ -447,6 +449,18 @@ public class ExtenderUtil
         return items;
     }
 
+    // Keeps the first occurrence of each rpath, as the linker warns about the others
+    static public List<String> removeDuplicateRpaths(List<String> linkFlags) {
+        Set<String> rpaths = new HashSet<>();
+        List<String> result = new ArrayList<>();
+        for (String flag : linkFlags) {
+            if (!flag.startsWith("-Wl,-rpath,") || rpaths.add(flag)) {
+                result.add(flag);
+            }
+        }
+        return result;
+    }
+
     private static final String MERGE_KEY_REPLACE = "_replace";
 
     // Returns true by default for e.g. "myvar"
@@ -835,6 +849,25 @@ public class ExtenderUtil
         return removeFileExtension(name) + newExt;
     }
 
+    // Swift conditional compilation flags are either present or absent, a value is only a warning
+    public static List<String> toSwiftDefines(List<String> defines) {
+        Set<String> names = new LinkedHashSet<>();
+        for (String define : defines) {
+            int equals = define.indexOf('=');
+            names.add(equals < 0 ? define : define.substring(0, equals));
+        }
+        return new ArrayList<>(names);
+    }
+
+    // Swift module names are identifiers, while extension names may contain '-'
+    public static String toSwiftModuleName(String extensionName) {
+        String name = extensionName.replaceAll("[^A-Za-z0-9_]", "_");
+        if (name.isEmpty() || Character.isDigit(name.charAt(0))) {
+            name = "_" + name;
+        }
+        return name;
+    }
+
 
     public static boolean isAppleTarget(String platform) {
         return isMacOSTarget(platform) || isIOSTarget(platform);
@@ -923,7 +956,7 @@ public class ExtenderUtil
     // check if zip entry suitable to be copied as part of META-INF directory
     public static boolean isMetaInfEntryValuable(ZipEntry entry) {
         String entryName = entry.getName();
-        return entryName.startsWith("META-INF") 
+        return entryName.startsWith("META-INF/")
             && !entry.isDirectory()
             && !entryName.endsWith(".MF")
             && !entryName.endsWith(".kotlin_module")
@@ -931,7 +964,12 @@ public class ExtenderUtil
             && !entryName.endsWith(".pro")
             && !R8Builder.isEmbeddedRuleEntryName(entryName)
             && !entryName.endsWith("pom.xml")
-            && !entryName.endsWith("pom.properties");
+            && !entryName.endsWith("pom.properties")
+            && isBelowMetaInf(Path.of(entryName).normalize());
+    }
+
+    private static boolean isBelowMetaInf(Path path) {
+        return path.startsWith("META-INF") && path.getNameCount() > 1;
     }
 
     public static String calculateSHA256(InputStream input) throws NoSuchAlgorithmException, IOException {

@@ -4,6 +4,8 @@ import org.apache.commons.fileupload2.core.FileUploadException;
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.mock.web.MockServletContext;
 import org.springframework.test.web.servlet.request.MockMultipartHttpServletRequestBuilder;
@@ -19,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
@@ -31,7 +34,10 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 public class ExtenderTest {
     // Verifies that compiled Android resource directories include their input index so equal AAR names cannot collide.
@@ -140,6 +146,35 @@ public class ExtenderTest {
                             .build());
 
         assertTrue(uploadDir.delete());
+    }
+
+    // The Docker images ship no zig, but the build.yml of every released SDK refers to it.
+    @ParameterizedTest
+    @ValueSource(strings = {"ZIG_PATH_0_11", "ZIG_PATH"})
+    public void testZigEnvironmentIsOptional(String zigVariable, @TempDir File jobDir) throws Exception {
+        assumeTrue(System.getenv(zigVariable) == null, "the environment of the process reaches the templates");
+        String buildYaml = Files.readString(new File("test-data/sdk/a/defoldsdk/extender/build.yml").toPath())
+                .replace("'{{env.ZIG_PATH_0_11}}'", "'{{env." + zigVariable + "}}'");
+        File sdk = new File(jobDir, "sdk");
+        File buildFile = new File(sdk, "extender/build.yml");
+        assertTrue(buildFile.getParentFile().mkdirs());
+        Files.writeString(buildFile.toPath(), buildYaml);
+        File uploadDir = new File(jobDir, "upload");
+        File buildDir = new File(jobDir, "build");
+        assertTrue(uploadDir.mkdirs());
+        assertTrue(buildDir.mkdirs());
+
+        Map<String, String> env = createEnv();
+        env.remove("ZIG_PATH_0_11");
+
+        assertDoesNotThrow(() -> new Extender.Builder()
+                            .setPlatform("x86_64-linux")
+                            .setSdk(sdk)
+                            .setJobDirectory(jobDir)
+                            .setUploadDirectory(uploadDir)
+                            .setBuildDirectory(buildDir)
+                            .setEnv(env)
+                            .build());
     }
 
     public static MultipartHttpServletRequest createMultipartHttpRequest(List<MockMultipartFile> files) throws IOException {
@@ -446,6 +481,106 @@ public class ExtenderTest {
         assertFalse(ExtenderUtil.isMetaInfEntryValuable(new ZipEntry("META-INF/example/info.pro")));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "META-INF/services/com.example.Service",
+            "META-INF/com/android/build/gradle/app-metadata.properties",
+            "META-INF/a..b/c",
+            "META-INF//x",
+            "META-INF/a/../b"
+    })
+    public void testEntriesBelowMetaInfAreValuable(String entryName) {
+        assertTrue(ExtenderUtil.isMetaInfEntryValuable(new ZipEntry(entryName)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "META-INF",
+            "META-INF/.",
+            "META-INF/..",
+            "META-INF/a/..",
+            "META-INF/../x",
+            "META-INF/a/../../x",
+            "META-INF/../META-INF-other/x",
+            "META-INF/../../x",
+            "META-INFO/x",
+            "META-INF-other/x",
+            "META-INF\\x",
+            "META-INF\\..\\x",
+            "./META-INF/x",
+            "/META-INF/x",
+            "meta-inf/x"
+    })
+    public void testEntriesOutsideMetaInfAreNotValuable(String entryName) {
+        assertFalse(ExtenderUtil.isMetaInfEntryValuable(new ZipEntry(entryName)));
+    }
+
+    private static Extender createMetaInfExtender(File jobDir, File buildDir) throws IOException, ExtenderException {
+        File uploadDir = new File(jobDir, "upload");
+        assertTrue(uploadDir.mkdirs());
+        assertTrue(buildDir.mkdirs());
+        return new Extender.Builder()
+                .setPlatform("armv7-android")
+                .setSdk(new File("test-data/sdk/a/defoldsdk"))
+                .setJobDirectory(jobDir)
+                .setUploadDirectory(uploadDir)
+                .setBuildDirectory(buildDir)
+                .setEnv(createAndroidEnv())
+                .build();
+    }
+
+    private static Set<String> listRelativeFiles(File directory) {
+        return FileUtils.listFiles(directory, null, true).stream()
+                .map(file -> directory.toPath().relativize(file.toPath()).toString())
+                .collect(Collectors.toSet());
+    }
+
+    // Verifies that jar entries are extracted, and returned to the client, only below META-INF,
+    // and that an entry pointing elsewhere does not hold back the ones after it.
+    @Test
+    public void testMetaInformationIsExtractedOnlyBelowMetaInf(@TempDir File jobDir) throws IOException, ExtenderException {
+        File buildDir = new File(jobDir, "build");
+        Extender extender = createMetaInfExtender(jobDir, buildDir);
+        File intermediate = new File(buildDir, "libFoo_5.a");
+        Files.writeString(intermediate.toPath(), "built");
+
+        File jar = new File(jobDir, "library.jar");
+        try (ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(jar.toPath()))) {
+            for (String entryName : List.of(
+                    "META-INF/.",
+                    "META-INF/../libFoo_5.a",
+                    "META-INF/a/../../nested/x",
+                    "META-INFO/x",
+                    "META-INF-other/x",
+                    "META-INF\\..\\x",
+                    "META-INF/../../escaped",
+                    "META-INF/services/com.example.Service")) {
+                output.putNextEntry(new ZipEntry(entryName));
+                output.write("uploaded".getBytes(StandardCharsets.UTF_8));
+                output.closeEntry();
+            }
+        }
+
+        Set<File> extracted = extender.copyMetaInformationFiles(List.of(jar.getAbsolutePath()));
+
+        assertEquals("built", Files.readString(intermediate.toPath()));
+        assertEquals(Set.of("libFoo_5.a", "META-INF/services/com.example.Service"), listRelativeFiles(buildDir));
+        File result = ZipUtils.zip(new ArrayList<>(extracted), buildDir, new File(jobDir, "result.zip").getAbsolutePath());
+        assertEquals(List.of("META-INF/services/com.example.Service"), ZipUtils.getEntries(result.getAbsolutePath()));
+    }
+
+    @Test
+    public void testMetaInformationOfLibraryJarIsExtracted(@TempDir File jobDir) throws IOException, ExtenderException {
+        File buildDir = new File(jobDir, "build");
+        Extender extender = createMetaInfExtender(jobDir, buildDir);
+
+        extender.copyMetaInformationFiles(List.of("test-data/ext/lib/android/meta-inf.jar"));
+
+        assertEquals(
+                Set.of("META-INF/inner.folder/com.inner", "META-INF/inner.folder/io.foo.service.HTTPClient"),
+                listRelativeFiles(buildDir));
+    }
+
     // An .aar in an extension is unpacked into the same exploded layout as a Maven resolved .aar:
     // a directory named "*.aar" holding classes.jar, libs/, res/, assets/ and the AndroidManifest.
     @Test
@@ -719,6 +854,96 @@ public class ExtenderTest {
         PlatformConfig x86_64PlatformConfig = mergePlatformConfig(config, "x86_64-osx");
         List<String> x86_64SwiftFlags = (List<String>)x86_64PlatformConfig.context.get("swiftFlags");
         assertTrue(x86_64SwiftFlags.contains("x86_64-apple-macosx{{osMinVersion}}"));
+    }
+
+    // Verifies that the SDK fixture declares the extension Swift module command for Apple platforms only and that it renders as one swiftc call.
+    @Test
+    public void testSwiftModuleCommandRendersForApplePlatforms() throws IOException, ExtenderException {
+        File root = new File("test-data");
+        Configuration config = Extender.loadYaml(root, new File(root, "sdk/a/defoldsdk/extender/build.yml"), Configuration.class);
+
+        for (String platform : List.of("arm64-osx", "x86_64-osx", "arm64-ios", "arm64_sim-ios", "x86_64-ios")) {
+            PlatformConfig platformConfig = mergePlatformConfig(config, platform);
+            assertEquals("(?i).*\\.swift", platformConfig.swiftSourceRe, platform);
+            assertEquals(
+                    List.of(new File("src/A.swift")),
+                    ExtenderUtil.filterFiles(List.of(new File("src/A.swift"), new File("src/A.mm")), platformConfig.swiftSourceRe),
+                    platform);
+            assertTrue(platformConfig.allowedSwiftFlags.contains("-O"), platform);
+        }
+
+        PlatformConfig android = mergePlatformConfig(config, "armv7-android");
+        assertNull(android.swiftSourceRe);
+        assertNull(android.compileSwiftModuleCmd);
+        assertNull(android.allowedSwiftFlags);
+
+        Map<String, String> env = new HashMap<>();
+        env.put("PLATFORMSDK_DIR", "/opt/platformsdk");
+        env.put("XCODE_VERSION", "26");
+
+        Map<String, Object> ext = new HashMap<>();
+        ext.put("includes", List.of("upload/MyExt/include"));
+        ext.put("frameworkPaths", List.of("upload/MyExt/lib"));
+
+        Map<String, Object> context = new HashMap<>();
+        context.put("env", env);
+        context.put("ext", ext);
+        context.put("includes", List.of("dynamo_home/sdk/include"));
+        context.put("swiftFlags", List.of("-swift-version", "5", "-target", "arm64-apple-macosx12.0", "-strict-concurrency=minimal"));
+        context.put("moduleName", "MyExt");
+        context.put("swiftSourceFiles", List.of("upload/MyExt/src/A.swift", "upload/MyExt/src/B.swift"));
+        context.put("swiftBridgingHeaders", List.of("upload/MyExt/src/MyExt-Bridging-Header.h"));
+        context.put("swiftDefines", List.of("FOO", "BAR"));
+        context.put("swiftHeaderPath", "build/MyExt/MyExt-Swift.h");
+        context.put("swiftModulePath", "build/MyExt/MyExt.swiftmodule");
+        context.put("tgt", "build/MyExt/MyExt_0.o");
+
+        PlatformConfig osx = mergePlatformConfig(config, "arm64-osx");
+        assertEquals("/opt/platformsdk/XcodeDefault26.xctoolchain/usr/bin/swiftc -wmo -parse-as-library -c -O -g "
+                + "-swift-version 5 -target arm64-apple-macosx12.0 -strict-concurrency=minimal "
+                + "-module-name MyExt upload/MyExt/src/A.swift upload/MyExt/src/B.swift "
+                + "-import-objc-header upload/MyExt/src/MyExt-Bridging-Header.h "
+                + "-Iupload/MyExt/include -Idynamo_home/sdk/include -Fupload/MyExt/lib -DFOO -DBAR "
+                + "-emit-module -emit-module-path build/MyExt/MyExt.swiftmodule "
+                + "-emit-objc-header -emit-objc-header-path build/MyExt/MyExt-Swift.h "
+                + "-o build/MyExt/MyExt_0.o",
+                new TemplateExecutor().execute(osx.compileSwiftModuleCmd, context));
+
+        context.put("swiftBridgingHeaders", List.of());
+        String iosRendered = new TemplateExecutor().execute(mergePlatformConfig(config, "arm64-ios").compileSwiftModuleCmd, context);
+        assertFalse(iosRendered.contains("-import-objc-header"));
+        assertTrue(iosRendered.contains("-emit-objc-header-path build/MyExt/MyExt-Swift.h -o build/MyExt/MyExt_0.o"));
+    }
+
+    // The engine is linked with the rpaths the Swift runtime libraries of the OS and of the bundle
+    // are found through, and the linked binary is scanned for the libraries it refers to
+    @Test
+    public void testSwiftRuntimeLibrariesCommandAndRpathsForApplePlatforms() throws IOException, ExtenderException {
+        File root = new File("test-data");
+        Configuration config = Extender.loadYaml(root, new File(root, "sdk/a/defoldsdk/extender/build.yml"), Configuration.class);
+
+        Map<String, String> sdkTargets = Map.of("arm64-osx", "macosx", "x86_64-osx", "macosx", "arm64-ios", "iphoneos", "arm64_sim-ios", "iphonesimulator", "x86_64-ios", "iphonesimulator");
+        for (Map.Entry<String, String> entry : sdkTargets.entrySet()) {
+            String platform = entry.getKey();
+            PlatformConfig platformConfig = mergePlatformConfig(config, platform);
+            Map<String, Object> context = platformConfig.context;
+            assertEquals(entry.getValue(), context.get("swiftSdkTarget"), platform);
+            assertEquals("{{env.SYSROOT}}/SDKSettings.json", context.get("swiftSdkSettings"), platform);
+            assertEquals("{{env.PLATFORMSDK_DIR}}/XcodeDefault{{env.XCODE_VERSION}}.xctoolchain", context.get("swiftToolchain"), platform);
+
+            List<String> linkFlags = (List<String>)context.get("linkFlags");
+            assertTrue(linkFlags.contains("-Wl,-rpath,/usr/lib/swift"), platform);
+            assertEquals(platform.endsWith("-ios"), linkFlags.contains("-Wl,-rpath,@executable_path/Frameworks"), platform);
+
+            Map<String, Object> commandContext = new HashMap<>();
+            commandContext.put("swiftToolchain", "/opt/platformsdk/XcodeDefault26.xctoolchain");
+            commandContext.put("swiftSdkTarget", entry.getValue());
+            commandContext.put("src", "build/dmengine");
+            assertEquals("/opt/platformsdk/XcodeDefault26.xctoolchain/usr/bin/swift-stdlib-tool --print --scan-executable build/dmengine --platform " + entry.getValue(),
+                    new TemplateExecutor().execute(platformConfig.listSwiftRuntimeLibsCmd, commandContext), platform);
+        }
+
+        assertNull(mergePlatformConfig(config, "armv7-android").listSwiftRuntimeLibsCmd);
     }
 
     @Test
