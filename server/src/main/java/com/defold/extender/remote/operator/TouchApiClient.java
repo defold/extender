@@ -23,6 +23,7 @@ import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
 import org.apache.http.client.methods.HttpRequestBase;
 import org.apache.http.impl.client.CloseableHttpClient;
+import org.apache.http.impl.client.DefaultClientConnectionReuseStrategy;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.http.impl.conn.PoolingHttpClientConnectionManager;
 import org.apache.http.protocol.BasicHttpContext;
@@ -88,6 +89,10 @@ public final class TouchApiClient implements AutoCloseable {
         pool.setValidateAfterInactivity(2_000);
         this.http = HttpClients.custom()
                 .setConnectionManager(pool)
+                // The Service in front of the operator picks a replica per connection: after a 5xx, e.g. from a
+                // replica that isn't the leader, the next request goes over a new connection.
+                .setConnectionReuseStrategy((response, context) -> response.getStatusLine().getStatusCode() < 500
+                        && DefaultClientConnectionReuseStrategy.INSTANCE.keepAlive(response, context))
                 .setRequestExecutor(new HttpRequestExecutor() {
                     @Override
                     public HttpResponse execute(HttpRequest request, HttpClientConnection connection, HttpContext context)
