@@ -1,6 +1,8 @@
 package com.defold.extender.tracing;
 
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
@@ -20,6 +22,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.TimeUnit;
 
 @Configuration(proxyBeanMethods = false)
 class ExtenderExecutor {
@@ -81,5 +84,74 @@ class ExtenderExecutor {
         }
         threadPoolTaskScheduler.initialize();
         return threadPoolTaskScheduler;
+    }
+
+    /**
+     * For remote builds that wait for their instance to wake up. Not limited by
+     * extender.tasks.executor.pool-size: a wait can take minutes and must not hold up other builds.
+     */
+    @Bean(name = "remoteBuildWaitExecutor")
+    RemoteBuildWaitExecutor remoteBuildWaitExecutor() {
+        return new RemoteBuildWaitExecutor();
+    }
+
+    /**
+     * Stops in the phase of extenderTaskExecutor: builds whose instance wakes up can still finish within
+     * the phase timeout, like the ones that have a thread of that executor already.
+     */
+    static class RemoteBuildWaitExecutor implements Executor, SmartLifecycle, DisposableBean {
+        private volatile ExecutorService threads = newThreads();
+        private volatile boolean running;
+
+        private static ExecutorService newThreads() {
+            return ContextExecutorService.wrap(Executors.newVirtualThreadPerTaskExecutor(), SNAPSHOT_FACTORY);
+        }
+
+        @Override
+        public int getPhase() {
+            return ThreadPoolTaskScheduler.DEFAULT_PHASE;
+        }
+
+        @Override
+        public void start() {
+            if (threads.isShutdown()) {
+                threads.shutdownNow(); // builds that outlived the phase timeout, destroy() won't reach them
+                threads = newThreads();
+            }
+            running = true;
+        }
+
+        @Override
+        public boolean isRunning() {
+            return running;
+        }
+
+        @Override
+        public void stop() {
+            running = false;
+            threads.shutdown();
+        }
+
+        @Override
+        public void stop(Runnable callback) {
+            stop();
+            ExecutorService stopped = threads;
+            Thread.startVirtualThread(() -> {
+                stopped.close();
+                callback.run();
+            });
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            threads.execute(task);
+        }
+
+        // Interrupts the waiting builds and gives them some time to report the failure.
+        @Override
+        public void destroy() throws InterruptedException {
+            threads.shutdownNow();
+            threads.awaitTermination(5, TimeUnit.SECONDS);
+        }
     }
 }

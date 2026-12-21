@@ -11,6 +11,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import org.apache.http.HttpResponse;
 import org.apache.http.client.HttpClient;
@@ -27,6 +28,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import com.defold.extender.remote.RemoteInstanceConfig;
+import com.defold.extender.remote.RemoteInstanceController;
 import com.defold.extender.tracing.ExtenderTracerInterceptor;
 import io.micrometer.tracing.Tracer;
 import io.micrometer.tracing.propagation.Propagator;
@@ -42,11 +44,11 @@ public class HealthReporterService {
         Operational
     }
 
-    private GCPInstanceService instanceService = null;
+    private RemoteInstanceController instanceService = null;
     private final HttpClient httpClient;
     private static final Logger LOGGER = LoggerFactory.getLogger(HealthReporterService.class);
 
-    public HealthReporterService(Optional<GCPInstanceService> instanceService,
+    public HealthReporterService(Optional<RemoteInstanceController> instanceService,
                             @Autowired Tracer tracer,
                             @Autowired Propagator propogator) {
         instanceService.ifPresent(val -> { this.instanceService = val; });
@@ -80,21 +82,7 @@ public class HealthReporterService {
             try {
             for (Map.Entry<String, RemoteInstanceConfig> entry : remoteBuilderPlatformMappings.entrySet()) {
                 String instanceId = entry.getValue().getInstanceId();
-                String platform = getPlatform(entry.getKey());
-                // if instance controlled by instanceService and is currently suspended or suspending - mark it as 'operational'
-                if (instanceService != null && instanceService.isInstanceControlled(instanceId)) {
-                    if (instanceService.isInstanceSuspended(instanceId)
-                    || instanceService.isInstanceSuspending(instanceId)
-                    || instanceService.isInstanceStarting(instanceId)) {
-                        updateOperationalStatus(platformOperationalStatus, platform, true);
-                        continue;
-                    } else if (!instanceService.isInstanceRunning(instanceId)) {
-                        updateOperationalStatus(platformOperationalStatus, platform, false);
-                        continue;
-                    }
-                }
-
-                // if instance is not located in GCP - make http request to it asynchronously
+                // http request for instances that are running or not controlled, made asynchronously
                 final String healthUrl = String.format("%s/health_report", entry.getValue().getUrl());
                 final HttpGet request = new HttpGet(healthUrl);
                 // Bound the blocking execute() so a stuck builder releases its worker
@@ -105,7 +93,7 @@ public class HealthReporterService {
                         .setConnectionRequestTimeout(this.connectionTimeout)
                         .build());
                 runningRequests.add(request);
-                CompletableFuture<Boolean> innerRequest = CompletableFuture.supplyAsync(() -> {
+                Supplier<CompletableFuture<Boolean>> probe = () -> CompletableFuture.supplyAsync(() -> {
                     JSONParser parser = new JSONParser();
                     try {
                         HttpResponse response = httpClient.execute(request);
@@ -125,7 +113,15 @@ public class HealthReporterService {
                         return Boolean.FALSE;
                     }
                 }, healthCheckPool).completeOnTimeout(Boolean.FALSE, this.connectionTimeout, TimeUnit.MILLISECONDS);
-                reportResults.put(entry.getKey(), innerRequest);
+                // The controller may ask a remote API, so it runs on the pool too. The probe's timeout
+                // starts after it, otherwise a slow answer about a cold builder would count as unreachable.
+                if (instanceService != null && instanceService.isInstanceControlled(instanceId)) {
+                    reportResults.put(entry.getKey(), CompletableFuture
+                            .supplyAsync(() -> statusWithoutProbe(instanceId), healthCheckPool)
+                            .thenCompose(known -> known.map(CompletableFuture::completedFuture).orElseGet(probe)));
+                } else {
+                    reportResults.put(entry.getKey(), probe.get());
+                }
             }
             for (Map.Entry<String, CompletableFuture<Boolean>> status : reportResults.entrySet()) {
                 String platform = getPlatform(status.getKey());
@@ -158,6 +154,15 @@ public class HealthReporterService {
         } else {
             return JSONObject.toJSONString(Collections.singletonMap("status", OperationalStatus.Operational.toString()));
         }
+    }
+
+    // if instance is currently suspended, suspending or starting - it's 'operational'; empty if it's running and has to be probed
+    private Optional<Boolean> statusWithoutProbe(String instanceId) {
+        return switch (instanceService.getInstanceState(instanceId)) {
+            case SUSPENDED, SUSPENDING, STARTING -> Optional.of(Boolean.TRUE);
+            case RUNNING -> Optional.empty();
+            case UNKNOWN -> Optional.of(Boolean.FALSE);
+        };
     }
 
     private String getPlatform(String hostId) {
