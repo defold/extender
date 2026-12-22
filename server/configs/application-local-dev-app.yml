@@ -17,6 +17,10 @@ extender:
                 url: http://android-ndk25_sdk36:9000
                 instanceId: android-ndk25_sdk36
                 alwaysOn: true
+            android-ndk30_sdk37_2:
+                url: http://android-ndk30_sdk37_2:9000
+                instanceId: android-ndk30_sdk37_2
+                alwaysOn: true
             emsdk-406:
                 url: http://emsdk-406:9000
                 instanceId: emsdk-406

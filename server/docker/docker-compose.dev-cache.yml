@@ -35,6 +35,8 @@ services:
     <<: *sdk-cache
   android_ndk25_sdk36-integration-test:
     <<: *sdk-cache
+  android_ndk30_sdk37_2-integration-test:
+    <<: *sdk-cache
   emscripten_406-integration-test:
     <<: *sdk-cache
   win_2022_144435207-integration-test:
