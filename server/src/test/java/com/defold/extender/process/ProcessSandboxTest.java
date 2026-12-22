@@ -67,6 +67,161 @@ public class ProcessSandboxTest {
         assertNull(launch.env());
     }
 
+    private static SandboxConfiguration jobSession(Path... readOnly) {
+        SandboxConfiguration configuration = enabled(readOnly);
+        configuration.setJobSession(true);
+        return configuration;
+    }
+
+    @Test
+    public void jobSessionsNeedTheSettingAndALauncherThatHasThem() {
+        assertTrue(new ProcessSandbox(jobSession(), true, true).usesJobSessions());
+        assertFalse(new ProcessSandbox(jobSession(), true, false).usesJobSessions());
+        assertFalse(new ProcessSandbox(enabled(), true, true).usesJobSessions());
+
+        SandboxConfiguration darwin = jobSession();
+        darwin.setBackend(SandboxConfiguration.Backend.SEATBELT);
+        assertFalse(new ProcessSandbox(darwin, true, true).usesJobSessions());
+
+        SandboxConfiguration off = jobSession();
+        off.setEnabled(false);
+        assertFalse(new ProcessSandbox(off, true, true).usesJobSessions());
+    }
+
+    @Test
+    public void sessionArgvCarriesTheGrantsAndCommandsCarryTheirLimits(@TempDir Path jobDir, @TempDir Path sdk)
+            throws IOException {
+        SandboxConfiguration configuration = jobSession(sdk);
+        configuration.getLimits().setMaxOpenFiles(1024);
+        ProcessSandbox sandbox = new ProcessSandbox(configuration, true, true);
+        ProcessSandbox.SessionLaunch launch = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of("A", "b"),
+                SandboxPolicy.toolchain().withMaxFileSizeBytes(4096));
+
+        List<String> argv = launch.sessionArgv();
+        assertEquals(List.of(LAUNCHER, "--session", "--job", jobDir.toString()), argv.subList(0, 4));
+        assertTrue(indexOfFlag(argv, "--ro", sdk.toString()) > 0, argv.toString());
+        assertTrue(indexOfFlag(argv, "--rw", jobDir.toString()) > 0, argv.toString());
+        assertTrue(indexOfFlag(argv, "--net", "none") > 0, argv.toString());
+        assertEquals("--strict", argv.get(argv.size() - 1));
+        assertFalse(argv.contains("--"), argv.toString());
+        assertFalse(argv.contains("--fsize") || argv.contains("--nofile") || argv.contains("clang++"), argv.toString());
+
+        assertEquals(new SandboxSession.Limits(0, 16384, 4096, 1024), launch.limits());
+        assertEquals("b", launch.env().get("A"));
+        assertEquals(jobDir.resolve("home").toString(), launch.env().get("HOME"));
+    }
+
+    @Test
+    public void commandsShareASessionUntilTheirGrantsDiffer(@TempDir Path jobDir, @TempDir Path extra) throws IOException {
+        ProcessSandbox sandbox = new ProcessSandbox(jobSession(), true, true);
+        SandboxPolicy policy = SandboxPolicy.toolchain();
+        List<String> first = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).sessionArgv();
+
+        assertEquals(first, sandbox.prepareSession(List.of("link"), jobDir.toFile(), Map.of("X", "1"),
+                policy.withMaxFileSizeBytes(1).withEnv(Map.of("Y", "2"))).sessionArgv());
+        assertFalse(first.equals(sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(),
+                policy.withReadOnlyPaths(List.of(extra.toString()))).sessionArgv()));
+    }
+
+    @Test
+    public void sessionCommandsGetTheImagesVariablesAfterTheOverlay(@TempDir Path jobDir, @TempDir Path image)
+            throws IOException {
+        Path state = Files.createDirectories(image.resolve("state"));
+        SandboxConfiguration configuration = jobSession();
+        configuration.setImageReadOnlyPaths(List.of(state.toString()));
+        configuration.setJobSessionEnv(List.of("TOOL_STATE={session}/state", " TOOL_MODE=a=b "));
+        ProcessSandbox sandbox = new ProcessSandbox(configuration, true, true);
+        // build.yml of an SDK passes the server's own value on
+        Map<String, String> overlay = Map.of("TOOL_STATE", state.toString());
+
+        ProcessSandbox.SessionLaunch launch = sandbox.prepareSession(COMMAND, jobDir.toFile(), overlay,
+                SandboxPolicy.toolchain());
+        assertEquals(jobDir.resolve("session/state").toString(), launch.env().get("TOOL_STATE"));
+        assertEquals("a=b", launch.env().get("TOOL_MODE"));
+        assertTrue(Files.isDirectory(jobDir.resolve("session")));
+        assertTrue(indexOfFlag(launch.sessionArgv(), "--ro", state.toString()) > 0, launch.sessionArgv().toString());
+        // resolvers run in a session, and so a sandbox, of their own
+        assertEquals(jobDir.resolve("session-resolver/state").toString(), sandbox.prepareSession(COMMAND,
+                jobDir.toFile(), overlay, SandboxPolicy.dependencyResolver(List.of())).env().get("TOOL_STATE"));
+
+        // a command with a launcher of its own belongs to no session
+        ProcessSandbox.Launch perCommand = sandbox.prepare(COMMAND, jobDir.toFile(), overlay, SandboxPolicy.toolchain());
+        assertEquals(state.toString(), perCommand.env().get("TOOL_STATE"));
+        assertTrue(indexOfFlag(perCommand.argv(), "--ro", state.toString()) > 0, perCommand.argv().toString());
+    }
+
+    @Test
+    public void sessionCleanupGetsASandboxOfItsOwnWithTheSessionsVariables(@TempDir Path jobDir) throws IOException {
+        SandboxConfiguration configuration = jobSession();
+        configuration.setJobSessionEnv(List.of("TOOL_STATE={session}/state"));
+        assertNull(new ProcessSandbox(configuration, true, true).prepareSessionCleanup(jobDir.toFile(), Map.of(), false));
+
+        configuration.setJobSessionSetup(" /opt/tool/session setup /opt/tool/state ");
+        configuration.setJobSessionCleanup("/opt/tool/session cleanup");
+        ProcessSandbox sandbox = new ProcessSandbox(configuration, true, true);
+        assertEquals(List.of("/opt/tool/session", "setup", "/opt/tool/state"), sandbox.sessionSetup());
+
+        ProcessSandbox.Launch launch = sandbox.prepareSessionCleanup(jobDir.toFile(), Map.of("A", "b"), true);
+        List<String> argv = launch.argv();
+        assertEquals(List.of("--", "/opt/tool/session", "cleanup"), argv.subList(argv.size() - 3, argv.size()));
+        assertFalse(argv.contains("--session"), argv.toString());
+        assertTrue(indexOfFlag(argv, "--net", "none") > 0, argv.toString());
+        assertTrue(indexOfFlag(argv, "--rw", jobDir.toString()) > 0, argv.toString());
+        assertEquals(jobDir.resolve("session-resolver/state").toString(), launch.env().get("TOOL_STATE"));
+        assertEquals("b", launch.env().get("A"));
+    }
+
+    @Test
+    public void sessionVariableWithoutANameIsRefused() {
+        SandboxConfiguration configuration = jobSession();
+        configuration.setJobSessionEnv(List.of("TOOL_STATE"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(configuration, true, true));
+    }
+
+    @Test
+    public void sessionSettingsNoCommandCouldTakeAreRefused() {
+        SandboxConfiguration value = jobSession();
+        value.setJobSessionEnv(List.of("TOOL_STATE=a\0b"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(value, true, true));
+        SandboxConfiguration name = jobSession();
+        name.setJobSessionEnv(List.of("TOOL\0STATE=a"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(name, true, true));
+        SandboxConfiguration setup = jobSession();
+        setup.setJobSessionSetup("/opt/tool/session set\0up");
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(setup, true, true));
+        SandboxConfiguration cleanup = jobSession();
+        cleanup.setJobSessionCleanup("/opt/tool/session clean\0up");
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(cleanup, true, true));
+        SandboxConfiguration imagePath = jobSession();
+        imagePath.setImageReadOnlyPaths(List.of("/opt/tool/state\0"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(imagePath, true, true));
+        SandboxConfiguration writablePath = jobSession();
+        writablePath.setImageReadWritePaths(List.of("/tmp/tool\0"));
+        assertThrows(IllegalArgumentException.class, () -> new ProcessSandbox(writablePath, true, true));
+    }
+
+    @Test
+    public void sessionLaunchTellsAGrantedPathMadeAgain(@TempDir Path jobDir, @TempDir Path caches) throws IOException {
+        Path cache = Files.createDirectory(caches.resolve("cache"));
+        Path later = caches.resolve("later");
+        ProcessSandbox sandbox = new ProcessSandbox(jobSession(), true, true);
+        SandboxPolicy policy = SandboxPolicy.toolchain().withReadOnlyPaths(List.of(cache.toString(), later.toString()));
+        ProcessSandbox.SessionLaunch started = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy);
+        assertNull(sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).differsFrom(started));
+
+        // kept open, as the launcher's rule keeps the directory it was made for
+        try (var held = Files.newDirectoryStream(cache)) {
+            Files.delete(cache);
+            Files.createDirectory(cache);
+            String difference = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).differsFrom(started);
+            assertTrue(difference != null && difference.contains(cache.toString()), difference);
+        }
+        started = sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy);
+        Files.createDirectory(later);
+        // by its identity, or by its name where that is resolved through a link once it exists
+        assertTrue(sandbox.prepareSession(COMMAND, jobDir.toFile(), Map.of(), policy).differsFrom(started) != null);
+    }
+
     @Test
     public void currentDefaultsToDisabled() {
         assertFalse(ProcessSandbox.current().isEnabled());

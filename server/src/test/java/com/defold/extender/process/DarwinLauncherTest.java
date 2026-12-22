@@ -257,10 +257,11 @@ public class DarwinLauncherTest {
         configuration.setReadWritePaths(List.of("/dev"));
         ProcessSandbox sandbox = new ProcessSandbox(configuration);
 
-        // a backgrounded straggler in the same process group keeps the launcher's cleanup
-        // (kill + reap) doing real work for a moment after the command itself has exited 0
+        // The command waits until its stdin closes, so it cannot finish before the test is ready.
+        // The launcher kills the straggler, which shares the command's process group, only after
+        // it has taken the command's exit status: its death marks the start of the cleanup.
         ProcessSandbox.Launch launch = sandbox.prepare(
-                List.of("/bin/sh", "-c", "(sleep 2 &); exit 0"),
+                List.of("/bin/sh", "-c", "sleep 120 & echo $! > straggler.pid; read go; exit 0"),
                 jobDir.toFile(), Map.of(), SandboxPolicy.toolchain());
 
         ProcessBuilder pb = new ProcessBuilder(launch.argv());
@@ -274,27 +275,35 @@ public class DarwinLauncherTest {
         pb.environment().clear();
         pb.environment().putAll(launch.env());
         Process p = pb.start();
+        ProcessHandle straggler = null;
         try {
-            // the launcher's direct child is the command itself (sandbox-exec execs into it,
-            // which replaces the process image but keeps the pid); watch that specific pid
-            // rather than a signal from inside it, so the launcher's own waitpid() is what
-            // decides the timing, not a race against the last bit of the command's own work
-            long deadline = System.currentTimeMillis() + 5000;
-            ProcessHandle child = null;
-            while (child == null && System.currentTimeMillis() < deadline) {
-                child = p.children().findFirst().orElse(null);
+            Path pidFile = jobDir.resolve("straggler.pid");
+            long deadline = System.currentTimeMillis() + 30_000;
+            while (!Files.exists(pidFile) || !Files.readString(pidFile).endsWith("\n")) {
+                assertTrue(p.isAlive(), "launcher exited before the command started");
+                assertTrue(System.currentTimeMillis() < deadline, "command never started");
+                Thread.sleep(10);
             }
-            assertTrue(child != null, "launcher never reported a child process");
-            while (child.isAlive() && System.currentTimeMillis() < deadline) {
+            straggler = ProcessHandle.of(Long.parseLong(Files.readString(pidFile).trim())).orElseThrow();
+
+            p.getOutputStream().close();
+            deadline = System.currentTimeMillis() + 30_000;
+            while (straggler.isAlive()) {
                 // busy-wait: any added delay here risks missing the narrow cleanup window
+                assertTrue(System.currentTimeMillis() < deadline, "launcher never cleaned up");
             }
-            assertTrue(!child.isAlive(), "command never exited");
             p.destroy();
 
-            assertTrue(p.waitFor(10, TimeUnit.SECONDS), "launcher did not exit");
+            assertTrue(p.waitFor(30, TimeUnit.SECONDS), "launcher did not exit");
             assertEquals(0, p.exitValue(), "a late SIGTERM must not override the command's own successful exit");
         } finally {
+            // SIGTERM first: the launcher then kills the whole group, SIGKILL would orphan it
+            p.destroy();
+            p.waitFor(10, TimeUnit.SECONDS);
             p.destroyForcibly();
+            if (straggler != null) {
+                straggler.destroyForcibly();
+            }
         }
     }
 

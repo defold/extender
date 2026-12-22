@@ -30,15 +30,24 @@ extender:
             linux-arm64-latest:
                 url: http://linux-arm64:9000
                 instanceId: linux-arm64
+            linux-ubuntu2404:
+                url: http://linux-ubuntu2404:9000
+                instanceId: linux-ubuntu2404
+            linux-arm64-ubuntu2404:
+                url: http://linux-arm64-ubuntu2404:9000
+                instanceId: linux-arm64-ubuntu2404
             nssdk-2143:
                 url: http://nssdk-2143:9000
                 instanceId: nssdk-2143
-            ps4-12500:
-                url: http://ps4-12500:9000
-                instanceId: ps4-12500
-            ps5-12000:
-                url: http://ps5-12000:9000
-                instanceId: ps5-12000
+            nssdk-2332:
+                url: http://nssdk-2332:9000
+                instanceId: nssdk-2332
+            ps4-12508091_cross_gen_1400:
+                url: http://ps4-12508091_cross_gen_1400:9000
+                instanceId: ps4-12508091_cross_gen_1400
+            ps5-14000:
+                url: http://ps5-14000:9000
+                instanceId: ps5-14000
             winsdk-2022_144435207:
                 url: http://winsdk-2022_144435207:9000
                 instanceId: winsdk-2022_144435207
@@ -48,5 +57,8 @@ extender:
             xbox-251002:
                 url: http://xbox-251002:9000
                 instanceId: xbox-251002
+            xbox-261000:
+                url: http://xbox-261000:9000
+                instanceId: xbox-261000
 
 logging.pattern.level: "%5p [${spring.application.name:},%X{traceId:-},%X{spanId:-}]"

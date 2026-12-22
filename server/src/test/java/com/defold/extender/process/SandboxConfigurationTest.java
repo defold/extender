@@ -136,6 +136,21 @@ public class SandboxConfigurationTest {
         assertEquals("landlock_abi=4 seccomp=yes", result.description());
         assertEquals("", result.missing());
 
+        assertFalse(result.sessions());
+        SandboxLauncherProbe.Result sessions = SandboxLauncherProbe.parse("landlock_abi=8 seccomp=yes session=yes\n");
+        assertTrue(sessions.sessions());
+        assertEquals("landlock_abi=8 seccomp=yes session=yes", sessions.description());
+
+        SandboxConfiguration wantsSessions = new SandboxConfiguration();
+        wantsSessions.setBackend(SandboxConfiguration.Backend.LANDLOCK);
+        wantsSessions.setJobSession(true);
+        SandboxLauncherProbe.validate(wantsSessions, sessions);
+        IllegalStateException oldLauncher = assertThrows(IllegalStateException.class,
+                () -> SandboxLauncherProbe.validate(wantsSessions, result));
+        assertTrue(oldLauncher.getMessage().contains("--session"), oldLauncher.getMessage());
+        wantsSessions.setStrict(false);
+        SandboxLauncherProbe.validate(wantsSessions, result);
+
         SandboxLauncherProbe.Result none = SandboxLauncherProbe.parse("landlock_abi=0 seccomp=no");
         assertFalse(none.enforceable());
         assertTrue(none.missing().contains("Landlock"), none.missing());
@@ -227,5 +242,24 @@ public class SandboxConfigurationTest {
         assertEquals(List.of("/usr/bin/sudo"), configuration.getDarwin().getDenyExecPaths());
         assertEquals(List.of("Library/Developer"), configuration.getDarwin().getHomeLinks());
         assertEquals(List.of("(allow sysctl-write)"), configuration.getDarwin().getExtraRules());
+    }
+
+    @Test
+    public void imageSettingsBindFromItsEnvironment() {
+        Map<String, Object> environment = Map.of(
+                "EXTENDER_SANDBOX_JOBSESSION", "true",
+                "EXTENDER_SANDBOX_IMAGEREADONLYPATHS", "/opt/tool/state",
+                "EXTENDER_SANDBOX_JOBSESSIONENV", "TOOL_STATE={session}/state,TOOL_MODE=fast",
+                "EXTENDER_SANDBOX_JOBSESSIONSETUP", "/opt/tool/session setup /opt/tool/state",
+                "EXTENDER_SANDBOX_JOBSESSIONCLEANUP", "/opt/tool/session cleanup");
+        SandboxConfiguration configuration = new Binder(ConfigurationPropertySources.from(
+                new SystemEnvironmentPropertySource("systemEnvironment", environment)))
+                .bind("extender.sandbox", SandboxConfiguration.class).get();
+
+        assertTrue(configuration.isJobSession());
+        assertEquals(List.of("/opt/tool/state"), configuration.getImageReadOnlyPaths());
+        assertEquals(List.of("TOOL_STATE={session}/state", "TOOL_MODE=fast"), configuration.getJobSessionEnv());
+        assertEquals("/opt/tool/session setup /opt/tool/state", configuration.getJobSessionSetup());
+        assertEquals("/opt/tool/session cleanup", configuration.getJobSessionCleanup());
     }
 }

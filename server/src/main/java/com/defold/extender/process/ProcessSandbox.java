@@ -4,9 +4,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +47,10 @@ public final class ProcessSandbox {
 
     private final SandboxConfiguration configuration;
     private final boolean enforcing;
+    private final boolean jobSessions;
+    private final Map<String, String> sessionEnv;
+    private final List<String> sessionSetup;
+    private final List<String> sessionCleanup;
     private final SandboxConfiguration.Backend backend;
     private final Map<String, String> inheritedEnv;
     private final Path realHome;
@@ -59,7 +66,12 @@ public final class ProcessSandbox {
      *                  non-strict configuration runs degraded
      */
     public ProcessSandbox(SandboxConfiguration configuration, boolean enforcing) {
-        this(configuration, enforcing, System.getenv(), Path.of(System.getProperty("user.home", "/")));
+        this(configuration, enforcing, false);
+    }
+
+    /** @param launcherSessions the launcher probe reported {@code --session} support */
+    public ProcessSandbox(SandboxConfiguration configuration, boolean enforcing, boolean launcherSessions) {
+        this(configuration, enforcing, launcherSessions, System.getenv(), Path.of(System.getProperty("user.home", "/")));
     }
 
     ProcessSandbox(SandboxConfiguration configuration, Map<String, String> inheritedEnv) {
@@ -67,14 +79,26 @@ public final class ProcessSandbox {
     }
 
     ProcessSandbox(SandboxConfiguration configuration, Map<String, String> inheritedEnv, Path realHome) {
-        this(configuration, configuration.isEnabled(), inheritedEnv, realHome);
+        this(configuration, configuration.isEnabled(), false, inheritedEnv, realHome);
     }
 
-    private ProcessSandbox(SandboxConfiguration configuration, boolean enforcing, Map<String, String> inheritedEnv,
-                           Path realHome) {
+    private ProcessSandbox(SandboxConfiguration configuration, boolean enforcing, boolean launcherSessions,
+                           Map<String, String> inheritedEnv, Path realHome) {
         this.configuration = configuration;
         this.enforcing = configuration.isEnabled() && enforcing;
         this.backend = configuration.resolveBackend();
+        this.jobSessions = configuration.isEnabled() && configuration.isJobSession() && launcherSessions
+                && backend == SandboxConfiguration.Backend.LANDLOCK;
+        this.sessionEnv = parseSessionEnv(configuration.getJobSessionEnv());
+        this.sessionSetup = sessionCommand("job-session-setup", configuration.getJobSessionSetup());
+        this.sessionCleanup = sessionCommand("job-session-cleanup", configuration.getJobSessionCleanup());
+        if (configuration.isEnabled()) {
+            requirePaths("read-only-paths", configuration.getReadOnlyPaths());
+            requirePaths("image-read-only-paths", configuration.getImageReadOnlyPaths());
+            requirePaths("read-write-paths", configuration.getReadWritePaths());
+            requirePaths("image-read-write-paths", configuration.getImageReadWritePaths());
+            requirePaths("read-write-exec-paths", configuration.getReadWriteExecPaths());
+        }
         this.inheritedEnv = Map.copyOf(inheritedEnv);
         this.realHome = realHome.toAbsolutePath().normalize();
         List<Pattern> patterns = new ArrayList<>();
@@ -139,6 +163,15 @@ public final class ProcessSandbox {
         if (!configuration.isEnabled()) {
             return new Launch(args, null);
         }
+        JobDir job = jobDir(args, cwd);
+        Path home = job.path().resolve("home");
+        List<String> argv = backend == SandboxConfiguration.Backend.SEATBELT
+                ? buildSeatbeltArgv(args, job, home, overlayEnv, policy)
+                : buildLandlockArgv(args, job, overlayEnv, policy);
+        return new Launch(argv, buildEnv(home, job.path().resolve("tmp"), overlayEnv, policy));
+    }
+
+    private JobDir jobDir(List<String> args, File cwd) throws IOException {
         if (cwd == null) {
             throw new IOException("Process sandbox is enabled but no working directory is set for: "
                     + String.join(" ", args));
@@ -148,18 +181,169 @@ public final class ProcessSandbox {
         // Seatbelt matches real paths: the job directory under /var/folders is really under
         // /private/var/folders
         Path jobDir = backend == SandboxConfiguration.Backend.SEATBELT ? realJobDir : lexicalJobDir;
-        JobDir job = new JobDir(jobDir, lexicalJobDir, realJobDir);
         // Inside the job directory, so covered by its grant; never granted on their own, as a
         // build can replace either with a link to somewhere else
-        Path home = jobDir.resolve("home");
-        Path tmp = jobDir.resolve("tmp");
-        Files.createDirectories(home);
-        Files.createDirectories(tmp);
+        Files.createDirectories(jobDir.resolve("home"));
+        Files.createDirectories(jobDir.resolve("tmp"));
+        return new JobDir(jobDir, lexicalJobDir, realJobDir);
+    }
 
-        List<String> argv = backend == SandboxConfiguration.Backend.SEATBELT
-                ? buildSeatbeltArgv(args, job, home, overlayEnv, policy)
-                : buildLandlockArgv(args, job, overlayEnv, policy);
-        return new Launch(argv, buildEnv(home, tmp, overlayEnv, policy));
+    /**
+     * The commands of a job go through launcher sessions: the configuration asks for it and
+     * the launcher can do it.
+     */
+    public boolean usesJobSessions() {
+        return jobSessions;
+    }
+
+    /**
+     * What a command needs to run in a job session.
+     *
+     * @param sessionArgv the launcher invocation of the session the command belongs in
+     * @param env         the command's complete environment
+     * @param granted     what each granted path named when this was prepared: the launcher's
+     *                    rule is for the file or directory it finds at the name, not for the
+     *                    name, so one made again since is not granted in a running session
+     */
+    record SessionLaunch(List<String> sessionArgv, Map<String, String> env, SandboxSession.Limits limits,
+            Map<Path, String> granted) {
+        /**
+         * Why a command with this launch does not belong in a session started with
+         * {@code started}; null when it does.
+         */
+        String differsFrom(SessionLaunch started) {
+            if (!sessionArgv.equals(started.sessionArgv)) {
+                return "its sandbox grants differ from those the session was started with";
+            }
+            for (Map.Entry<Path, String> grant : granted.entrySet()) {
+                if (!grant.getValue().equals(started.granted.get(grant.getKey()))) {
+                    return grant.getKey() + ", which it is granted, was made or made again after the session started";
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final String ABSENT = "absent";
+
+    /** The launcher skips a path that is not there, so that is an identity too. */
+    private static Map<Path, String> identities(List<Path> paths) {
+        Map<Path, String> identities = new LinkedHashMap<>();
+        for (Path path : paths) {
+            String identity;
+            try {
+                identity = String.valueOf(Files.readAttributes(path, BasicFileAttributes.class).fileKey());
+            } catch (IOException e) {
+                identity = ABSENT;
+            }
+            identities.put(path, identity);
+        }
+        return Collections.unmodifiableMap(identities);
+    }
+
+    /** The image's command to run in a session before the job's first command; empty: none. */
+    List<String> sessionSetup() {
+        return sessionSetup;
+    }
+
+    /**
+     * The image's command that removes what a session left outside the job directory, to be
+     * run once the session is over: in a sandbox of its own, without network, with the
+     * session's environment. Null when the image has none.
+     *
+     * @param resolver the session was the one of the job's dependency resolvers
+     */
+    Launch prepareSessionCleanup(File cwd, Map<String, String> overlayEnv, boolean resolver) throws IOException {
+        if (sessionCleanup.isEmpty()) {
+            return null;
+        }
+        JobDir job = jobDir(sessionCleanup, cwd);
+        SandboxPolicy policy = SandboxPolicy.toolchain();
+        Map<String, String> env = buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy);
+        putSessionEnv(env, job, resolver);
+        return new Launch(buildLandlockArgv(sessionCleanup, job, overlayEnv, policy), env);
+    }
+
+    /** A path no command could be granted fails the start of the server, not every build. */
+    private static void requirePaths(String setting, Collection<String> paths) {
+        for (String path : paths) {
+            if (path != null && path.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("extender.sandbox." + setting + ": NUL character in "
+                        + path.replace('\0', '?'));
+            }
+        }
+    }
+
+    private static List<String> sessionCommand(String setting, String commandLine) {
+        if (commandLine != null && commandLine.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException("extender.sandbox." + setting + ": NUL character in the command line");
+        }
+        return List.copyOf(CommandLineTokenizer.parse(commandLine));
+    }
+
+    private static Map<String, String> parseSessionEnv(List<String> entries) {
+        Map<String, String> parsed = new LinkedHashMap<>();
+        for (String raw : entries) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String entry = raw.strip();
+            int separator = entry.indexOf('=');
+            if (separator <= 0) {
+                throw new IllegalArgumentException("extender.sandbox.job-session-env: expected NAME=value, got " + entry);
+            }
+            if (entry.indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("extender.sandbox.job-session-env: NUL character in the entry of "
+                        + entry.substring(0, separator).replace('\0', '?'));
+            }
+            parsed.put(entry.substring(0, separator), entry.substring(separator + 1));
+        }
+        return Collections.unmodifiableMap(parsed);
+    }
+
+    /**
+     * Toolchain commands and dependency resolvers run in sessions of their own, so each kind
+     * has its directory. Inside the job directory, so covered by its grant; a link a command
+     * of the other kind left at its name is refused. The image's commands check what is at
+     * the name when they run.
+     */
+    private void putSessionEnv(Map<String, String> env, JobDir job, boolean resolver) throws IOException {
+        if (sessionEnv.isEmpty()) {
+            return;
+        }
+        Path directory = job.path().resolve(resolver ? "session-resolver" : "session");
+        if (!Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.createDirectory(directory);
+            } catch (java.nio.file.FileAlreadyExistsException e) {
+                // or a command started beside this one has just made it
+                if (!Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    throw new IOException("The job's session directory " + directory + " is not a directory", e);
+                }
+            }
+        }
+        sessionEnv.forEach((name, value) -> env.put(name, value.replace("{session}", directory.toString())));
+    }
+
+    SessionLaunch prepareSession(List<String> args, File cwd, Map<String, String> overlayEnv, SandboxPolicy policy)
+            throws IOException {
+        JobDir job = jobDir(args, cwd);
+        List<String> argv = new ArrayList<>();
+        argv.add(configuration.getLauncherPath());
+        argv.add("--session");
+        // before the launcher starts: a path replaced in between and left so counts as changed
+        Map<Path, String> granted = identities(addLandlockGrants(argv, job, overlayEnv, policy));
+        if (configuration.isStrict()) {
+            argv.add("--strict");
+        }
+        SandboxConfiguration.Limits limits = configuration.getLimits();
+        long maxFileSize = policy.maxFileSizeBytes() != null ? policy.maxFileSizeBytes() : limits.getMaxFileSizeBytes();
+        Map<String, String> env = buildEnv(job.path().resolve("home"), job.path().resolve("tmp"), overlayEnv, policy);
+        // After the overlay: build.yml of an SDK passes the server's own variables through
+        putSessionEnv(env, job, policy.isResolver());
+        return new SessionLaunch(List.copyOf(argv), env,
+                new SandboxSession.Limits(limits.getCpuSeconds(), limits.getMaxProcesses(), maxFileSize,
+                        limits.getMaxOpenFiles()), granted);
     }
 
     /** The job directory as the backend names it, as given, and with every link resolved. */
@@ -176,6 +360,7 @@ public final class ProcessSandbox {
             throws IOException {
         Set<Path> readOnly = new LinkedHashSet<>();
         addPaths(readOnly, configuration.getReadOnlyPaths(), null, true);
+        addPaths(readOnly, configuration.getImageReadOnlyPaths(), null, true);
         // Unlike the server-wide configured list above, a policy's read-only paths can be
         // job-relative (e.g. a subdirectory of a per-job cache another step just built with RWX
         // access); those must get the same requireInsideJob check writable grants get, or an
@@ -242,7 +427,6 @@ public final class ProcessSandbox {
 
     List<String> buildLandlockArgv(List<String> args, JobDir job, Map<String, String> overlayEnv,
                                    SandboxPolicy policy) throws IOException {
-        PathGrants grants = collectPaths(job, overlayEnv, policy);
         if (!policy.readWritePatterns().isEmpty() || !policy.machServices().isEmpty()
                 || !policy.preferenceDomains().isEmpty() || !policy.extraRules().isEmpty()) {
             LOGGER.debug("Landlock backend ignores the Seatbelt-only parts of {}", policy);
@@ -250,6 +434,22 @@ public final class ProcessSandbox {
 
         List<String> argv = new ArrayList<>();
         argv.add(configuration.getLauncherPath());
+        addLandlockGrants(argv, job, overlayEnv, policy);
+        addLimits(argv, policy);
+        argv.add("--");
+        argv.addAll(args);
+        return argv;
+    }
+
+    /** Returns the paths granted. */
+    private List<Path> addLandlockGrants(List<String> argv, JobDir job, Map<String, String> overlayEnv, SandboxPolicy policy)
+            throws IOException {
+        PathGrants grants = collectPaths(job, overlayEnv, policy);
+        List<Path> granted = new ArrayList<>();
+        granted.add(job.path());
+        granted.addAll(grants.readOnly());
+        granted.addAll(grants.readWrite());
+        granted.addAll(grants.readWriteExec());
         // the launcher re-checks the writable grants inside it on the descriptors it grants,
         // since a parallel command of the same job can swap a directory for a link meanwhile
         argv.add("--job");
@@ -268,10 +468,7 @@ public final class ProcessSandbox {
         }
         argv.add("--net");
         argv.add(policy.network() == SandboxPolicy.Network.ALL ? "all" : "none");
-        addLimits(argv, policy);
-        argv.add("--");
-        argv.addAll(args);
-        return argv;
+        return granted;
     }
 
     List<String> buildSeatbeltArgv(List<String> args, JobDir job, Path home, Map<String, String> overlayEnv,

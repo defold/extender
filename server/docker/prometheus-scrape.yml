@@ -7,11 +7,15 @@ scrape_configs:
           - frontend:9000
           - linux:9000
           - linux-arm64:9000
+          - linux-ubuntu2404:9000
+          - linux-arm64-ubuntu2404:9000
           - android-ndk25_sdk36:9000
           - android-ndk30_sdk37_2:9000
           - emsdk-406:9000
           - nssdk-2143:9000
-          - ps4-12500:9000
-          - ps5-12000:9000
+          - nssdk-2332:9000
+          - ps4-12508091_cross_gen_1400:9000
+          - ps5-14000:9000
           - winsdk-2022_144435207:9000
           - xbox-251002:9000
+          - xbox-261000:9000

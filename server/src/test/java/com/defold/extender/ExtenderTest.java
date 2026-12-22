@@ -4,6 +4,8 @@ import org.apache.commons.fileupload2.core.FileUploadException;
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.mock.web.MockServletContext;
 import org.springframework.test.web.servlet.request.MockMultipartHttpServletRequestBuilder;
@@ -19,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
@@ -31,7 +34,10 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 public class ExtenderTest {
     // Verifies that compiled Android resource directories include their input index so equal AAR names cannot collide.
@@ -140,6 +146,35 @@ public class ExtenderTest {
                             .build());
 
         assertTrue(uploadDir.delete());
+    }
+
+    // The Docker images ship no zig, but the build.yml of every released SDK refers to it.
+    @ParameterizedTest
+    @ValueSource(strings = {"ZIG_PATH_0_11", "ZIG_PATH"})
+    public void testZigEnvironmentIsOptional(String zigVariable, @TempDir File jobDir) throws Exception {
+        assumeTrue(System.getenv(zigVariable) == null, "the environment of the process reaches the templates");
+        String buildYaml = Files.readString(new File("test-data/sdk/a/defoldsdk/extender/build.yml").toPath())
+                .replace("'{{env.ZIG_PATH_0_11}}'", "'{{env." + zigVariable + "}}'");
+        File sdk = new File(jobDir, "sdk");
+        File buildFile = new File(sdk, "extender/build.yml");
+        assertTrue(buildFile.getParentFile().mkdirs());
+        Files.writeString(buildFile.toPath(), buildYaml);
+        File uploadDir = new File(jobDir, "upload");
+        File buildDir = new File(jobDir, "build");
+        assertTrue(uploadDir.mkdirs());
+        assertTrue(buildDir.mkdirs());
+
+        Map<String, String> env = createEnv();
+        env.remove("ZIG_PATH_0_11");
+
+        assertDoesNotThrow(() -> new Extender.Builder()
+                            .setPlatform("x86_64-linux")
+                            .setSdk(sdk)
+                            .setJobDirectory(jobDir)
+                            .setUploadDirectory(uploadDir)
+                            .setBuildDirectory(buildDir)
+                            .setEnv(env)
+                            .build());
     }
 
     public static MultipartHttpServletRequest createMultipartHttpRequest(List<MockMultipartFile> files) throws IOException {
@@ -443,6 +478,106 @@ public class ExtenderTest {
                 "META-INF/com.android.tools/lint/model.xml")));
         assertTrue(ExtenderUtil.isMetaInfEntryValuable(new ZipEntry("META-INF/services/com.example.Service")));
         assertFalse(ExtenderUtil.isMetaInfEntryValuable(new ZipEntry("META-INF/example/info.pro")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "META-INF/services/com.example.Service",
+            "META-INF/com/android/build/gradle/app-metadata.properties",
+            "META-INF/a..b/c",
+            "META-INF//x",
+            "META-INF/a/../b"
+    })
+    public void testEntriesBelowMetaInfAreValuable(String entryName) {
+        assertTrue(ExtenderUtil.isMetaInfEntryValuable(new ZipEntry(entryName)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "META-INF",
+            "META-INF/.",
+            "META-INF/..",
+            "META-INF/a/..",
+            "META-INF/../x",
+            "META-INF/a/../../x",
+            "META-INF/../META-INF-other/x",
+            "META-INF/../../x",
+            "META-INFO/x",
+            "META-INF-other/x",
+            "META-INF\\x",
+            "META-INF\\..\\x",
+            "./META-INF/x",
+            "/META-INF/x",
+            "meta-inf/x"
+    })
+    public void testEntriesOutsideMetaInfAreNotValuable(String entryName) {
+        assertFalse(ExtenderUtil.isMetaInfEntryValuable(new ZipEntry(entryName)));
+    }
+
+    private static Extender createMetaInfExtender(File jobDir, File buildDir) throws IOException, ExtenderException {
+        File uploadDir = new File(jobDir, "upload");
+        assertTrue(uploadDir.mkdirs());
+        assertTrue(buildDir.mkdirs());
+        return new Extender.Builder()
+                .setPlatform("armv7-android")
+                .setSdk(new File("test-data/sdk/a/defoldsdk"))
+                .setJobDirectory(jobDir)
+                .setUploadDirectory(uploadDir)
+                .setBuildDirectory(buildDir)
+                .setEnv(createAndroidEnv())
+                .build();
+    }
+
+    private static Set<String> listRelativeFiles(File directory) {
+        return FileUtils.listFiles(directory, null, true).stream()
+                .map(file -> directory.toPath().relativize(file.toPath()).toString())
+                .collect(Collectors.toSet());
+    }
+
+    // Verifies that jar entries are extracted, and returned to the client, only below META-INF,
+    // and that an entry pointing elsewhere does not hold back the ones after it.
+    @Test
+    public void testMetaInformationIsExtractedOnlyBelowMetaInf(@TempDir File jobDir) throws IOException, ExtenderException {
+        File buildDir = new File(jobDir, "build");
+        Extender extender = createMetaInfExtender(jobDir, buildDir);
+        File intermediate = new File(buildDir, "libFoo_5.a");
+        Files.writeString(intermediate.toPath(), "built");
+
+        File jar = new File(jobDir, "library.jar");
+        try (ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(jar.toPath()))) {
+            for (String entryName : List.of(
+                    "META-INF/.",
+                    "META-INF/../libFoo_5.a",
+                    "META-INF/a/../../nested/x",
+                    "META-INFO/x",
+                    "META-INF-other/x",
+                    "META-INF\\..\\x",
+                    "META-INF/../../escaped",
+                    "META-INF/services/com.example.Service")) {
+                output.putNextEntry(new ZipEntry(entryName));
+                output.write("uploaded".getBytes(StandardCharsets.UTF_8));
+                output.closeEntry();
+            }
+        }
+
+        Set<File> extracted = extender.copyMetaInformationFiles(List.of(jar.getAbsolutePath()));
+
+        assertEquals("built", Files.readString(intermediate.toPath()));
+        assertEquals(Set.of("libFoo_5.a", "META-INF/services/com.example.Service"), listRelativeFiles(buildDir));
+        File result = ZipUtils.zip(new ArrayList<>(extracted), buildDir, new File(jobDir, "result.zip").getAbsolutePath());
+        assertEquals(List.of("META-INF/services/com.example.Service"), ZipUtils.getEntries(result.getAbsolutePath()));
+    }
+
+    @Test
+    public void testMetaInformationOfLibraryJarIsExtracted(@TempDir File jobDir) throws IOException, ExtenderException {
+        File buildDir = new File(jobDir, "build");
+        Extender extender = createMetaInfExtender(jobDir, buildDir);
+
+        extender.copyMetaInformationFiles(List.of("test-data/ext/lib/android/meta-inf.jar"));
+
+        assertEquals(
+                Set.of("META-INF/inner.folder/com.inner", "META-INF/inner.folder/io.foo.service.HTTPClient"),
+                listRelativeFiles(buildDir));
     }
 
     // An .aar in an extension is unpacked into the same exploded layout as a Maven resolved .aar:
