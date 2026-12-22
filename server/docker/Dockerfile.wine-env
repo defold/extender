@@ -61,6 +61,9 @@ RUN wget -nv -O /usr/bin/winetricks https://raw.githubusercontent.com/Winetricks
   set -xe                     && \
   WINEDLLOVERRIDES="mscoree,mshtml=" xvfb-run wine wineboot && \
   xvfb-run wineserver -w && \
+  # GetLongPathNameW starts at the drive root. Give the SDK its own drive
+  # so Wine can resolve tool paths without listing / through Z:.
+  ln -sT "$PLATFORMSDK_DIR" "$WINEPREFIX/dosdevices/s:" && \
   chown -R extender: $WINEPREFIX && \
   install -d -m 700 -o extender -g extender /tmp/.wine-2222
 
@@ -68,4 +71,4 @@ COPY --chmod=755 wine/job-session.sh /usr/local/bin/wine-job-session
 COPY wine/job-session-test.sh /usr/local/share/extender-sandbox/wine-job-session-test.sh
 # as the server's user too: root reads what the checks make unreadable
 RUN sh /usr/local/share/extender-sandbox/wine-job-session-test.sh /usr/local/bin/wine-job-session && \
-  runuser -u extender -- sh /usr/local/share/extender-sandbox/wine-job-session-test.sh /usr/local/bin/wine-job-session
+  runuser -u extender -- sh /usr/local/share/extender-sandbox/wine-job-session-test.sh /usr/local/bin/wine-job-session "$WINEPREFIX"
