@@ -4,6 +4,9 @@
 ARG ANDROID_BUILD_TOOLS_VERSION=37.0.0
 ARG ANDROID_SDK_VERSION=37.2
 ARG ANDROID_NDK_VERSION=30
+# SHA-256 of the archives in DM_PACKAGES_URL
+ARG ANDROID_NDK_SHA256=6ce4c676c10d15a0b1114640719e8f655cbaa1a1bfa5547613cf5da53485c7aa
+ARG ANDROID_SDK_SHA256=4d954acaa3faa07d748d37399473bfe9f2b4ba12de056507ef625fd0584b9887
 ARG ANDROID_NDK_API_VERSION=21
 ARG PLATFORMSDK_DIR=/opt/platformsdk
 ARG ANDROID_ROOT=${PLATFORMSDK_DIR}/android
@@ -16,8 +19,9 @@ ARG ANDROID_SDK_HOME=/var/extender/.android
 ARG ANDROID_NDK_BIN_PATH=${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin
 ARG ANDROID_SDK_BUILD_TOOLS_PATH=${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}
 ARG R8_VERSION=9.5.23
+ARG R8_SHA256=2135549ea5b9fd875dd00192a1c1b053b16a3d4ac76e78bdfcd452adfd4a89cb
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:1.3.0 AS build
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:2.0.0 AS build
 
 ARG ANDROID_BUILD_TOOLS_VERSION
 ARG ANDROID_SDK_VERSION
@@ -25,19 +29,27 @@ ARG ANDROID_SDK_FILENAME=android-sdk-linux-android-${ANDROID_SDK_VERSION}-${ANDR
 ARG ANDROID_ROOT
 ARG ANDROID_HOME
 ARG ANDROID_NDK_PATH
-ARG ANDROID_SDK_HOME
 ARG ANDROID_NDK_BIN_PATH
 ARG ANDROID_SDK_BUILD_TOOLS_PATH
 ARG ANDROID_NDK_VERSION
 ARG ANDROID_NDK_API_VERSION
 ARG ANDROID_NDK_FILENAME=android-ndk-r${ANDROID_NDK_VERSION}-linux.tar.gz
+ARG ANDROID_NDK_SHA256
+ARG ANDROID_SDK_SHA256
 ARG R8_VERSION
+ARG R8_SHA256
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   mkdir -p "${ANDROID_HOME}" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_NDK_FILENAME}" | tar xz -C "${ANDROID_ROOT}" && \
-  wget -q -O - "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_SDK_FILENAME}" | tar xz -C "${ANDROID_HOME}" --strip-components=1 && \
+  wget -q -O /tmp/ndk.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_NDK_FILENAME}" && \
+  echo "${ANDROID_NDK_SHA256}  /tmp/ndk.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/ndk.tar.gz -C "${ANDROID_ROOT}" && \
+  rm /tmp/ndk.tar.gz && \
+  wget -q -O /tmp/sdk.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/${ANDROID_SDK_FILENAME}" && \
+  echo "${ANDROID_SDK_SHA256}  /tmp/sdk.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/sdk.tar.gz -C "${ANDROID_HOME}" --strip-components=1 && \
+  rm /tmp/sdk.tar.gz && \
   rm -rf "${ANDROID_HOME}/extras" && \
   rm -rf "${ANDROID_NDK_PATH}/prebuilt" && \
   rm -rf "${ANDROID_NDK_PATH}/simpleperf" && \
@@ -45,11 +57,13 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   rm -rf "${ANDROID_NDK_PATH}/sources/third_party" && \
   rm -rf "${ANDROID_NDK_PATH}/sources/cxx-stl" && \
   rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/i686-linux-android" && \
-  rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/i686-*" && \
+  rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/bin/"i686-* && \
   rm -rf "${ANDROID_NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/i686-linux-android" && \
-  # legacy SDK tools (unused, ships vulnerable jars) and unused pip/setuptools in the NDK python
+  # legacy SDK tools (unused, ships vulnerable jars)
   rm -rf "${ANDROID_HOME}/tools" && \
-  rm -rf "${ANDROID_NDK_PATH}"/toolchains/llvm/prebuilt/linux-x86_64/python3/lib/python3.9/site-packages/{pip,pip-*,setuptools,setuptools-*,pkg_resources,_distutils_hack} && \
+  # the NDK python serves only lldb and NDK scripts the builds do not run;
+  # nothing in the NDK links to libclang
+  rm -rf "${ANDROID_NDK_PATH}"/toolchains/llvm/prebuilt/linux-x86_64/{python3,lib/python3,lib/python3.11,bin/lldb*,lib/liblldb*,lib/libclang.so*,lib/libclang-cpp.so*} && \
   # fix permissions
   chmod -R a+rX "${ANDROID_ROOT}" && \
   chmod -R 755 "${ANDROID_ROOT}/android-ndk-r${ANDROID_NDK_VERSION}" && \
@@ -63,9 +77,10 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   # R8/D8 received fixes from time to time which not populated with build tools
   # It's ok that R8.jar downloaded but saved to D8.jar. Can't find D8 as separate utility.
   # R8 contains all classes of D8.
-  wget -q -O "${ANDROID_SDK_BUILD_TOOLS_PATH}/lib/d8.jar" "https://storage.googleapis.com/r8-releases/raw/${R8_VERSION}/r8.jar"
+  wget -q -O "${ANDROID_SDK_BUILD_TOOLS_PATH}/lib/d8.jar" "https://storage.googleapis.com/r8-releases/raw/${R8_VERSION}/r8.jar" && \
+  echo "${R8_SHA256}  ${ANDROID_SDK_BUILD_TOOLS_PATH}/lib/d8.jar" | sha256sum -c -
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-env:1.11.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-android-env:2.0.0
 
 ARG ANDROID_BUILD_TOOLS_VERSION
 ARG ANDROID_SDK_VERSION
@@ -86,7 +101,6 @@ ENV ANDROID_ROOT=${ANDROID_ROOT} \
   # ANDROID_SDK_HOME is the location of the .android folder
   ANDROID_SDK_HOME=${ANDROID_SDK_HOME} \
   ANDROID_BUILD_TOOLS_VERSION=${ANDROID_BUILD_TOOLS_VERSION} \
-  ANDROID_SDK_VERSION=${ANDROID_SDK_VERSION} \
   ANDROID_SDK_BUILD_TOOLS_PATH=${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION} \
   ANDROID_LIBRARYJAR=${ANDROID_HOME}/platforms/android-${ANDROID_SDK_VERSION}/android.jar \
   # We specify it in build_input.yml by setting it the first in PATH for new SDK
@@ -107,18 +121,13 @@ ENV ANDROID_ROOT=${ANDROID_ROOT} \
 # writable for sandboxed gradle: the Android Gradle plugin writes into .android
 ENV EXTENDER_SANDBOX_IMAGEREADWRITEPATHS=${ANDROID_SDK_HOME}
 
-RUN install -d -m 700 -o extender -g extender "${ANDROID_SDK_HOME}"
-
 COPY --from=build ${ANDROID_ROOT} ${ANDROID_ROOT}
-
-USER extender
-RUN "${ANDROID_SDK_BUILD_TOOLS_PATH}/aapt2" version && "${ANDROID_SDK_BUILD_TOOLS_PATH}/d8" --version
-USER root
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # Since dotnet cannot really cross compile, we need to create a "ar" shim for "llvm-ar"
 # As long as it's in the path, it will be picked up
-RUN echo '#!/usr/bin/env bash' > /usr/bin/ar && \
+RUN install -d -m 700 -o extender -g extender "${ANDROID_SDK_HOME}" && \
+  echo '#!/usr/bin/env bash' > /usr/bin/ar && \
   LLVM_AR=$(find /opt/platformsdk/android -iname "llvm-ar" | tail -1) && \
   echo "${LLVM_AR} \$*" >> /usr/bin/ar && \
   chmod +x /usr/bin/ar
