@@ -20,7 +20,7 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   tar xzf /tmp/nx.tar.gz -C "${NINTENDO_SDK_ROOT}" && \
   rm /tmp/nx.tar.gz
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:2.0.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:2.0.1
 
 ARG NINTENDO_SDK_VERSION
 ARG NINTENDO_SDK_ROOT

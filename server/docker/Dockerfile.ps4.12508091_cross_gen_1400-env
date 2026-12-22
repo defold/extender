@@ -21,7 +21,7 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   tar xzf /tmp/ps4.tar.gz -C "${PS4_SDK}" --strip-components=1 && \
   rm /tmp/ps4.tar.gz
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:2.0.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:2.0.1
 
 ARG PS4_SDK_VERSION
 ARG PS4_CROSS_GEN_VERSION

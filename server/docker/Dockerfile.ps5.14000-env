@@ -20,7 +20,7 @@ RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
   tar xzf /tmp/ps5.tar.gz -C "${PS5_SDK}" --strip-components=1 && \
   rm /tmp/ps5.tar.gz
 
-FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:2.0.0
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:2.0.1
 
 ARG PS5_SDK_VERSION
 ARG PS5_SDK
