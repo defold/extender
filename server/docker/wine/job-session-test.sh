@@ -1,5 +1,6 @@
 #!/bin/sh
-# Checks job-session.sh; needs no wine. Run: sh job-session-test.sh [path to job-session.sh]
+# Checks job-session.sh without running Wine.
+#   sh job-session-test.sh [path to job-session.sh [image prefix]]
 set -eu
 
 script=${1:-$(dirname "$0")/job-session.sh}
@@ -23,6 +24,12 @@ content() { [ ! -L "$1" ] && [ "$(cat "$1")" = "$2" ]; }
 fails() { ! "$@" 2>/dev/null; }
 # shellcheck disable=SC2012
 owner_writable() { [ "$(ls -ld "$1" | cut -c3)" = w ]; }
+
+# The image build also exercises the real drive mappings as the worker user.
+if [ -n "${2:-}" ]; then
+    WINEPREFIX=$work/prefix sh "$script" setup "$2"
+    check "the job inherits the platform SDK drive" is_link_to "$work/prefix/dosdevices/s:" "$PLATFORMSDK_DIR"
+fi
 
 template=$work/image/.wine
 mkdir -p "$template/drive_c/windows/system32" "$template/drive_c/users/extender/Temp" "$template/dosdevices"
