@@ -533,8 +533,6 @@ public class SwiftPackageManagerService {
         final String key;
         final String fetchUrl;
         final Set<String> spellings = new LinkedHashSet<>();
-        // named after the mirrors were refreshed, so its own may be older than that
-        boolean refresh;
 
         PackageRepo(String key, String fetchUrl) {
             this.key = key;
@@ -761,7 +759,6 @@ public class SwiftPackageManagerService {
             for (String url : harvestPackageUrls(failure)) {
                 if (addRepo(repos, url)) {
                     newRepos++;
-                    repos.get(SpmManifestParser.canonicalKey(SpmManifestParser.sanitizeUrl(url))).refresh = refreshRetried;
                 }
             }
             for (BinaryArtifact artifact : harvestBinaryArtifacts(failure)) {
@@ -955,7 +952,7 @@ public class SwiftPackageManagerService {
             File mirror = new File(mirrorsDir, mirrorDirName(repo.key));
             PrefetchResult result;
             synchronized (fetchLock(mirror)) {
-                result = updateMirror(mirror, repo, mirrorsDir, buildState, processEnv, forceRefresh || repo.refresh);
+                result = updateMirror(mirror, repo, mirrorsDir, buildState, processEnv, forceRefresh);
             }
             if (result.failed()) {
                 String message = "Fetching Swift package " + repo.fetchUrl + " failed:\n" + result.output();
@@ -964,7 +961,6 @@ public class SwiftPackageManagerService {
                 }
                 throw new ExtenderException(message);
             }
-            repo.refresh = false;
             mirrors.put(repo.key, mirror);
         }
         return mirrors;
