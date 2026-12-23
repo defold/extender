@@ -302,7 +302,8 @@ public class SwiftPackageManagerService {
                 resolveAndBuild(spmBuildState, manifest, userLockFile, clonedSourcesDir, packageCacheDir,
                     mirrorsDir, processEnv, xcodeTooOld);
             } catch (ExtenderException e) {
-                if (isIOS) {
+                // a crash of xcodebuild says nothing about the asset catalogs in its log
+                if (isIOS && !(e.getCause() instanceof CommandFailedException)) {
                     rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir, xcodeTooOld);
                 }
                 throw e;
@@ -1317,8 +1318,8 @@ public class SwiftPackageManagerService {
                     return processExecutor.getOutput();
                 }
                 // the message of the exception holds only the end of the output
-                throw new IOException(String.format("xcodebuild failed with exit code %d:\n%s",
-                    failure.getExitCode(), processExecutor.getOutput()), e);
+                throw new ExtenderException(failure, String.format("xcodebuild failed with exit code %d:\n%s",
+                    failure.getExitCode(), processExecutor.getOutput()));
             }
             throw e;
         } finally {

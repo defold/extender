@@ -492,7 +492,11 @@ public class CocoaPodsService {
             try {
                 log = runPodInstall(workingDir, cacheDir, List.of("--repo-update"));
             } catch (ExtenderException retryFailure) {
-                throw podInstallFailure(retryFailure);
+                ExtenderException failure = podInstallFailure(retryFailure);
+                if (failure instanceof BuildFailedException) {
+                    throw failure;
+                }
+                throw new ExtenderException(retryFailure, e.getOutput() + "\n" + retryFailure.getOutput());
             }
         }
         LOGGER.debug("\n" + log);
