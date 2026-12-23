@@ -242,7 +242,7 @@ public class CocoaPodsService {
                 LOGGER.info("Unpacked xcframeworks for {}:\n{}", podName, log);
                 String failure = findUnpackFailure(log);
                 if (failure != null) {
-                    throw new ExtenderException(String.format(
+                    throw new BuildFailedException(String.format(
                         "Unable to unpack xcframework for pod '%s' (ARCHS=%s, PLATFORM_NAME=%s): %s",
                         podName,
                         spec.parsedXCConfig.get("ARCHS"),

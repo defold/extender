@@ -854,13 +854,31 @@ public class SwiftPackageManagerService {
         }
     }
 
-    // The rounds run with network denied against mirrors of every repository named so far, so a
-    // round that failed on the project (XCODEBUILD_PROJECT_FAILURES) without naming anything new
-    // fails on the graph or the code in it. The message is what the client gets; the
-    // cause-carrying constructor would report the IOException the executor raised and drop both
-    // the output and the hint
-    private static BuildFailedException buildFailure(String output) {
-        return new BuildFailedException("Swift package build failed:\n" + output + offlineBuildHint(output));
+    private static final String HTTPS_REFUSED_MARKER = "transport 'https' not allowed";
+    // git's own message; submodules are not mirrored, so a package that has them cannot be built here
+    private static final String SUBMODULE_CLONE_MARKER = "into submodule path";
+    // a plain http archive is the manifest's fault, one that does not extract is the publisher's
+    private static final Pattern BLOCKED_ARTIFACT_PATTERN = Pattern.compile(
+        "^(?!.*failed extracting)(?!.*'http://).*required by binary target", Pattern.MULTILINE);
+
+    /**
+     * Whether a final round still asked for an https repository or archive. Everything the log
+     * names is mirrored or cached before the next round, so the discovery missed it (SwiftPM
+     * words its messages differently, say) and the project is not at fault.
+     */
+    static boolean discoveryFailed(String output) {
+        return (output.contains(HTTPS_REFUSED_MARKER) && !output.contains(SUBMODULE_CLONE_MARKER))
+            || BLOCKED_ARTIFACT_PATTERN.matcher(output).find();
+    }
+
+    // The rounds run with network denied against mirrors of every repository named so far, so
+    // unless the discovery itself failed, a round that failed on the project
+    // (XCODEBUILD_PROJECT_FAILURES) without naming anything new fails on the graph or the code
+    // in it. The message is what the client gets; the cause-carrying constructor would report
+    // the IOException the executor raised and drop both the output and the hint
+    static ExtenderException buildFailure(String output) {
+        String message = "Swift package build failed:\n" + output + offlineBuildHint(output);
+        return discoveryFailed(output) ? new ExtenderException(message) : new BuildFailedException(message);
     }
 
     /**
@@ -1307,7 +1325,7 @@ public class SwiftPackageManagerService {
         }
         // every repository the log named was mirrored and rewritten to its mirror before this
         // round, so a URL git still refuses is one no mirror could be built for
-        if (output.contains("transport 'https' not allowed")) {
+        if (output.contains(HTTPS_REFUSED_MARKER)) {
             return "\n\nA dependency could not be mirrored; Swift package builds resolve offline from git "
                 + "mirrors, so every package in the graph must be a plain https git repository.";
         }
@@ -1345,7 +1363,8 @@ public class SwiftPackageManagerService {
         String failure = assetCatalogXcodeFailure(xcodeVersion(developerDir),
             Files.readString(buildLog.toPath(), StandardCharsets.UTF_8));
         if (failure != null) {
-            throw new ExtenderException(failure);
+            // the job picks its Xcode, through the build.yml of the Defold version it builds with
+            throw new BuildFailedException(failure);
         }
     }
 

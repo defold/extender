@@ -31,6 +31,7 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.io.FileSystemResource;
 import org.yaml.snakeyaml.Yaml;
@@ -503,6 +504,37 @@ public class SwiftPackageManagerServiceTest {
     public void testUserDirSuffixIsSetForTheCommandOnly() {
         assertEquals(List.of("/usr/bin/env", "DIRHELPER_USER_DIR_SUFFIX=extender-spm-x", "xcodebuild", "build"),
             SwiftPackageManagerService.withUserDirSuffix(List.of("xcodebuild", "build"), "extender-spm-x"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "xcodebuild: error: Could not resolve package dependencies:\n  Cloning of repository https://github.com/a/b failed:\n"
+            + "    fatal: transport 'https' not allowed",
+        "  failed downloading 'https://example.com/A.zip' which is required by binary target 'A': downloadError",
+        "  could not fetch \"https://example.com/A.zip\" required by binary target A",
+        "  failed downloading 'http://example.com/A.zip' which is required by binary target 'A'\n"
+            + "  failed downloading 'https://example.com/B.zip' which is required by binary target 'B'"
+    })
+    public void testMissedDiscoveryIsAServerFailure(String output) {
+        ExtenderException failure = SwiftPackageManagerService.buildFailure(output);
+        assertFalse(failure instanceof BuildFailedException);
+        assertTrue(failure.getOutput().contains(output));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "/src/a.swift:1:1: error: cannot find 'x' in scope",
+        "Could not resolve package dependencies:\n  no versions of 'b' match the requirement 2.0.0..<3.0.0",
+        "fatal: transport 'ssh' not allowed",
+        "fatal: transport 'http' not allowed",
+        "fatal: transport 'https' not allowed\n"
+            + "fatal: clone of 'https://github.com/a/sub' into submodule path '/job/checkouts/b/sub' failed",
+        "  failed downloading 'http://example.com/A.zip' which is required by binary target 'A'",
+        "  failed extracting 'https://example.com/A.zip' which is required by binary target 'A': invalid archive",
+        "checksum of downloaded artifact of binary target 'A' (ab) does not match checksum specified by the manifest (cd)"
+    })
+    public void testGraphOrCodeFailureIsABuildFailure(String output) {
+        assertTrue(SwiftPackageManagerService.buildFailure(output) instanceof BuildFailedException);
     }
 
     @Test
