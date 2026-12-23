@@ -259,11 +259,9 @@ public class ExtenderController {
                     buildEnvDescription = ExtenderUtil.getSdksForPlatform(platform, mappings);
                 } catch(ExtenderException exc) {
                     if (instanceType.equals(InstanceType.FRONTEND_ONLY)) {
-                        LOGGER.warn(Markers.CLIENT_ERROR, "Unsupported engine version '{}'", sdkVersion);
                         throw new VersionNotSupportedException(sdkVersion);
                     }
                 } catch (NullPointerException exc) {
-                    LOGGER.warn(Markers.CLIENT_ERROR, "Unsupported build platform '{}'", platform);
                     throw new PlatformNotSupportedException(platform);
                 }
                 // Build engine locally or on remote builder
@@ -277,7 +275,6 @@ public class ExtenderController {
                     asyncBuilder.asyncBuildEngine(metricsWriter, platform, sdkVersion, jobDirectory, uploadDirectory, buildDirectory);
                 } else {
                     // no remote builder was found and current instance can't build
-                    LOGGER.warn(Markers.CLIENT_ERROR, "Unsupported build platform '{}'", platform);
                     throw new PlatformNotSupportedException(platform);
                 }
             }
@@ -399,9 +396,8 @@ public class ExtenderController {
 
     static void receiveUpload(MultipartHttpServletRequest request, File uploadDirectory) throws IOException, FileUploadException, ExtenderException {
         if (request.getContentLengthLong() > ExtenderController.maxPackageSize ) {
-            String msg = String.format("Build request is too large: %d bytes. Max allowed size is %d bytes.", request.getContentLengthLong(), ExtenderController.maxPackageSize);
-            LOGGER.warn(Markers.CLIENT_ERROR, msg);
-            throw new BuildFailedException(msg);
+            throw new BuildFailedException(String.format("Build request is too large: %d bytes. Max allowed size is %d bytes.",
+                request.getContentLengthLong(), ExtenderController.maxPackageSize));
         }
 
         if (DM_DEBUG_JOB_UPLOAD != null) {

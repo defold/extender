@@ -217,19 +217,15 @@ public class AsyncBuilder {
                 // clients reacting to it
                 progressReporter.terminal(true, "Build succeeded");
             }
-        } catch(EofException e) {
-            File errorFile = new File(resultDir, BuilderConstants.BUILD_ERROR_FILENAME);
-            writeExtenderLogsToFile(extender, errorFile);
-            writeExceptionToFile(e, errorFile);
-            failure = reportFailure(e, jobName, platform, sdkVersion);
-            progressReporter.terminal(false, "Build aborted: client closed connection");
         } catch(Exception e) {
             File errorFile = new File(resultDir, BuilderConstants.BUILD_ERROR_FILENAME);
             writeExtenderLogsToFile(extender, errorFile);
             writeExceptionOutputToFile(extender != null ? extender.getLog() : null, e, errorFile);
             writeExceptionToFile(e, errorFile);
             failure = reportFailure(e, jobName, platform, sdkVersion);
-            progressReporter.terminal(false, "Build failed: " + LogTruncator.truncate(e.getMessage(), MAX_TERMINAL_MESSAGE_LENGTH));
+            progressReporter.terminal(false, failure == BuildFailure.ABORTED
+                ? "Build aborted: client closed connection"
+                : "Build failed: " + LogTruncator.truncate(e.getMessage(), MAX_TERMINAL_MESSAGE_LENGTH));
         } finally {
             metricsWriter.measureCounterBuild(platform, sdkVersion, "async", failure);
 

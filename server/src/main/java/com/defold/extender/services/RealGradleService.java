@@ -144,7 +144,7 @@ public class RealGradleService implements GradleServiceInterface {
         createLocalPropertiesFile(localPropertiesFile, jobEnvContext);
 
         File failureReportScript = new File(workDir, FAILURE_REPORT_SCRIPT_FILENAME);
-        JobFiles.write(workDir, failureReportScript, failureReportScriptContents.getBytes(StandardCharsets.UTF_8));
+        JobFiles.writeString(workDir, failureReportScript, failureReportScriptContents, StandardCharsets.UTF_8);
         File failureReport = new File(buildDir, FAILURE_REPORT_FILENAME);
 
         // Resolve AGP-processed dependencies and reuse their cache paths directly.

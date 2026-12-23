@@ -56,7 +56,6 @@ import com.defold.extender.PlatformConfig;
 import com.defold.extender.TemplateExecutor;
 import com.defold.extender.metrics.MetricsWriter;
 import com.defold.extender.process.CommandFailedException;
-import com.defold.extender.process.CommandTimeoutException;
 import com.defold.extender.process.ProcessLaunchException;
 import com.defold.extender.process.ProcessExecutor;
 import com.defold.extender.process.ProcessSandbox;
@@ -871,11 +870,8 @@ public class SwiftPackageManagerService {
             || BLOCKED_ARTIFACT_PATTERN.matcher(output).find();
     }
 
-    // The rounds run with network denied against mirrors of every repository named so far, so
-    // unless the discovery itself failed, a round that failed on the project
-    // (XCODEBUILD_PROJECT_FAILURES) without naming anything new fails on the graph or the code
-    // in it. The message is what the client gets; the cause-carrying constructor would report
-    // the IOException the executor raised and drop both the output and the hint
+    // An offline round fails on the graph or its code unless the discovery missed something.
+    // No cause is passed: its message would replace this one, and with it the output and the hint
     static ExtenderException buildFailure(String output) {
         String message = "Swift package build failed:\n" + output + offlineBuildHint(output);
         return discoveryFailed(output) ? new ExtenderException(message) : new BuildFailedException(message);
@@ -892,16 +888,25 @@ public class SwiftPackageManagerService {
         Map<String, File> mirrors = new LinkedHashMap<>();
         for (PackageRepo repo : repos) {
             File mirror = new File(mirrorsDir, mirrorDirName(repo.key));
+            PrefetchResult result;
             synchronized (fetchLock(mirror)) {
-                updateMirror(mirror, repo, mirrorsDir, buildState, processEnv, forceRefresh);
+                result = updateMirror(mirror, repo, mirrorsDir, buildState, processEnv, forceRefresh);
+            }
+            if (result.failed()) {
+                String message = "Fetching Swift package " + repo.fetchUrl + " failed:\n" + result.output();
+                // a failed refresh is not what the client gets, so it is not worth a probe
+                if (!forceRefresh && repositoryIsMissing(repo.fetchUrl)) {
+                    throw new BuildFailedException(message);
+                }
+                throw new ExtenderException(message);
             }
             mirrors.put(repo.key, mirror);
         }
         return mirrors;
     }
 
-    private void updateMirror(File mirror, PackageRepo repo, File mirrorsDir, SpmServiceBuildState buildState,
-            Map<String, String> processEnv, boolean forceRefresh) throws IOException, ExtenderException {
+    private PrefetchResult updateMirror(File mirror, PackageRepo repo, File mirrorsDir, SpmServiceBuildState buildState,
+            Map<String, String> processEnv, boolean forceRefresh) throws IOException {
         // the marker is missing for a mirror written before it existed, which just fetches once
         File marker = new File(mirrorsDir, mirror.getName() + FETCH_MARKER_SUFFIX);
         PrefetchResult result;
@@ -919,16 +924,12 @@ public class SwiftPackageManagerService {
                 mirrorsDir, buildState, processEnv);
         } else {
             LOGGER.info("Mirror {} for {} is up to date", mirror.getName(), repo.fetchUrl);
-            return;
+            return new PrefetchResult(0, "");
         }
-        if (result.failed()) {
-            String message = "Fetching Swift package " + repo.fetchUrl + " failed:\n" + result.output();
-            if (repositoryIsMissing(repo.fetchUrl)) {
-                throw new BuildFailedException(message);
-            }
-            throw new ExtenderException(message);
+        if (!result.failed()) {
+            touchFetchMarker(marker);
         }
-        touchFetchMarker(marker);
+        return result;
     }
 
     /**
@@ -1238,22 +1239,14 @@ public class SwiftPackageManagerService {
         } catch (ProcessLaunchException e) {
             // nothing ran at all (launcher or xcodebuild missing): not a build failure
             throw e;
-        } catch (CommandTimeoutException e) {
-            // the log is a partial one: its "Fetching from ..." lines would look like newly
-            // discovered packages and start another round that runs into the timeout as well,
-            // past the time budget, which is only checked between rounds
-            writeBuildLog(buildState, processExecutor);
-            throw e;
-        } catch (CommandFailedException e) {
-            writeBuildLog(buildState, processExecutor);
-            // a destination xcodebuild cannot use (70), a missing Xcode (1), a crash or a kill
-            // are about this server rather than the graph or its code
-            if (!XCODEBUILD_PROJECT_FAILURES.contains(e.getExitCode())) {
-                throw e;
-            }
-            return processExecutor.getOutput();
         } catch (IOException e) {
             writeBuildLog(buildState, processExecutor);
+            // only a failure on the graph or its code may start another round. A destination
+            // xcodebuild cannot use (70), a missing Xcode (1), a crash or a kill are about this
+            // server, and the partial log of a timeout would look like newly discovered packages
+            if (e instanceof CommandFailedException failure && XCODEBUILD_PROJECT_FAILURES.contains(failure.getExitCode())) {
+                return processExecutor.getOutput();
+            }
             throw e;
         } finally {
             deleteLinks(userDirLinks);
