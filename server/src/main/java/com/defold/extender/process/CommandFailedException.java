@@ -23,9 +23,9 @@ public class CommandFailedException extends IOException {
     // The tool ran and rejected its input. 126/127 mean the tool could not be started, 128 + n
     // that signal n killed it. The codes above of no signal that ends a process are the tool's:
     // link.exe exits with the number of its error, of which wine leaves the low 8 bits
-    // (LNK1181 is 157).
+    // (LNK1181 is 157). clang exits with 254 when the linker it started was killed.
     public boolean isToolError() {
         return exitCode >= 1 && exitCode <= 125
-            || exitCode > 128 + LAST_COMMON_SIGNAL && exitCode < 255 && !OTHER_FATAL_SIGNALS.contains(exitCode - 128);
+            || exitCode > 128 + LAST_COMMON_SIGNAL && exitCode < 254 && !OTHER_FATAL_SIGNALS.contains(exitCode - 128);
     }
 }

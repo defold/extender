@@ -122,6 +122,8 @@ public class CSharpNuGetCacheTest {
         assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "NuGet is unreachable");
         Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\", \"libraryId\": \"Microsoft.DotNet.ILCompiler\"}]}");
         assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "a package of the .NET SDK");
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"Undefined\", \"level\": \"Error\"}]}");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "a failed package download");
         Files.writeString(assets, "{\"logs\": [");
         assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "truncated file");
     }

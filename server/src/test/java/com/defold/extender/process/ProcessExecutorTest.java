@@ -273,7 +273,7 @@ public class ProcessExecutorTest {
         for (int code : new int[] {1, 96, 125, 145, 157}) {
             assertTrue(new CommandFailedException(code, "").isToolError(), "exit " + code);
         }
-        for (int code : new int[] {-1, 126, 127, 128, 134, 137, 139, 143, 152, 153, 159, 255}) {
+        for (int code : new int[] {-1, 126, 127, 128, 134, 137, 139, 143, 152, 153, 159, 254, 255}) {
             assertFalse(new CommandFailedException(code, "").isToolError(), "exit " + code);
         }
     }
