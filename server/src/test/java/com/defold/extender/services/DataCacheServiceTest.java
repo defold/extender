@@ -1,5 +1,6 @@
 package com.defold.extender.services;
 
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.TestUtils;
 import com.defold.extender.cache.CacheEntry;
@@ -319,7 +320,7 @@ public class DataCacheServiceTest {
     private void assertRefusedWithoutWriting(DataCacheService dataCacheService, String key, String path) throws IOException {
         List<String> filesBefore = listFiles();
         assertAll(
-                () -> assertThrows(ExtenderException.class, () -> getCachedFile(dataCacheService, key, path)),
+                () -> assertThrows(BuildFailedException.class, () -> getCachedFile(dataCacheService, key, path)),
                 () -> assertEquals(filesBefore, listFiles()));
     }
 
@@ -373,7 +374,7 @@ public class DataCacheServiceTest {
         ByteArrayOutputStream answer = new ByteArrayOutputStream();
 
         assertAll(
-                () -> assertThrows(ExtenderException.class, () -> dataCacheService.queryCache(new ByteArrayInputStream(query), answer)),
+                () -> assertThrows(BuildFailedException.class, () -> dataCacheService.queryCache(new ByteArrayInputStream(query), answer)),
                 () -> assertEquals("", answer.toString()));
     }
 
@@ -390,5 +391,16 @@ public class DataCacheServiceTest {
         DataCacheServiceInfo cacheInfo = getCachedFile(dataCacheService, SHORT_KEY, "ext/src/file.cpp");
         assertEquals(1, cacheInfo.cachedFileCount.get());
         assertEquals(SHORT_KEY_CONTENT, Files.readString(tempDir.resolve("upload/ext/src/file.cpp")));
+    }
+
+    @Test
+    public void entriesThatConflictWithTheUploadAreTheClientsFailure(@TempDir File upload) throws Exception {
+        Files.createDirectories(upload.toPath().resolve("ext/src"));
+        Files.writeString(upload.toPath().resolve("a.cpp"), "x");
+        DataCacheService service = createLocalCacheService();
+        for (String path : List.of("ext", "a.cpp/b.cpp")) {
+            Files.write(upload.toPath().resolve(DataCacheService.FILE_CACHE_INFO_FILE), cacheInfoJson("ab".repeat(32), path));
+            assertThrows(BuildFailedException.class, () -> service.getCachedFiles(upload), path);
+        }
     }
 }

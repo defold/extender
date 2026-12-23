@@ -242,4 +242,9 @@ public class SandboxedPathTest {
         }
         return baos.toByteArray();
     }
+
+    @Test
+    public void resolveRejectsNul() {
+        assertThrows(BuildFailedException.class, () -> SandboxedPath.resolve(tempDir, "a\0b"));
+    }
 }

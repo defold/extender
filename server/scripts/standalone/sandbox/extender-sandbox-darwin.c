@@ -49,6 +49,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sysexits.h>
 #include <unistd.h>
 
 #define SANDBOX_EXEC "/usr/bin/sandbox-exec"
@@ -592,5 +593,7 @@ int main(int argc, char **argv) {
     if (signal_at_exit != 0) {
         return 128 + signal_at_exit;
     }
-    return exit_status(status);
+    int code = exit_status(status);
+    /* sandbox-exec's own code for a command it cannot execute, which reads as the command's */
+    return confine && code == EX_OSERR ? 127 : code;
 }

@@ -349,6 +349,7 @@ public class R8BuilderTest {
                 ExtenderException.class,
                 () -> builder.build(List.of(), Map.of(), aaptRules, null));
 
+        assertTrue(exception instanceof BuildFailedException);
         assertTrue(exception.getMessage().contains("forbidden filesystem directive"));
         assertFalse(commandExecuted[0]);
     }
@@ -416,7 +417,8 @@ public class R8BuilderTest {
         ExtenderException exception = assertThrows(
                 ExtenderException.class,
                 () -> builder.build(List.of(), Map.of(), aaptRules, null));
-        assertTrue(exception.getOutput().contains("does not provide r8Cmd and r8Version"));
+        assertTrue(exception.getOutput().contains("R8 is not configured on this server"));
+        assertFalse(exception instanceof BuildFailedException);
     }
 
     // Verifies that absent R8 command fields and malformed pinned versions are rejected with distinct errors.
@@ -1293,5 +1295,16 @@ public class R8BuilderTest {
                         new File(tempDir, "collected")));
 
         assertTrue(exception.getMessage().contains("forbidden filesystem directive"));
+    }
+
+    @Test
+    public void malformedExtensionClassIsTheClientsFailure(@TempDir File dir) throws Exception {
+        File jar = new File(dir, "lib.jar");
+        try (java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(Files.newOutputStream(jar.toPath()))) {
+            out.putNextEntry(new java.util.zip.ZipEntry("a/B.class"));
+            out.write("not a class".getBytes(StandardCharsets.UTF_8));
+        }
+        assertThrows(BuildFailedException.class, () ->
+            R8Builder.writeProtectedJarKeepRules(List.of(jar.getAbsolutePath()), new File(dir, "generated.keep")));
     }
 }

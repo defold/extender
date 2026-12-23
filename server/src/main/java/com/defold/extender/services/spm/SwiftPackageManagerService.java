@@ -5,6 +5,11 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -13,6 +18,8 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
+import java.util.Locale;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -28,6 +35,7 @@ import java.util.UUID;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import org.apache.commons.io.FileUtils;
 import org.slf4j.Logger;
@@ -40,14 +48,16 @@ import org.springframework.core.io.Resource;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import com.defold.extender.utils.VersionUtil;
 import com.defold.extender.process.JobFiles;
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderBuildState;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.ExtenderUtil;
 import com.defold.extender.PlatformConfig;
 import com.defold.extender.TemplateExecutor;
 import com.defold.extender.metrics.MetricsWriter;
-import com.defold.extender.process.CommandTimeoutException;
+import com.defold.extender.process.CommandFailedException;
 import com.defold.extender.process.ProcessLaunchException;
 import com.defold.extender.process.ProcessExecutor;
 import com.defold.extender.process.ProcessSandbox;
@@ -114,6 +124,25 @@ public class SwiftPackageManagerService {
     // SwiftPM verifies a cached archive against the manifest's checksum; a mismatch means the
     // publisher replaced the archive behind its URL (or the cache entry was tampered with)
     static final String CHECKSUM_MISMATCH_MARKER = "does not match checksum specified by the manifest";
+    // curl's --write-out line after a transfer: the last HTTP status, 000 when none arrived
+    static final String HTTP_STATUS_PREFIX = "extender-http-status:";
+    private static final String HTTP_STATUS_WRITE_OUT = "\n" + HTTP_STATUS_PREFIX + "%{http_code}\n";
+    // answers for a URL that serves nothing to an anonymous client: mistyped, removed or private.
+    // 403 is left out, forges answer rate limited clients with it as well
+    private static final Set<Integer> MISSING_RESOURCE_STATUSES = Set.of(401, 404, 410);
+    // xcodebuild's exits for the project (sysexits): 65 a build that failed, 74 a package graph
+    // that did not resolve
+    static final Set<Integer> XCODEBUILD_PROJECT_FAILURES = Set.of(65, 74);
+    // CURLE_FILESIZE_EXCEEDED: the archive is larger than --max-filesize
+    static final int CURL_FILE_TOO_LARGE = 63;
+    // CURLE_UNSUPPORTED_PROTOCOL: the archive URL redirects to something other than https
+    static final int CURL_UNSUPPORTED_PROTOCOL = 1;
+    private static final Duration PROBE_TIMEOUT = Duration.ofSeconds(30);
+    // a redirect from https to http is not followed
+    private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(PROBE_TIMEOUT)
+        .build();
 
     private final Object syncLock = new Object();
     // one git or curl process at a time per mirror or archive; concurrent jobs wanting the same
@@ -268,17 +297,19 @@ public class SwiftPackageManagerService {
             File clonedSourcesDir = spmBuildState.getClonedSourcePackagesDir();
 
             generateXcodeProject(spmBuildState, processEnv);
+            boolean xcodeTooOld = isOlderXcode(xcodeVersion(developerDir), xcodeVersion);
             try {
                 resolveAndBuild(spmBuildState, manifest, userLockFile, clonedSourcesDir, packageCacheDir,
-                    mirrorsDir, processEnv);
+                    mirrorsDir, processEnv, xcodeTooOld);
             } catch (ExtenderException e) {
-                if (isIOS) {
-                    rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir);
+                // a crash of xcodebuild says nothing about the asset catalogs in its log
+                if (isIOS && !(e.getCause() instanceof CommandFailedException)) {
+                    rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir, xcodeTooOld);
                 }
                 throw e;
             }
             if (isIOS) {
-                rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir);
+                rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir, xcodeTooOld);
             }
         } finally {
             cacheLock.readLock().unlock();
@@ -522,7 +553,7 @@ public class SwiftPackageManagerService {
         boolean added = repo == null;
         if (added) {
             if (repos.size() >= MAX_MIRRORED_PACKAGES) {
-                throw new ExtenderException(String.format(
+                throw new BuildFailedException(String.format(
                     "The Swift package graph pulls in more than %d repositories, which is not supported",
                     MAX_MIRRORED_PACKAGES));
             }
@@ -562,14 +593,26 @@ public class SwiftPackageManagerService {
     private static final Pattern BINARY_ARTIFACT_PATTERN = Pattern.compile(
         "failed downloading '(https://[^'\\s]+)' which is required by binary target '([^'\\s]+)'");
 
+    private static final Pattern INVALID_ARCHIVE_PATTERN = Pattern.compile(
+        "(?:invalid archive returned from|failed extracting) '(https://[^'\\s]+)' which is required by binary target '([^'\\s]+)'");
+
     /** The binary target archives an xcodebuild log could not download, in the order they appear. */
     static List<BinaryArtifact> harvestBinaryArtifacts(String output) {
+        return harvestArtifacts(output, BINARY_ARTIFACT_PATTERN);
+    }
+
+    /** The cached archives an xcodebuild log could not unpack. */
+    static List<BinaryArtifact> harvestInvalidArchives(String output) {
+        return harvestArtifacts(output, INVALID_ARCHIVE_PATTERN);
+    }
+
+    private static List<BinaryArtifact> harvestArtifacts(String output, Pattern pattern) {
         List<BinaryArtifact> artifacts = new ArrayList<>();
         if (output == null) {
             return artifacts;
         }
         Set<String> seen = new LinkedHashSet<>();
-        Matcher matcher = BINARY_ARTIFACT_PATTERN.matcher(output);
+        Matcher matcher = pattern.matcher(output);
         while (matcher.find()) {
             if (seen.add(matcher.group(1))) {
                 artifacts.add(new BinaryArtifact(matcher.group(1), matcher.group(2)));
@@ -601,37 +644,48 @@ public class SwiftPackageManagerService {
     /**
      * The archive URL a checked-out manifest declares for a binary target, or null. Manifests
      * are Swift code, but binary targets are spelled with literal name and url (the checksum
-     * forces a literal anyway), which is what is looked for.
+     * forces a literal anyway), which is what is looked for. An interpolated url is no literal.
+     * The failure names the checksum of the declaration SwiftPM used, which rules out the ones
+     * in comments and in manifests for other tools versions; null when several still remain.
      */
-    static String findArtifactUrlInCheckouts(File clonedSourcesDir, String targetName) throws IOException {
+    static String findArtifactUrlInCheckouts(File clonedSourcesDir, String targetName, String failure) throws IOException {
         File checkouts = new File(clonedSourcesDir, "checkouts");
         File[] packages = checkouts.listFiles(File::isDirectory);
         if (packages == null) {
             return null;
         }
         Pattern declaration = Pattern.compile(
-            "\\.binaryTarget\\(\\s*name:\\s*\"" + Pattern.quote(targetName) + "\"\\s*,\\s*url:\\s*\"([^\"]+)\"");
+            "\\.binaryTarget\\(\\s*name:\\s*\"" + Pattern.quote(targetName) + "\"\\s*,\\s*url:\\s*\"([^\"\\\\]+)\"(?:\\s*,\\s*checksum:\\s*\"([^\"]+)\")?");
+        Set<String> urls = new HashSet<>();
         for (File pkg : packages) {
-            File manifest = new File(pkg, "Package.swift");
-            if (!manifest.isFile()) {
+            // SwiftPM may have used a version-specific manifest
+            File[] manifests = pkg.listFiles((dir, name) -> name.equals("Package.swift") || name.matches("Package@swift-.*\\.swift"));
+            if (manifests == null) {
                 continue;
             }
-            // a checked-out package is untrusted code that just ran with RWX on this tree (the
-            // manifest itself, or a plugin it declares); it may have replaced its own manifest
-            // with a link to an arbitrary host path, so this server-side read must not follow it
-            Path real;
-            try {
-                real = JobFiles.requireWithin(checkouts, manifest).toPath();
-            } catch (IOException e) {
-                LOGGER.warn("Refusing to read {}: {}", manifest, e.getMessage());
-                continue;
-            }
-            Matcher matcher = declaration.matcher(Files.readString(real));
-            if (matcher.find()) {
-                return matcher.group(1);
+            for (File manifest : manifests) {
+                // a checked-out package is untrusted code that just ran with RWX on this tree (the
+                // manifest itself, or a plugin it declares); it may have replaced its own manifest
+                // with a link to an arbitrary host path, so this server-side read must not follow it
+                Path real;
+                try {
+                    real = JobFiles.requireWithin(checkouts, manifest).toPath();
+                } catch (IOException e) {
+                    LOGGER.warn("Refusing to read {}: {}", manifest, e.getMessage());
+                    continue;
+                }
+                if (!Files.isRegularFile(real)) {
+                    continue;
+                }
+                Matcher matcher = declaration.matcher(Files.readString(real));
+                while (matcher.find()) {
+                    if (matcher.group(2) == null || failure.contains(CHECKSUM_MISMATCH_MARKER + " (" + matcher.group(2) + ")")) {
+                        urls.add(matcher.group(1));
+                    }
+                }
             }
         }
-        return null;
+        return urls.size() == 1 ? urls.iterator().next() : null;
     }
 
     /**
@@ -645,7 +699,7 @@ public class SwiftPackageManagerService {
             return false;
         }
         if (artifacts.size() >= MAX_BINARY_ARTIFACTS) {
-            throw new ExtenderException(String.format(
+            throw new BuildFailedException(String.format(
                 "The Swift package graph declares more than %d binary targets, which is not supported",
                 MAX_BINARY_ARTIFACTS));
         }
@@ -716,29 +770,40 @@ public class SwiftPackageManagerService {
             if (newRepos + newArtifacts > 0) {
                 return Next.DISCOVERED;
             }
-            if (!artifactsRetried && failure.contains(CHECKSUM_MISMATCH_MARKER)) {
+            // only SwiftPM's own report may evict from the shared cache, not a compiler's message
+            boolean resolutionFailed = failure.contains(RESOLUTION_FAILED_MARKER);
+            List<BinaryArtifact> invalidArchives = harvestInvalidArchives(failure);
+            if (!artifactsRetried && resolutionFailed && (!invalidArchives.isEmpty() || failure.contains(CHECKSUM_MISMATCH_MARKER))) {
                 // the archive behind a URL changed since it was cached (or a build tampered
                 // with the cache): fetch the rejected archives again, once. A cached archive
-                // was never named to this job, so its URL comes from the declaring manifest
+                // was never named to this job, so its URL comes from the declaring manifest.
+                // One that is no archive at all may be an error page the host once served
                 artifactsRetried = true;
+                for (BinaryArtifact artifact : invalidArchives) {
+                    addArtifact(artifacts, artifact);
+                    evictArtifacts.add(artifact.url);
+                }
                 for (String targetName : harvestMismatchedTargets(failure)) {
-                    String url = artifactUrls.urlFor(targetName);
+                    String url = knownArtifactUrl(targetName);
+                    if (url == null) {
+                        url = artifactUrls.urlFor(targetName);
+                    }
                     if (url == null) {
                         // the cache is shared with every concurrent build of this Xcode
                         // version, so nothing wider than the one archive may be evicted
                         throw new ExtenderException(String.format("The cached archive of Swift binary target %s does not "
-                            + "match the checksum its manifest declares, and the manifest does not spell the archive URL "
+                            + "match the checksum its manifest declares, and the manifests do not spell one archive URL "
                             + "as a literal next to the target name, so it cannot be fetched again:\n%s", targetName, failure));
                     }
                     addArtifact(artifacts, new BinaryArtifact(url, targetName));
                     evictArtifacts.add(url);
                 }
-                LOGGER.info("A cached Swift package archive does not match its manifest checksum, fetching again");
+                LOGGER.info("A cached Swift package archive is invalid or does not match its manifest checksum, fetching again");
                 return Next.REFETCH_ARTIFACTS;
             }
             // only a resolution failure can be about a mirror; a compile error must not cost
             // the job a second full build
-            if (!refreshRetried && failure.contains(RESOLUTION_FAILED_MARKER)) {
+            if (!refreshRetried && resolutionFailed) {
                 // nothing new to mirror, so the graph may want a tag or branch published after
                 // the mirrors were last fetched: refresh every one of them and try once more
                 LOGGER.info("Refreshing every Swift package mirror and retrying");
@@ -746,6 +811,13 @@ public class SwiftPackageManagerService {
                 return Next.REFRESH_MIRRORS;
             }
             return Next.FAIL;
+        }
+
+        private String knownArtifactUrl(String targetName) {
+            return artifacts.values().stream()
+                .filter(artifact -> artifact.targetName.equals(targetName))
+                .map(artifact -> artifact.url)
+                .findFirst().orElse(null);
         }
 
         /** Checked between rounds: a round already running is bounded by the command timeout. */
@@ -773,7 +845,7 @@ public class SwiftPackageManagerService {
      */
     private void resolveAndBuild(SpmServiceBuildState buildState, SpmManifestParser.ParseResult manifest,
             File userLockFile, File clonedSourcesDir, File packageCacheDir, File mirrorsDir,
-            Map<String, String> processEnv) throws IOException, ExtenderException {
+            Map<String, String> processEnv, boolean xcodeTooOld) throws IOException, ExtenderException {
         ResolveRounds rounds = new ResolveRounds(spmConfiguration.getResolveTimeBudget());
         for (PackageRef declared : manifest.packages.values()) {
             addRepo(rounds.repos, declared.url);
@@ -801,10 +873,11 @@ public class SwiftPackageManagerService {
                 if (!forceRefresh) {
                     throw e;
                 }
-                // the refresh was a guess; a mirror that cannot be updated must not replace
-                // the failure that actually stopped the build
+                // the client gets the failure that actually stopped the build. Whether an up to
+                // date mirror would have fixed it is unknown when the forge cannot be reached
                 LOGGER.info("Refreshing the Swift package mirrors failed: {}", e.getMessage());
-                throw buildFailure(lastFailure);
+                ExtenderException failure = buildFailure(lastFailure, xcodeTooOld);
+                throw e instanceof BuildFailedException ? failure : new ExtenderException(failure.getOutput());
             }
             prefetchArtifacts(rounds.artifacts.values(), artifactsDir, buildState, processEnv, rounds.evictArtifacts);
             rounds.evictArtifacts.clear();
@@ -818,20 +891,53 @@ public class SwiftPackageManagerService {
             }
             lastFailure = failure;
             ResolveRounds.Next next = rounds.afterFailure(failure,
-                targetName -> findArtifactUrlInCheckouts(clonedSourcesDir, targetName));
+                targetName -> findArtifactUrlInCheckouts(clonedSourcesDir, targetName, failure));
             LOGGER.info("Swift package round {} named {} new repositories and {} new binary artifacts ({} s elapsed): {}",
                 round, rounds.newRepos, rounds.newArtifacts, (System.currentTimeMillis() - start) / 1000, next);
             if (next == ResolveRounds.Next.FAIL) {
-                throw buildFailure(failure);
+                throw buildFailure(failure, xcodeTooOld);
             }
             forceRefresh = next == ResolveRounds.Next.REFRESH_MIRRORS;
         }
     }
 
-    // the message is what the client gets; the cause-carrying constructor would report the
-    // IOException the executor raised and drop both the output and the hint
-    private static ExtenderException buildFailure(String output) {
-        return new ExtenderException("Swift package build failed:\n" + output + offlineBuildHint(output));
+    private static final String HTTPS_REFUSED_MARKER = "transport 'https' not allowed";
+    // git's own message; submodules are not mirrored, so a package that has them cannot be built here
+    private static final String SUBMODULE_CLONE_MARKER = "into submodule path";
+    // a plain http archive is the manifest's fault, one that is not a valid archive the publisher's
+    private static final Pattern BLOCKED_ARTIFACT_PATTERN = Pattern.compile(
+        "^(?!.*(?:failed extracting|invalid archive returned))(?!.*'http://).*required by binary target", Pattern.MULTILINE);
+
+    /**
+     * Whether a final round still asked for an https repository or archive. Everything the log
+     * names is mirrored or cached before the next round, so the discovery missed it (SwiftPM
+     * words its messages differently, say) and the project is not at fault.
+     */
+    static boolean discoveryFailed(String output) {
+        return (output.contains(HTTPS_REFUSED_MARKER) && !output.contains(SUBMODULE_CLONE_MARKER))
+            || BLOCKED_ARTIFACT_PATTERN.matcher(output).find();
+    }
+
+    /**
+     * Whether the build got an older Xcode than the job asked for, because this server lacks that
+     * one. What fails then may well build with the right Xcode, so it is not the project's fault.
+     */
+    static boolean isOlderXcode(String used, String requested) {
+        if (used == null || requested == null) {
+            return false;
+        }
+        try {
+            return VersionUtil.compareVersions(used, requested) < 0;
+        } catch (ExtenderException e) {
+            return false;
+        }
+    }
+
+    // An offline round fails on the graph or its code unless the discovery missed something.
+    // No cause is passed: its message would replace this one, and with it the output and the hint
+    static ExtenderException buildFailure(String output, boolean xcodeTooOld) {
+        String message = "Swift package build failed:\n" + output + offlineBuildHint(output);
+        return xcodeTooOld || discoveryFailed(output) ? new ExtenderException(message) : new BuildFailedException(message);
     }
 
     /**
@@ -845,39 +951,135 @@ public class SwiftPackageManagerService {
         Map<String, File> mirrors = new LinkedHashMap<>();
         for (PackageRepo repo : repos) {
             File mirror = new File(mirrorsDir, mirrorDirName(repo.key));
+            PrefetchResult result;
             synchronized (fetchLock(mirror)) {
-                updateMirror(mirror, repo, mirrorsDir, buildState, processEnv, forceRefresh);
+                result = updateMirror(mirror, repo, mirrorsDir, buildState, processEnv, forceRefresh);
+            }
+            if (result.failed()) {
+                String message = "Fetching Swift package " + repo.fetchUrl + " failed:\n" + result.output();
+                if (repositoryIsMissing(repo.fetchUrl)) {
+                    throw new BuildFailedException(message);
+                }
+                throw new ExtenderException(message);
             }
             mirrors.put(repo.key, mirror);
         }
         return mirrors;
     }
 
-    private void updateMirror(File mirror, PackageRepo repo, File mirrorsDir, SpmServiceBuildState buildState,
-            Map<String, String> processEnv, boolean forceRefresh) throws IOException, ExtenderException {
+    private PrefetchResult updateMirror(File mirror, PackageRepo repo, File mirrorsDir, SpmServiceBuildState buildState,
+            Map<String, String> processEnv, boolean forceRefresh) throws IOException {
         // the marker is missing for a mirror written before it existed, which just fetches once
         File marker = new File(mirrorsDir, mirror.getName() + FETCH_MARKER_SUFFIX);
-        String failure;
+        PrefetchResult result;
         if (!mirror.isDirectory()) {
             LOGGER.info("Mirroring {} into {}", repo.fetchUrl, mirror.getName());
-            failure = runGit(List.of("git", "clone", "--mirror", "--quiet", repo.fetchUrl, mirror.getAbsolutePath()),
+            result = runGit(List.of("git", "clone", "--mirror", "--quiet", repo.fetchUrl, mirror.getAbsolutePath()),
                 mirrorsDir, buildState, processEnv);
-            if (failure != null) {
+            if (result.failed()) {
                 // a half-written clone would be mistaken for a mirror next time
                 FileUtils.deleteQuietly(mirror);
             }
         } else if (forceRefresh || System.currentTimeMillis() - marker.lastModified() > mirrorRefreshIntervalMillis) {
             LOGGER.info("Updating mirror {} for {}", mirror.getName(), repo.fetchUrl);
-            failure = runGit(List.of("git", "-C", mirror.getAbsolutePath(), "fetch", "--quiet", "--prune", "origin"),
+            result = runGit(List.of("git", "-C", mirror.getAbsolutePath(), "fetch", "--quiet", "--prune", "origin"),
                 mirrorsDir, buildState, processEnv);
         } else {
             LOGGER.info("Mirror {} for {} is up to date", mirror.getName(), repo.fetchUrl);
-            return;
+            return new PrefetchResult(0, "");
         }
-        if (failure != null) {
-            throw new ExtenderException("Fetching Swift package " + repo.fetchUrl + " failed:\n" + failure);
+        if (!result.failed()) {
+            touchFetchMarker(marker);
         }
-        touchFetchMarker(marker);
+        return result;
+    }
+
+    /**
+     * Asks the forge whether a repository git could not fetch exists at all: git exits with 128
+     * both when the repository is missing and when the forge cannot be reached, the status of its
+     * smart HTTP endpoint tells the two apart. This is the first request git sent, so the probe
+     * reaches nothing git could not.
+     */
+    static boolean repositoryIsMissing(String repositoryUrl) {
+        URI uri;
+        try {
+            uri = URI.create(infoRefsUrl(repositoryUrl));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (!"https".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        HttpRequest request = HttpRequest.newBuilder(uri)
+            .timeout(PROBE_TIMEOUT)
+            // protocol v2 answers with its capabilities only instead of every ref of the repository
+            .header("Git-Protocol", "version=2")
+            .GET()
+            .build();
+        try {
+            HttpResponse<InputStream> response = PROBE_CLIENT.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            // the status is all the probe needs, closing the body leaves the rest unread
+            response.body().close();
+            LOGGER.info("{} answers HTTP {}", repositoryUrl, response.statusCode());
+            return MISSING_RESOURCE_STATUSES.contains(response.statusCode()) || redirectsToHttp(response);
+        } catch (IOException e) {
+            LOGGER.info("Probing {} failed: {}", repositoryUrl, e.toString());
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    // the probe follows every other redirect; git and curl refuse this one as well
+    private static boolean redirectsToHttp(HttpResponse<?> response) {
+        return response.statusCode() / 100 == 3
+            && response.headers().firstValue("Location").orElse("").toLowerCase(Locale.ROOT).startsWith("http:");
+    }
+
+    static String infoRefsUrl(String repositoryUrl) {
+        String base = repositoryUrl.endsWith("/") ? repositoryUrl.substring(0, repositoryUrl.length() - 1) : repositoryUrl;
+        return base + "/info/refs?service=git-upload-pack";
+    }
+
+    /** The status curl's --write-out reported, -1 when there is none. */
+    static int httpStatus(String output) {
+        int at = output == null ? -1 : output.lastIndexOf(HTTP_STATUS_PREFIX);
+        if (at < 0) {
+            return -1;
+        }
+        // %{http_code} is always three digits
+        int start = at + HTTP_STATUS_PREFIX.length();
+        if (output.length() < start + 3) {
+            return -1;
+        }
+        int status = 0;
+        for (int i = start; i < start + 3; i++) {
+            char c = output.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            status = status * 10 + (c - '0');
+        }
+        return status;
+    }
+
+    static String withoutHttpStatus(String output) {
+        return output.lines()
+            .filter(line -> !line.startsWith(HTTP_STATUS_PREFIX))
+            .collect(Collectors.joining("\n"))
+            .strip();
+    }
+
+    /**
+     * Whether a failed archive download is the manifest's doing: its URL serves nothing or
+     * leaves https, or the archive is too large. Decided on the HTTP status where there is one:
+     * curl does not keep its exit code at 22 for an HTTP error (an HTTP/2 404 exits with 56).
+     */
+    static boolean archiveIsUnavailable(PrefetchResult download) {
+        return download.exitCode() == CURL_FILE_TOO_LARGE
+            || download.exitCode() == CURL_UNSUPPORTED_PROTOCOL
+            || MISSING_RESOURCE_STATUSES.contains(httpStatus(download.output()));
     }
 
     private static void touchFetchMarker(File marker) {
@@ -928,19 +1130,24 @@ public class SwiftPackageManagerService {
             "--max-time", Long.toString(Math.max(1, artifactDownloadTimeoutMillis / 1000)),
             // only honoured when the server declares a length; the size is checked again below
             "--max-filesize", Long.toString(maxArtifactSizeBytes),
+            "--write-out", HTTP_STATUS_WRITE_OUT,
             "--output", part.getAbsolutePath(), artifact.url);
         try {
-            String failure = runPrefetchCommand(args, artifactPrefetchPolicy(artifactsDir), Map.of(), buildState, processEnv);
-            if (failure != null) {
-                throw new ExtenderException("Fetching the archive of Swift binary target " + artifact.targetName
-                    + " from " + artifact.url + " failed:\n" + failure);
+            PrefetchResult download = runPrefetchCommand(args, artifactPrefetchPolicy(artifactsDir), Map.of(), buildState, processEnv);
+            if (download.failed()) {
+                String message = "Fetching the archive of Swift binary target " + artifact.targetName
+                    + " from " + artifact.url + " failed:\n" + withoutHttpStatus(download.output());
+                if (archiveIsUnavailable(download)) {
+                    throw new BuildFailedException(message);
+                }
+                throw new ExtenderException(message);
             }
             if (!part.isFile()) {
                 throw new ExtenderException("Fetching the archive of Swift binary target " + artifact.targetName
                     + " from " + artifact.url + " produced no file");
             }
             if (part.length() > maxArtifactSizeBytes) {
-                throw new ExtenderException(String.format("The archive of Swift binary target %s (%s) is larger than %d bytes",
+                throw new BuildFailedException(String.format("The archive of Swift binary target %s (%s) is larger than %d bytes",
                     artifact.targetName, artifact.url, maxArtifactSizeBytes));
             }
             Files.move(part.toPath(), archive.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -960,18 +1167,22 @@ public class SwiftPackageManagerService {
                 .withMachServices(List.of("com.apple.SystemConfiguration.configd"));
     }
 
-    /**
-     * Runs git under the pre-fetch policy. Returns null on exit 0, otherwise the command's
-     * output (the executor raises on a non-zero exit); a launch failure still propagates.
-     */
-    private String runGit(List<String> args, File mirrorsDir, SpmServiceBuildState buildState,
+    /** How a pre-fetch command ended: its exit code (-1 when it did not exit on its own) and its output. */
+    record PrefetchResult(int exitCode, String output) {
+        boolean failed() {
+            return exitCode != 0;
+        }
+    }
+
+    /** Runs git under the pre-fetch policy; a launch failure propagates. */
+    private PrefetchResult runGit(List<String> args, File mirrorsDir, SpmServiceBuildState buildState,
             Map<String, String> processEnv) throws IOException {
         // https only: a redirect to ssh://, git:// or a local path is refused by git itself
         return runPrefetchCommand(args, gitPrefetchPolicy(mirrorsDir), Map.of("GIT_ALLOW_PROTOCOL", "https"),
             buildState, processEnv);
     }
 
-    private String runPrefetchCommand(List<String> args, SandboxPolicy policy, Map<String, String> extraEnv,
+    private PrefetchResult runPrefetchCommand(List<String> args, SandboxPolicy policy, Map<String, String> extraEnv,
             SpmServiceBuildState buildState, Map<String, String> processEnv) throws IOException {
         ProcessExecutor processExecutor = new ProcessExecutor();
         processExecutor.setCwd(buildState.getWrapperDir());
@@ -980,14 +1191,14 @@ public class SwiftPackageManagerService {
         processExecutor.setPolicy(policy);
         try {
             processExecutor.execute(args);
-            return null;
+            return new PrefetchResult(0, processExecutor.getOutput());
         } catch (ProcessLaunchException e) {
             // nothing ran at all (launcher or tool missing): not a failure of the command
             throw e;
         } catch (IOException e) {
             String output = processExecutor.getOutput();
             LOGGER.info("{} failed:\n{}", String.join(" ", args), output.strip());
-            return output;
+            return new PrefetchResult(e instanceof CommandFailedException failure ? failure.getExitCode() : -1, output);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while running " + String.join(" ", args), e);
@@ -1048,7 +1259,8 @@ public class SwiftPackageManagerService {
 
     /**
      * Resolves and builds the graph offline. Returns null when the build succeeded, otherwise
-     * the xcodebuild output, which names the repositories the resolution could not reach.
+     * the output of the xcodebuild that failed, which names the repositories the resolution could
+     * not reach.
      */
     private String buildWrapperProject(SpmServiceBuildState buildState, File clonedSourcesDir, File packageCacheDir,
             File mirrorsDir, File gitConfig, Map<String, String> processEnv) throws IOException, ExtenderException {
@@ -1096,15 +1308,20 @@ public class SwiftPackageManagerService {
         } catch (ProcessLaunchException e) {
             // nothing ran at all (launcher or xcodebuild missing): not a build failure
             throw e;
-        } catch (CommandTimeoutException e) {
-            // the log is a partial one: its "Fetching from ..." lines would look like newly
-            // discovered packages and start another round that runs into the timeout as well,
-            // past the time budget, which is only checked between rounds
-            writeBuildLog(buildState, processExecutor);
-            throw e;
         } catch (IOException e) {
             writeBuildLog(buildState, processExecutor);
-            return processExecutor.getOutput();
+            // only a failure on the graph or its code may start another round. A destination
+            // xcodebuild cannot use (70), a missing Xcode (1), a crash or a kill are about this
+            // server, and the partial log of a timeout would look like newly discovered packages
+            if (e instanceof CommandFailedException failure) {
+                if (XCODEBUILD_PROJECT_FAILURES.contains(failure.getExitCode())) {
+                    return processExecutor.getOutput();
+                }
+                // the message of the exception holds only the end of the output
+                throw new ExtenderException(failure, String.format("xcodebuild failed with exit code %d:\n%s",
+                    failure.getExitCode(), processExecutor.getOutput()));
+            }
+            throw e;
         } finally {
             deleteLinks(userDirLinks);
         }
@@ -1175,7 +1392,7 @@ public class SwiftPackageManagerService {
         }
         // every repository the log named was mirrored and rewritten to its mirror before this
         // round, so a URL git still refuses is one no mirror could be built for
-        if (output.contains("transport 'https' not allowed")) {
+        if (output.contains(HTTPS_REFUSED_MARKER)) {
             return "\n\nA dependency could not be mirrored; Swift package builds resolve offline from git "
                 + "mirrors, so every package in the graph must be a plain https git repository.";
         }
@@ -1184,6 +1401,10 @@ public class SwiftPackageManagerService {
         if (output.contains("required by binary target")) {
             return "\n\nA binary target archive was fetched into the package cache but SwiftPM could not use it; "
                 + "resolution runs without network access here.";
+        }
+        if (output.contains("failed retrieving '")) {
+            return "\n\nA binary target points to an artifact bundle index, which is not supported; its URL must be "
+                + "the one of the archive itself.";
         }
         if (output.contains(CHECKSUM_MISMATCH_MARKER)) {
             return "\n\nThe archive behind a binary target URL does not match the checksum its manifest declares, "
@@ -1204,7 +1425,7 @@ public class SwiftPackageManagerService {
      * from the package graph could boot a simulator and run commands outside the sandbox. Xcode
      * 27 ships the runtime actool needs inside the platform and keeps it in the sandbox.
      */
-    private void rejectAssetCatalogsBeforeXcode27(SpmServiceBuildState buildState, String developerDir)
+    private void rejectAssetCatalogsBeforeXcode27(SpmServiceBuildState buildState, String developerDir, boolean xcodeTooOld)
             throws IOException, ExtenderException {
         File buildLog = buildState.getBuildLogFile();
         if (buildLog == null || !buildLog.isFile()) {
@@ -1213,7 +1434,8 @@ public class SwiftPackageManagerService {
         String failure = assetCatalogXcodeFailure(xcodeVersion(developerDir),
             Files.readString(buildLog.toPath(), StandardCharsets.UTF_8));
         if (failure != null) {
-            throw new ExtenderException(failure);
+            // the job picks its Xcode, through the build.yml of the Defold version it builds with
+            throw xcodeTooOld ? new ExtenderException(failure) : new BuildFailedException(failure);
         }
     }
 

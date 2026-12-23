@@ -7,10 +7,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UTFDataFormatException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -27,6 +29,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 import com.defold.extender.process.JobFiles;
 
@@ -320,10 +323,10 @@ final class R8Builder {
                     continue;
                 }
                 if (!candidateNames.add(entryName)) {
-                    throw new ExtenderException("Duplicate embedded R8 rule entry " + entryName + " in " + jar);
+                    throw new BuildFailedException("Duplicate embedded R8 rule entry " + entryName + " in " + jar);
                 }
                 if (++candidateCount > r8Configuration.getMaxRuleFiles()) {
-                    throw new ExtenderException(String.format(
+                    throw new BuildFailedException(String.format(
                             "Too many embedded R8 rule files in %s (maximum %d)",
                             jar,
                             r8Configuration.getMaxRuleFiles()));
@@ -349,7 +352,7 @@ final class R8Builder {
 
     static void validateConfiguration(String r8Cmd, String r8Version) throws ExtenderException {
         if (r8Cmd == null || r8Cmd.isBlank() || r8Version == null || r8Version.isBlank()) {
-            throw new ExtenderException("R8 shrinking was requested, but this Defold SDK does not provide r8Cmd and r8Version");
+            throw new BuildFailedException("R8 shrinking was requested, but this Defold SDK does not provide r8Cmd and r8Version");
         }
         try {
             compareVersions(r8Version, r8Version);
@@ -365,7 +368,7 @@ final class R8Builder {
             }
             Object value = context.get("env." + name);
             if (!(value instanceof String) || ((String) value).isBlank()) {
-                validateConfiguration(null, null);
+                throw new ExtenderException("R8 is not configured on this server: " + name + " is empty");
             }
         }
     }
@@ -568,6 +571,12 @@ final class R8Builder {
         private long totalBytes;
     }
 
+    private static final class MalformedClassException extends IOException {
+        MalformedClassException(String message) {
+            super(message);
+        }
+    }
+
     private static final class BoundedClassFileInputStream extends FilterInputStream {
         private final ClassFileReadBudget budget;
         private final int maxClassfileHeaderBytes;
@@ -590,13 +599,13 @@ final class R8Builder {
             }
             int classRemaining = maxClassfileHeaderBytes - classBytes;
             if (classRemaining <= 0) {
-                throw new IOException(String.format(
+                throw new MalformedClassException(String.format(
                         "Class file header exceeds the %d-byte read limit",
                         maxClassfileHeaderBytes));
             }
             long totalRemaining = maxTotalClassfileHeaderBytes - budget.totalBytes;
             if (totalRemaining <= 0) {
-                throw new IOException(String.format(
+                throw new MalformedClassException(String.format(
                         "Class file headers exceed the %d-byte aggregate read limit",
                         maxTotalClassfileHeaderBytes));
             }
@@ -642,14 +651,14 @@ final class R8Builder {
                 budget,
                 r8Configuration))) {
             if (input.readInt() != 0xCAFEBABE) {
-                throw new IOException("Invalid class file magic");
+                throw new MalformedClassException("Invalid class file magic");
             }
             input.readUnsignedShort(); // minor_version
             input.readUnsignedShort(); // major_version
 
             int constantPoolCount = input.readUnsignedShort();
             if (constantPoolCount <= 1) {
-                throw new IOException("Invalid class file constant pool count");
+                throw new MalformedClassException("Invalid class file constant pool count");
             }
             byte[] tags = new byte[constantPoolCount];
             String[] utf8Values = new String[constantPoolCount];
@@ -669,7 +678,7 @@ final class R8Builder {
                     case 6:
                         input.readLong();
                         if (++index >= constantPoolCount) {
-                            throw new IOException("Long or double overruns the class file constant pool");
+                            throw new MalformedClassException("Long or double overruns the class file constant pool");
                         }
                         break;
                     case 7:
@@ -694,7 +703,7 @@ final class R8Builder {
                         input.readUnsignedShort();
                         break;
                     default:
-                        throw new IOException("Unknown class file constant pool tag " + tag);
+                        throw new MalformedClassException("Unknown class file constant pool tag " + tag);
                 }
             }
 
@@ -702,11 +711,11 @@ final class R8Builder {
             int thisClass = input.readUnsignedShort();
             input.readUnsignedShort(); // super_class
             if (thisClass <= 0 || thisClass >= constantPoolCount || tags[thisClass] != 7) {
-                throw new IOException("Invalid this_class constant pool index");
+                throw new MalformedClassException("Invalid this_class constant pool index");
             }
             int nameIndex = classNameIndexes[thisClass];
             if (nameIndex <= 0 || nameIndex >= constantPoolCount || tags[nameIndex] != 1) {
-                throw new IOException("Invalid class name constant pool index");
+                throw new MalformedClassException("Invalid class name constant pool index");
             }
             return utf8Values[nameIndex];
         }
@@ -796,7 +805,7 @@ final class R8Builder {
                         continue;
                     }
                     if (++classEntryCount > r8Configuration.getMaxGeneratedExtensionClasses()) {
-                        throw new ExtenderException(String.format(
+                        throw new BuildFailedException(String.format(
                                 "Too many classes need generated R8 keep rules (maximum %d)",
                                 r8Configuration.getMaxGeneratedExtensionClasses()));
                     }
@@ -808,6 +817,12 @@ final class R8Builder {
                                 entry,
                                 classFileReadBudget,
                                 r8Configuration);
+                    } catch (MalformedClassException | EOFException | UTFDataFormatException | ZipException e) {
+                        throw new BuildFailedException(e, String.format(
+                                "Failed to read class file %s from %s: %s",
+                                entryName,
+                                jar,
+                                e.getMessage()));
                     } catch (IOException e) {
                         throw new ExtenderException(e, String.format(
                                 "Failed to read class file %s from %s: %s",
@@ -823,7 +838,7 @@ final class R8Builder {
                     try {
                         className = toR8ClassPattern(internalName);
                     } catch (IOException e) {
-                        throw new ExtenderException(e, String.format(
+                        throw new BuildFailedException(e, String.format(
                                 "Invalid class name in %s from %s: %s",
                                 entryName,
                                 jar,
@@ -833,7 +848,7 @@ final class R8Builder {
                         String rule = String.format("-keep class %s { *; }\n", className);
                         generatedBytes += rule.getBytes(StandardCharsets.UTF_8).length;
                         if (generatedBytes > r8Configuration.getMaxRuleFileBytes()) {
-                            throw new ExtenderException(String.format(
+                            throw new BuildFailedException(String.format(
                                     "Generated R8 keep rules are too large (maximum %d bytes)",
                                     r8Configuration.getMaxRuleFileBytes()));
                         }
@@ -991,6 +1006,9 @@ final class R8Builder {
         } catch (RuntimeException e) {
             throw new ExtenderException(e, "R8 shrinking was requested, but its configuration could not be resolved");
         }
+        if (r8Version.isBlank()) {
+            throw new ExtenderException("R8 is not configured on this server: r8Version is empty");
+        }
         validateConfiguration(platformConfig.r8Cmd, r8Version);
         boolean shrinkResources = Boolean.TRUE.equals(platformConfig.r8ResourceShrinking);
         if (shrinkResources) {
@@ -1062,6 +1080,8 @@ final class R8Builder {
             File generatedRules = new File(buildDir, "generated-extension-rules.keep");
             try {
                 writeProtectedJarKeepRules(protectedJars, generatedRules, r8Configuration);
+            } catch (ZipException e) {
+                throw new BuildFailedException(e, "Invalid extension jar: " + e.getMessage());
             } catch (IOException e) {
                 throw new ExtenderException(e, "Failed to generate R8 rules for unconfigured extension jars");
             }

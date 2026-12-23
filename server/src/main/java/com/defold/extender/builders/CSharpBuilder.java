@@ -10,17 +10,26 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.Set;
+import java.util.regex.Pattern;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import com.defold.extender.process.JobFiles;
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.ExtenderUtil;
+import com.defold.extender.SandboxedPath;
 import com.defold.extender.TemplateExecutor;
+import com.defold.extender.process.CommandFailedException;
 import com.defold.extender.process.ProcessExecutor;
 import com.defold.extender.process.SandboxPolicy;
 import com.defold.extender.services.NuGetCacheService;
@@ -30,6 +39,16 @@ public class CSharpBuilder {
 
     private static final String DOTNET_ROOT = System.getenv("DOTNET_ROOT");
     private static final String DOTNET_VERSION_FILE = System.getenv("DOTNET_VERSION_FILE");
+
+    // a package source that cannot be used: unexpected failure, unreachable (NU1301, and
+    // NU1801 or NU1900 when the extension turns warnings into errors)
+    private static final Set<String> SOURCE_ERRORS = Set.of("NU1000", "NU1301", "NU1801", "NU1900");
+    private static final Set<String> MISSING_PACKAGE_ERRORS = Set.of("NU1100", "NU1101", "NU1102", "NU1103");
+    // the packages the .NET SDK adds to every NativeAOT build, no extension chooses them
+    private static final Pattern SDK_PACKAGES = Pattern.compile(
+        "(?i)(runtime\\..*|Microsoft\\.(DotNet\\.ILCompiler|NET\\.ILLink\\.Tasks|(NETCore|AspNetCore)\\.App\\..*))");
+
+    private static final String UNKNOWN_PLATFORM = "unknown_platform";
 
     private List<String>        engineLibs;
     private File                sourceDir;
@@ -128,7 +147,7 @@ public class CSharpBuilder {
         if (platform.equals("x86_64-ios"))      return "ios-x64";
         if (platform.equals("arm64-ios"))       return "ios-arm64";
         if (platform.equals("arm64_sim-ios"))   return "iossimulator-arm64";
-        return "unknown_platform";
+        return UNKNOWN_PLATFORM;
     }
 
     private static String getLibName(String platform, String name) {
@@ -153,13 +172,40 @@ public class CSharpBuilder {
         return String.format("%s%s%s", prefix, name, suffix);
     }
 
+    // dotnet publish exits with 1 both for code that does not compile and for packages that cannot be
+    // restored; NuGet records the errors of a restore, with their codes, in project.assets.json
+    static boolean isServerRestoreFailure(File jobDir, File assetsFile) throws IOException {
+        if (!Files.isRegularFile(assetsFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return true;
+        }
+        JobFiles.requireWithin(jobDir, assetsFile);
+        try {
+            for (JsonNode log : new ObjectMapper().readTree(Files.readAllBytes(assetsFile.toPath())).path("logs")) {
+                String code = log.path("code").asText();
+                // a package that could not be downloaded is logged with the code "Undefined"
+                if (log.path("level").asText().equals("Error") && (!code.startsWith("NU") || SOURCE_ERRORS.contains(code)
+                        || MISSING_PACKAGE_ERRORS.contains(code) && SDK_PACKAGES.matcher(log.path("libraryId").asText()).matches())) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            LOGGER.warn("Cannot parse {}", assetsFile, e);
+            return true;
+        }
+        return false;
+    }
+
     private File runDotnet(File project, String platform) throws IOException, InterruptedException, ExtenderException {
+
+        String csplatform = convertPlatform(this.platform);
+        if (csplatform.equals(UNKNOWN_PLATFORM)) {
+            throw new BuildFailedException("C# extensions are not supported on " + this.platform);
+        }
 
         if (DOTNET_ROOT == null) {
             throw new ExtenderException("DOTNET_ROOT is not setup correctly! Cannot build C#.");
         }
 
-        String csplatform = convertPlatform(this.platform);
         String cmd = String.format("%s/dotnet publish --nologo -c Release -r %s ", DOTNET_ROOT, csplatform);
         cmd += project.getAbsolutePath();
 
@@ -181,7 +227,21 @@ public class CSharpBuilder {
             NuGetCacheService.current().awaitWarm(csplatform);
         }
         SandboxPolicy policy = dotnetPolicy(perJobCache, sharedCache, new File(this.outputDir, ".dotnet"));
-        ProcessExecutor.executeCommands(processExecutor, commands, null, policy); // in parallel
+        // the source directory is the uploaded extension, which may bring the file of a local build
+        File assetsFile = new File(sourceDir, "obj/project.assets.json");
+        SandboxedPath.assertWithin(jobDir(), assetsFile);
+        Files.deleteIfExists(assetsFile.toPath());
+        try {
+            ProcessExecutor.executeCommands(processExecutor, commands, null, policy); // in parallel
+        } catch (CommandFailedException e) {
+            // publish restores the dmsdk project as well, unless the restore of this one fails first
+            File dmsdkAssetsFile = new File(csProject.getParentFile(), "obj/project.assets.json");
+            if (e.isToolError() && (isServerRestoreFailure(jobDir(), assetsFile)
+                    || dmsdkAssetsFile.exists() && isServerRestoreFailure(jobDir(), dmsdkAssetsFile))) {
+                throw new ExtenderException(e, processExecutor.getOutput());
+            }
+            throw e;
+        }
 
         String name = outputName;
         if (name.startsWith("lib"))

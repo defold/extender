@@ -65,6 +65,18 @@ public class DarwinLauncherTest {
     }
 
     @Test
+    public void toolThatCannotStartIsNotTheToolsOwnError(@TempDir Path jobDir, @TempDir Path elsewhere) throws Exception {
+        Path noInterpreter = Files.writeString(jobDir.resolve("clang"), "#!/no/such/python3\n");
+        Path notGranted = Files.writeString(elsewhere.resolve("clang"), "#!/bin/sh\n");
+        noInterpreter.toFile().setExecutable(true);
+        notGranted.toFile().setExecutable(true);
+        for (String tool : List.of("/no/such/clang", "no-such-clang", noInterpreter.toString(), notGranted.toString())) {
+            CommandFailedException e = assertThrows(CommandFailedException.class, () -> executor(jobDir).execute(List.of(tool)));
+            assertFalse(e.isToolError(), e.getMessage());
+        }
+    }
+
+    @Test
     public void unlistedPathsAreInvisible(@TempDir Path jobDir, @TempDir Path elsewhere) throws Exception {
         Path secret = Files.writeString(elsewhere.resolve("secret.txt"), "token");
         ProcessExecutor pe = executor(jobDir);

@@ -1105,4 +1105,22 @@ public class ExtenderTest {
         FileUtils.deleteQuietly(jobDir);
         assertTrue(true);
     }
+
+    @Test
+    public void wrongTypesInTheSdkAreAServerFault(@TempDir File job, @TempDir File sdk) throws Exception {
+        FileUtils.copyDirectory(new File("test-data/sdk/a/defoldsdk/extender"), new File(sdk, "extender"));
+        File upload = new File(job, "upload");
+        upload.mkdirs();
+        Files.writeString(new File(upload, "app.manifest").toPath(), "context:\n  baseVariant: release\n");
+        for (String key : List.of("flags", "excludeLibs")) {
+            Files.writeString(new File(sdk, "extender/variants/release.appmanifest").toPath(),
+                "platforms:\n  x86_64-linux:\n    context:\n      " + key + ": \"foo\"\n");
+
+            ExtenderException e = assertThrows(ExtenderException.class, () -> new Extender.Builder()
+                .setPlatform("x86_64-linux").setSdk(sdk).setJobDirectory(job).setUploadDirectory(upload)
+                .setBuildDirectory(new File(job, "build")).setEnv(createAndroidEnv()).build());
+            assertFalse(e instanceof BuildFailedException, e.getOutput());
+            assertTrue(e.getOutput().contains(key), e.getOutput());
+        }
+    }
 }
