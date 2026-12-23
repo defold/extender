@@ -347,8 +347,9 @@ public class RemoteEngineBuilder {
                 // copied from ExtenderClient. Think about code deduplication.
                 int buildStatusCode = response.getStatusLine().getStatusCode();
                 if (buildStatusCode != HttpStatus.SC_OK) {
-                    // the builder answers 422 only when the request or project itself is at fault
-                    if (buildStatusCode == HttpStatus.SC_UNPROCESSABLE_ENTITY) {
+                    // the builder answers 422 only when the request or project itself is at fault,
+                    // 413 when the project exceeds its upload limit once the cached files are added
+                    if (buildStatusCode == HttpStatus.SC_UNPROCESSABLE_ENTITY || buildStatusCode == HttpStatus.SC_REQUEST_TOO_LONG) {
                         LOGGER.info(Markers.BUILD_ERROR, "Remote build failed - job: {}, platform: {}, SDK: {}", jobName, platform, sdkVersion);
                     } else {
                         LOGGER.error(Markers.SERVER_ERROR, "Remote builder returned HTTP {} for build_async of job {}", buildStatusCode, jobName);

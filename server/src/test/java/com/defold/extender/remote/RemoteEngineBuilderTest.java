@@ -372,10 +372,11 @@ public class RemoteEngineBuilderTest {
         return appender.list.stream().filter(e -> e.getMarkerList() != null && !e.getMarkerList().isEmpty()).toList();
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(ints = {413, 422})
     @Timeout(60)
-    public void buildRejectedByBuilderAsUserFailureIsABuildError() throws Exception {
-        List<ILoggingEvent> events = rejectedBuildLogEvents(422, "user-failure");
+    public void buildRejectedByBuilderAsUserFailureIsABuildError(int status) throws Exception {
+        List<ILoggingEvent> events = rejectedBuildLogEvents(status, "user-failure-" + status);
 
         assertEquals(1, events.size());
         assertEquals(Level.INFO, events.get(0).getLevel());
