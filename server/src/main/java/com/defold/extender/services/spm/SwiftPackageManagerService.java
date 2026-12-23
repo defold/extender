@@ -1312,8 +1312,13 @@ public class SwiftPackageManagerService {
             // only a failure on the graph or its code may start another round. A destination
             // xcodebuild cannot use (70), a missing Xcode (1), a crash or a kill are about this
             // server, and the partial log of a timeout would look like newly discovered packages
-            if (e instanceof CommandFailedException failure && XCODEBUILD_PROJECT_FAILURES.contains(failure.getExitCode())) {
-                return processExecutor.getOutput();
+            if (e instanceof CommandFailedException failure) {
+                if (XCODEBUILD_PROJECT_FAILURES.contains(failure.getExitCode())) {
+                    return processExecutor.getOutput();
+                }
+                // the message of the exception holds only the end of the output
+                throw new IOException(String.format("xcodebuild failed with exit code %d:\n%s",
+                    failure.getExitCode(), processExecutor.getOutput()), e);
             }
             throw e;
         } finally {
