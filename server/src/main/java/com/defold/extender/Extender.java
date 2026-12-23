@@ -2423,7 +2423,8 @@ class Extender {
             LOGGER.info("Creating .res file");
             processExecutor.execute(command);
         } catch (IOException | InterruptedException e) {
-            throw commandFailure(e);
+            // the resource script comes from the SDK, nothing of the project is in this command
+            throw new ExtenderException(e, processExecutor.getOutput());
         }
 
         return resourceFile;
