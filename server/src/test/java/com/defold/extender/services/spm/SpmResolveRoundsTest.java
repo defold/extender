@@ -170,4 +170,25 @@ public class SpmResolveRoundsTest {
         assertTrue(e.getMessage().contains("binary target Opaque"), e.getMessage());
         assertEquals(Set.of(), rounds.evictArtifacts);
     }
+
+    @Test
+    public void testInvalidArchiveIsFetchedAgainOnce() throws Exception {
+        ResolveRounds rounds = new ResolveRounds(0);
+        String url = "https://dl.example.com/sdk/Foo.zip";
+        String failure = "xcodebuild: error: " + SwiftPackageManagerService.RESOLUTION_FAILED_MARKER + ":\n"
+            + "  invalid archive returned from '" + url + "' which is required by binary target 'Foo'";
+        assertEquals(Next.REFETCH_ARTIFACTS, rounds.afterFailure(failure, NO_LOOKUP));
+        assertEquals(java.util.Set.of(url), rounds.evictArtifacts);
+        assertEquals(Next.REFRESH_MIRRORS, rounds.afterFailure(failure, NO_LOOKUP));
+        assertEquals(Next.FAIL, rounds.afterFailure(failure, NO_LOOKUP));
+    }
+
+    @Test
+    public void testMismatchedArchiveOfThisJobNeedsNoLookup() throws Exception {
+        ResolveRounds rounds = new ResolveRounds(0);
+        String url = "https://dl.example.com/sdk/Foo.zip";
+        rounds.afterFailure(missingArtifact(url, "Foo"), NO_LOOKUP);
+        assertEquals(Next.REFETCH_ARTIFACTS, rounds.afterFailure(checksumMismatch("Foo"), targetName -> null));
+        assertEquals(java.util.Set.of(url), rounds.evictArtifacts);
+    }
 }

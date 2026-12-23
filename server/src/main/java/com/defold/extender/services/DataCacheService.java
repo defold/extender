@@ -150,6 +150,7 @@ public class DataCacheService {
             verifyCacheEntry(entry);
 
             File destination = SandboxedPath.resolve(directory, entry.getPath());
+            verifyDestination(directory, destination, entry);
             makeParentDirectories(destination);
             result.cachedFileSize.addAndGet(downloadFile(entry, destination));
 
@@ -176,6 +177,16 @@ public class DataCacheService {
         }
         if (! CACHE_KEY_RE.matcher(entry.getKey()).matches()) {
             throw new BuildFailedException(String.format("Corrupt cache info JSON file, invalid key '%s'", entry.getKey()));
+        }
+    }
+
+    private void verifyDestination(File directory, File destination, CacheEntry entry) throws ExtenderException {
+        File parent = destination.getParentFile();
+        while (!parent.exists() && !parent.equals(directory)) {
+            parent = parent.getParentFile();
+        }
+        if (destination.isDirectory() || parent.isFile()) {
+            throw new BuildFailedException(String.format("Corrupt cache info JSON file, the path '%s' conflicts with an uploaded file", entry.getPath()));
         }
     }
 

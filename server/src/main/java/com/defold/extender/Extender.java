@@ -245,28 +245,12 @@ class Extender {
             throw new BuildFailedException(String.format("Unsupported platform %s by this sdk", builder.platform));
         }
 
-        // Merge the platform configs from build.yml into a single instance: common -> platform -> arch-platform
         this.platformConfig = new PlatformConfig();
-        this.platformConfig.context = new HashMap<>(config.context); // the context from build.yml
-
-        for (String platformAlt : ExtenderUtil.getPlatformAlternatives(builder.platform)) {
-            PlatformConfig platformConfigAlt = config.platforms.get(platformAlt);
-            if (platformConfigAlt == null)
-                continue;
-
-            ExtenderUtil.mergeObjects(this.platformConfig, platformConfigAlt);
-        }
-
-        // Merge the variant info into a single config
         this.platformVariantConfig = new PlatformConfig();
-        if (baseVariantManifest != null) {
-            for (String platformAlt : ExtenderUtil.getPlatformAlternatives(builder.platform)) {
-                AppManifestPlatformConfig configAlt = baseVariantManifest.platforms.get(platformAlt);
-                if (configAlt == null)
-                    continue;
-                PlatformConfig platformConfigAlt = ExtenderUtil.createPlatformConfig(configAlt);
-                ExtenderUtil.mergeObjects(this.platformVariantConfig, platformConfigAlt);
-            }
+        try {
+            mergeSdkConfigs(builder.platform, baseVariantManifest);
+        } catch (BuildFailedException e) {
+            throw new ExtenderException(e, e.getOutput());
         }
 
         // Merge the app manifest info into a single config
@@ -399,6 +383,34 @@ class Extender {
     private static int countLines(String str) {
        String[] lines = str.split("\r\n|\r|\n");
        return lines.length;
+    }
+
+    private void mergeSdkConfigs(String platform, AppManifestConfiguration baseVariantManifest) throws ExtenderException {
+        // Merge the platform configs from build.yml into a single instance: common -> platform -> arch-platform
+        this.platformConfig.context = new HashMap<>(config.context); // the context from build.yml
+
+        for (String platformAlt : ExtenderUtil.getPlatformAlternatives(platform)) {
+            PlatformConfig platformConfigAlt = config.platforms.get(platformAlt);
+            if (platformConfigAlt == null)
+                continue;
+
+            ExtenderUtil.mergeObjects(this.platformConfig, platformConfigAlt);
+        }
+
+        // Merge the variant info into a single config
+        if (baseVariantManifest != null) {
+            for (String platformAlt : ExtenderUtil.getPlatformAlternatives(platform)) {
+                AppManifestPlatformConfig configAlt = baseVariantManifest.platforms.get(platformAlt);
+                if (configAlt == null)
+                    continue;
+                PlatformConfig platformConfigAlt = ExtenderUtil.createPlatformConfig(configAlt);
+                ExtenderUtil.mergeObjects(this.platformVariantConfig, platformConfigAlt);
+            }
+        }
+
+        // checks the types: these contexts are merged later, together with the client's
+        ExtenderUtil.mergeMaps(Map.of(), config.context);
+        ExtenderUtil.mergeMaps(this.platformConfig.context, this.platformVariantConfig.context);
     }
 
     // The files of the SDK are not the client's, so one that does not parse is a server fault

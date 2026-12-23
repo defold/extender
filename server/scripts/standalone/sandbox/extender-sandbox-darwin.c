@@ -46,10 +46,10 @@
 #include <sys/resource.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <paths.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sysexits.h>
 #include <unistd.h>
 
 #define SANDBOX_EXEC "/usr/bin/sandbox-exec"
@@ -448,31 +448,6 @@ static long long parse_number(const char *value, const char *flag) {
     return n;
 }
 
-/* Whether execvp() would find an executable file; sets errno when it would not. */
-static int command_exists(const char *command) {
-    if (strchr(command, '/') != NULL) {
-        return access(command, X_OK) == 0;
-    }
-    const char *path = getenv("PATH");
-    if (path == NULL) {
-        path = _PATH_DEFPATH;
-    }
-    while (*path != '\0') {
-        size_t length = strcspn(path, ":");
-        char candidate[PATH_MAX];
-        int written = snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)length, length > 0 ? path : ".", command);
-        if (written > 0 && (size_t)written < sizeof(candidate) && access(candidate, X_OK) == 0) {
-            return 1;
-        }
-        path += length;
-        if (*path == ':') {
-            path++;
-        }
-    }
-    errno = ENOENT;
-    return 0;
-}
-
 int main(int argc, char **argv) {
     const char *profile = NULL;
     int strict = 0;
@@ -585,11 +560,6 @@ int main(int argc, char **argv) {
                 sb_argv[3 + i] = argv[cmd_index + i];
             }
             sb_argv[3 + cmd_argc] = NULL;
-            /* sandbox-exec exits with 71 for this, which reads as the tool's own exit code */
-            if (!command_exists(argv[cmd_index])) {
-                fprintf(stderr, "extender-sandbox: exec %s: %s\n", argv[cmd_index], strerror(errno));
-                _exit(127);
-            }
             execv(SANDBOX_EXEC, sb_argv);
             fprintf(stderr, "extender-sandbox: exec %s: %s\n", SANDBOX_EXEC, strerror(errno));
             _exit(127);
@@ -623,5 +593,7 @@ int main(int argc, char **argv) {
     if (signal_at_exit != 0) {
         return 128 + signal_at_exit;
     }
-    return exit_status(status);
+    int code = exit_status(status);
+    /* sandbox-exec's own code for a command it cannot execute, which reads as the command's */
+    return confine && code == EX_OSERR ? 127 : code;
 }

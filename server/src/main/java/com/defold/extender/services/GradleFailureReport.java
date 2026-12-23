@@ -34,10 +34,12 @@ final class GradleFailureReport {
         // the build script is a fixed template, so one that does not evaluate fails on the
         // dependencies or repositories an extension put into it
         "org.gradle.api.IllegalDependencyNotation",
-        "org.gradle.api.UnknownProjectException",
-        "groovy.lang.MissingMethodException",
-        "groovy.lang.MissingPropertyException",
-        "org.codehaus.groovy.control.CompilationFailedException");
+        "org.gradle.api.InvalidUserDataException",
+        // an unknown project or configuration
+        "org.gradle.api.UnknownDomainObjectException",
+        "org.gradle.internal.typeconversion.TypeConversionException",
+        // a syntax error, an unknown method or property
+        "groovy.lang.GroovyRuntimeException");
 
     // a repository that could not be read: Gradle reports a module as missing only when every
     // repository answered, so these never come with a project error that is certain

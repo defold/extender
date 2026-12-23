@@ -392,4 +392,15 @@ public class DataCacheServiceTest {
         assertEquals(1, cacheInfo.cachedFileCount.get());
         assertEquals(SHORT_KEY_CONTENT, Files.readString(tempDir.resolve("upload/ext/src/file.cpp")));
     }
+
+    @Test
+    public void entriesThatConflictWithTheUploadAreTheClientsFailure(@TempDir File upload) throws Exception {
+        Files.createDirectories(upload.toPath().resolve("ext/src"));
+        Files.writeString(upload.toPath().resolve("a.cpp"), "x");
+        DataCacheService service = createLocalCacheService();
+        for (String path : List.of("ext", "a.cpp/b.cpp")) {
+            Files.write(upload.toPath().resolve(DataCacheService.FILE_CACHE_INFO_FILE), cacheInfoJson("ab".repeat(32), path));
+            assertThrows(BuildFailedException.class, () -> service.getCachedFiles(upload), path);
+        }
+    }
 }

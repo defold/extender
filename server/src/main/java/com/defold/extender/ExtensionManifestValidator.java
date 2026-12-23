@@ -276,7 +276,7 @@ class ExtensionManifestValidator {
 
                 case "includes":
                     if (!(v instanceof List)) {
-                        throw new BuildFailedException(String.format("Error in '%s': The 'includes' must be a list of strings. Got %s: %s (type %s)", extensionName, k, v.toString(), v.getClass().getCanonicalName()));
+                        throw new BuildFailedException(String.format("Error in '%s': The 'includes' must be a list of strings. Got %s", extensionName, v));
                     }
 
                     validateIncludePaths(extensionName, extensionFolder, (List<String>) v);

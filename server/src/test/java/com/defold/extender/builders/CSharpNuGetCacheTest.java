@@ -1,5 +1,6 @@
 package com.defold.extender.builders;
 
+import java.nio.file.Files;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -103,5 +104,21 @@ public class CSharpNuGetCacheTest {
         java.util.Map<String, Object> context = new java.util.HashMap<>();
         CSharpBuilder.updateContext(platform, buildDir.toFile(), context);
         return String.join(" ", (java.util.List<String>) context.get("linkFlags"));
+    }
+
+    @Test
+    public void onlyPackagesThatDoNotResolveAreTheProjectsRestoreErrors(@TempDir Path job) throws Exception {
+        Path assets = job.resolve("project.assets.json");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "the restore did not run");
+
+        Files.writeString(assets, "{\"version\": 3}");
+        assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "the code does not compile");
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\"}, {\"code\": \"NU1903\", \"level\": \"Warning\"}]}");
+        assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "unknown package");
+
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\"}, {\"code\": \"NU1301\", \"level\": \"Error\"}]}");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "NuGet is unreachable");
+        Files.writeString(assets, "{\"logs\": [");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "truncated file");
     }
 }

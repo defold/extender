@@ -10,12 +10,17 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.Set;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import com.defold.extender.process.JobFiles;
 import com.defold.extender.ExtenderException;
@@ -31,6 +36,10 @@ public class CSharpBuilder {
 
     private static final String DOTNET_ROOT = System.getenv("DOTNET_ROOT");
     private static final String DOTNET_VERSION_FILE = System.getenv("DOTNET_VERSION_FILE");
+
+    // the packages were looked up, but do not exist or do not fit together
+    private static final Set<String> PROJECT_RESTORE_ERRORS = Set.of(
+        "NU1101", "NU1102", "NU1103", "NU1107", "NU1108", "NU1202", "NU1605");
 
     private List<String>        engineLibs;
     private File                sourceDir;
@@ -154,16 +163,24 @@ public class CSharpBuilder {
         return String.format("%s%s%s", prefix, name, suffix);
     }
 
-    // dotnet publish exits with 1 both for code that does not compile and for a restore that cannot
-    // reach NuGet. The packages are the server's choice, so a failing restore is not the client's.
-    // _IsPublishing adds the runtime pack that publish restores and a plain restore leaves out
-    private void requireRestore(File project, String csplatform, SandboxPolicy policy) throws IOException, InterruptedException, ExtenderException {
-        try {
-            processExecutor.execute(List.of(DOTNET_ROOT + "/dotnet", "msbuild", project.getAbsolutePath(), "-nologo", "-t:Restore",
-                "-p:_IsPublishing=true", "-p:Configuration=Release", "-p:RuntimeIdentifier=" + csplatform), policy);
-        } catch (CommandFailedException e) {
-            throw new ExtenderException(e, processExecutor.getOutput());
+    // dotnet publish exits with 1 both for code that does not compile and for packages that cannot be
+    // restored; NuGet records the errors of a restore, with their codes, in project.assets.json
+    static boolean isServerRestoreFailure(File jobDir, File assetsFile) throws IOException {
+        if (!Files.isRegularFile(assetsFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return true;
         }
+        JobFiles.requireWithin(jobDir, assetsFile);
+        try {
+            for (JsonNode log : new ObjectMapper().readTree(Files.readAllBytes(assetsFile.toPath())).path("logs")) {
+                if (log.path("level").asText().equals("Error") && !PROJECT_RESTORE_ERRORS.contains(log.path("code").asText())) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException e) {
+            LOGGER.warn("Cannot parse {}", assetsFile, e);
+            return true;
+        }
+        return false;
     }
 
     private File runDotnet(File project, String platform) throws IOException, InterruptedException, ExtenderException {
@@ -197,8 +214,8 @@ public class CSharpBuilder {
         try {
             ProcessExecutor.executeCommands(processExecutor, commands, null, policy); // in parallel
         } catch (CommandFailedException e) {
-            if (e.isToolError()) {
-                requireRestore(project, csplatform, policy);
+            if (e.isToolError() && isServerRestoreFailure(jobDir(), new File(sourceDir, "obj/project.assets.json"))) {
+                throw new ExtenderException(e, processExecutor.getOutput());
             }
             throw e;
         }

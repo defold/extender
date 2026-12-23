@@ -51,7 +51,7 @@ public class GradleFailureReportTest {
         "org.gradle.internal.metaobject.AbstractDynamicObject$CustomMessageMissingMethodException");
 
     private static final Set<String> SCRIPT_SYNTAX_ERROR = Set.of(
-        "org.codehaus.groovy.GroovyException",
+        "groovy.lang.GroovyRuntimeException",
         "org.codehaus.groovy.control.CompilationFailedException",
         "org.codehaus.groovy.control.MultipleCompilationErrorsException",
         "org.gradle.api.GradleException",
@@ -79,7 +79,10 @@ public class GradleFailureReportTest {
         "org.gradle.internal.resolve.ArtifactNotFoundException",
         "org.gradle.api.internal.artifacts.repositories.InsecureProtocolException",
         "org.gradle.api.IllegalDependencyNotation",
-        "org.gradle.api.UnknownProjectException"
+        "org.gradle.api.InvalidUserDataException",
+        "org.gradle.api.UnknownDomainObjectException",
+        "org.gradle.internal.typeconversion.TypeConversionException",
+        "groovy.lang.GroovyRuntimeException"
     })
     public void otherErrorsOfAnExtensionsLinesAreUserErrors(String type) {
         assertTrue(GradleFailureReport.isUserError(List.of(Set.of("org.gradle.api.GradleException", type))));

@@ -1295,4 +1295,15 @@ public class R8BuilderTest {
 
         assertTrue(exception.getMessage().contains("forbidden filesystem directive"));
     }
+
+    @Test
+    public void malformedExtensionClassIsTheClientsFailure(@TempDir File dir) throws Exception {
+        File jar = new File(dir, "lib.jar");
+        try (java.util.zip.ZipOutputStream out = new java.util.zip.ZipOutputStream(Files.newOutputStream(jar.toPath()))) {
+            out.putNextEntry(new java.util.zip.ZipEntry("a/B.class"));
+            out.write("not a class".getBytes(StandardCharsets.UTF_8));
+        }
+        assertThrows(BuildFailedException.class, () ->
+            R8Builder.writeProtectedJarKeepRules(List.of(jar.getAbsolutePath()), new File(dir, "generated.keep")));
+    }
 }

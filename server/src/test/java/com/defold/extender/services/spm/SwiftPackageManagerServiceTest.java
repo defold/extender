@@ -284,6 +284,10 @@ public class SwiftPackageManagerServiceTest {
         assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Local"));
         assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Other"));
         assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(new File(dir, "nowhere"), "Sentry"));
+
+        Files.writeString(new File(pkg, "Package.swift").toPath(),
+            "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/\\(version)/Sentry.zip\", checksum: \"ab\")\n");
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry"), "interpolated url");
     }
 
     @Test
@@ -516,7 +520,7 @@ public class SwiftPackageManagerServiceTest {
             + "  failed downloading 'https://example.com/B.zip' which is required by binary target 'B'"
     })
     public void testMissedDiscoveryIsAServerFailure(String output) {
-        ExtenderException failure = SwiftPackageManagerService.buildFailure(output);
+        ExtenderException failure = SwiftPackageManagerService.buildFailure(output, false);
         assertFalse(failure instanceof BuildFailedException);
         assertTrue(failure.getOutput().contains(output));
     }
@@ -535,7 +539,7 @@ public class SwiftPackageManagerServiceTest {
         "checksum of downloaded artifact of binary target 'A' (ab) does not match checksum specified by the manifest (cd)"
     })
     public void testGraphOrCodeFailureIsABuildFailure(String output) {
-        assertTrue(SwiftPackageManagerService.buildFailure(output) instanceof BuildFailedException);
+        assertTrue(SwiftPackageManagerService.buildFailure(output, false) instanceof BuildFailedException);
     }
 
     @Test
@@ -817,5 +821,15 @@ public class SwiftPackageManagerServiceTest {
 
         assertThrows(IOException.class, () -> service.copyLockFile(userLockFile, buildState));
         assertFalse(new File(outside, "project.xcworkspace").exists());
+    }
+
+    @Test
+    public void testOlderXcodeThanRequestedMakesAFailureTheServers() {
+        assertTrue(SwiftPackageManagerService.isOlderXcode("26.6", "27.1"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode("26.6", "26.6"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode("27.1", "26.6"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode(null, "27.1"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode("27.1", null));
+        assertFalse(SwiftPackageManagerService.buildFailure("error: x", true) instanceof BuildFailedException);
     }
 }

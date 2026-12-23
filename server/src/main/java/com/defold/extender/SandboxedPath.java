@@ -3,6 +3,7 @@ package com.defold.extender;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.regex.Pattern;
@@ -33,7 +34,12 @@ public final class SandboxedPath {
         }
 
         // Reject absolute paths
-        Path childAsPath = Path.of(childPath);
+        Path childAsPath;
+        try {
+            childAsPath = Path.of(childPath);
+        } catch (InvalidPathException e) {
+            throw new BuildFailedException(e, String.format("Invalid path: %s", e.getMessage()));
+        }
         if (childAsPath.isAbsolute()) {
             throw new BuildFailedException(
                 String.format("Absolute paths are not allowed: '%s'", childPath));
