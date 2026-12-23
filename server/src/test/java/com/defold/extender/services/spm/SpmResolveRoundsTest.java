@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Set;
 
+import java.util.List;
+
 import org.junit.jupiter.api.Test;
 
 import com.defold.extender.ExtenderException;
@@ -198,5 +200,14 @@ public class SpmResolveRoundsTest {
         assertEquals(Next.FAIL, rounds.afterFailure("a.c:1:2: error: invalid archive returned from "
             + "'https://dl.example.com/sdk/Foo.zip' which is required by binary target 'Foo'", NO_LOOKUP));
         assertTrue(rounds.evictArtifacts.isEmpty());
+    }
+
+    @Test
+    public void testRepositoryNamedAfterTheRefreshIsRefreshedToo() throws Exception {
+        ResolveRounds rounds = seeded("https://github.com/acme/Root.git");
+        rounds.afterFailure(missingRepo("https://github.com/acme/Before.git"), NO_LOOKUP);
+        assertEquals(Next.REFRESH_MIRRORS, rounds.afterFailure(missingRepo("https://github.com/acme/Before.git"), NO_LOOKUP));
+        assertEquals(Next.DISCOVERED, rounds.afterFailure(missingRepo("https://github.com/acme/After.git"), NO_LOOKUP));
+        assertEquals(List.of(false, false, true), rounds.repos.values().stream().map(repo -> repo.refresh).toList());
     }
 }

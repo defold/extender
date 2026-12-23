@@ -417,7 +417,8 @@ public class R8BuilderTest {
         ExtenderException exception = assertThrows(
                 ExtenderException.class,
                 () -> builder.build(List.of(), Map.of(), aaptRules, null));
-        assertTrue(exception.getOutput().contains("does not provide r8Cmd and r8Version"));
+        assertTrue(exception.getOutput().contains("R8 is not configured on this server"));
+        assertFalse(exception instanceof BuildFailedException);
     }
 
     // Verifies that absent R8 command fields and malformed pinned versions are rejected with distinct errors.

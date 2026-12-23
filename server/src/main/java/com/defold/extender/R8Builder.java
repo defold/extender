@@ -368,7 +368,7 @@ final class R8Builder {
             }
             Object value = context.get("env." + name);
             if (!(value instanceof String) || ((String) value).isBlank()) {
-                validateConfiguration(null, null);
+                throw new ExtenderException("R8 is not configured on this server: " + name + " is empty");
             }
         }
     }
@@ -1005,6 +1005,9 @@ final class R8Builder {
             r8Version = templateExecutor.executeOnceWithoutLogging(platformConfig.r8Version, context);
         } catch (RuntimeException e) {
             throw new ExtenderException(e, "R8 shrinking was requested, but its configuration could not be resolved");
+        }
+        if (r8Version.isBlank()) {
+            throw new ExtenderException("R8 is not configured on this server: r8Version is empty");
         }
         validateConfiguration(platformConfig.r8Cmd, r8Version);
         boolean shrinkResources = Boolean.TRUE.equals(platformConfig.r8ResourceShrinking);

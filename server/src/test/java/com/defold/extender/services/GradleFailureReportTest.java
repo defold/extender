@@ -144,9 +144,10 @@ public class GradleFailureReportTest {
     }
 
     @Test
-    public void onlyAnUnauthorizedRepositoryIsAUserError() {
+    public void onlyAnUnauthorizedOrGoneRepositoryIsAUserError() {
         String failure = "org.gradle.api.resources.ResourceException";
         assertTrue(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-401"))));
+        assertTrue(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-401", "http-status-410"))));
         assertFalse(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-503"))));
         assertFalse(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-401", "http-status-503"))));
         assertFalse(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-401", "java.io.IOException"))));

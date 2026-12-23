@@ -55,8 +55,8 @@ final class GradleFailureReport {
 
     private static final String REPOSITORY_FAILURE = "org.gradle.api.resources.ResourceException";
     private static final String HTTP_STATUS_PREFIX = "http-status-";
-    // a private repository the extension declares without valid credentials
-    private static final Set<String> UNAUTHORIZED = Set.of(HTTP_STATUS_PREFIX + "401");
+    // a private repository the extension declares without valid credentials, one removed for good
+    private static final Set<String> USER_ERROR_STATUSES = Set.of(HTTP_STATUS_PREFIX + "401", HTTP_STATUS_PREFIX + "410");
 
     private GradleFailureReport() {}
 
@@ -83,7 +83,8 @@ final class GradleFailureReport {
             return false;
         }
         if (types.contains(REPOSITORY_FAILURE)) {
-            return types.stream().filter(type -> type.startsWith(HTTP_STATUS_PREFIX)).collect(Collectors.toSet()).equals(UNAUTHORIZED);
+            Set<String> statuses = types.stream().filter(type -> type.startsWith(HTTP_STATUS_PREFIX)).collect(Collectors.toSet());
+            return !statuses.isEmpty() && USER_ERROR_STATUSES.containsAll(statuses);
         }
         return !Collections.disjoint(types, USER_ERROR_TYPES);
     }

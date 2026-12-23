@@ -630,7 +630,10 @@ public class ExtenderUtil
 
     static List<String> getStringList(Map<String, Object> context, String key) throws ExtenderException
     {
-        Object v = context.getOrDefault(key, new ArrayList<>());
+        Object v = context.get(key);
+        if (v == null) {
+            return new ArrayList<>();
+        }
         if (v instanceof List && isListOfStrings((List<Object>)v)) {
             return (List<String>)v;
         }

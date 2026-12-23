@@ -443,4 +443,12 @@ public class ExtenderUtilTest {
         assertThrows(ExtenderException.class,
                 () -> ExtenderUtil.getAppManifestContextInteger(manifest, "minAndroidSdkVersion", 21));
     }
+
+    @Test
+    public void mergeContextsIgnoresEmptyExcludeList() throws Exception {
+        Map<String, Object> extension = new HashMap<>();
+        extension.put("excludeLibs", null);
+        Map<String, Object> result = ExtenderUtil.mergeContexts(Map.of("libs", List.of("foo")), extension);
+        assertEquals(List.of("foo"), result.get("libs"));
+    }
 }
