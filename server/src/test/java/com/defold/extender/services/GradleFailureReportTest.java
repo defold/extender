@@ -142,4 +142,14 @@ public class GradleFailureReportTest {
         Files.writeString(report, "{\"types\":[\"groovy.lang.MissingMethodException\"]}");
         assertFalse(GradleFailureReport.isUserError(report.toFile()));
     }
+
+    @Test
+    public void onlyAnUnauthorizedRepositoryIsAUserError() {
+        String failure = "org.gradle.api.resources.ResourceException";
+        assertTrue(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-401"))));
+        assertFalse(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-503"))));
+        assertFalse(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-401", "http-status-503"))));
+        assertFalse(GradleFailureReport.isUserError(List.of(Set.of(failure, "http-status-401", "java.io.IOException"))));
+        assertFalse(GradleFailureReport.isUserError(List.of(Set.of(failure))));
+    }
 }

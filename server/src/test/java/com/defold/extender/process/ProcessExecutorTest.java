@@ -267,4 +267,14 @@ public class ProcessExecutorTest {
                 SandboxPolicy.dependencyResolver(List.of()));
         assertTrue(out.contains("utils"), out);
     }
+
+    @Test
+    public void exitCodesOfSignalsAreNotToolErrors() {
+        for (int code : new int[] {1, 96, 125, 145, 157}) {
+            assertTrue(new CommandFailedException(code, "").isToolError(), "exit " + code);
+        }
+        for (int code : new int[] {-1, 126, 127, 128, 134, 137, 139, 143, 152, 153, 159, 255}) {
+            assertFalse(new CommandFailedException(code, "").isToolError(), "exit " + code);
+        }
+    }
 }

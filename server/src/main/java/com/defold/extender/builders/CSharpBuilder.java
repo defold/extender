@@ -39,10 +39,10 @@ public class CSharpBuilder {
     private static final String DOTNET_ROOT = System.getenv("DOTNET_ROOT");
     private static final String DOTNET_VERSION_FILE = System.getenv("DOTNET_VERSION_FILE");
 
-    // a package source that cannot be used: unexpected failure, no source, unreachable (NU1301, and
+    // a package source that cannot be used: unexpected failure, unreachable (NU1301, and
     // NU1801 or NU1900 when the extension turns warnings into errors)
-    private static final Set<String> SOURCE_ERRORS = Set.of("", "NU1000", "NU1100", "NU1301", "NU1801", "NU1900");
-    private static final Set<String> MISSING_PACKAGE_ERRORS = Set.of("NU1101", "NU1102", "NU1103");
+    private static final Set<String> SOURCE_ERRORS = Set.of("", "NU1000", "NU1301", "NU1801", "NU1900");
+    private static final Set<String> MISSING_PACKAGE_ERRORS = Set.of("NU1100", "NU1101", "NU1102", "NU1103");
     // the packages the .NET SDK adds to every NativeAOT build, no extension chooses them
     private static final Pattern SDK_PACKAGES = Pattern.compile(
         "(?i)(runtime\\..*|Microsoft\\.(DotNet\\.ILCompiler|NET\\.ILLink\\.Tasks|(NETCore|AspNetCore)\\.App\\..*))");

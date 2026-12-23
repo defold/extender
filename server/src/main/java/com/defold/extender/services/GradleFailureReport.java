@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
@@ -20,7 +21,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * The report gradle-failure-report.gradle writes when the dependency resolution build fails: for
- * each failure, the exception types behind it (every cause and its superclasses).
+ * each failure, the exception types behind it (every cause and its superclasses)
+ * and the HTTP statuses its repositories answered with.
  */
 final class GradleFailureReport {
     private static final Logger LOGGER = LoggerFactory.getLogger(GradleFailureReport.class);
@@ -49,8 +51,12 @@ final class GradleFailureReport {
     private static final Set<String> INFRASTRUCTURE_TYPES = Set.of(
         // the plugins of the template, the errors of an extension's own lines come without it
         "org.gradle.api.ProjectConfigurationException",
-        "org.gradle.api.resources.ResourceException",
         "java.io.IOException");
+
+    private static final String REPOSITORY_FAILURE = "org.gradle.api.resources.ResourceException";
+    private static final String HTTP_STATUS_PREFIX = "http-status-";
+    // a private repository the extension declares without valid credentials
+    private static final Set<String> UNAUTHORIZED = Set.of(HTTP_STATUS_PREFIX + "401");
 
     private GradleFailureReport() {}
 
@@ -69,8 +75,17 @@ final class GradleFailureReport {
     }
 
     static boolean isUserError(List<Set<String>> failures) {
-        return !failures.isEmpty() && failures.stream().allMatch(types ->
-            !Collections.disjoint(types, USER_ERROR_TYPES) && Collections.disjoint(types, INFRASTRUCTURE_TYPES));
+        return !failures.isEmpty() && failures.stream().allMatch(GradleFailureReport::isUserError);
+    }
+
+    private static boolean isUserError(Set<String> types) {
+        if (!Collections.disjoint(types, INFRASTRUCTURE_TYPES)) {
+            return false;
+        }
+        if (types.contains(REPOSITORY_FAILURE)) {
+            return types.stream().filter(type -> type.startsWith(HTTP_STATUS_PREFIX)).collect(Collectors.toSet()).equals(UNAUTHORIZED);
+        }
+        return !Collections.disjoint(types, USER_ERROR_TYPES);
     }
 
     private static List<Set<String>> parse(File report) throws IOException, ParseException {
