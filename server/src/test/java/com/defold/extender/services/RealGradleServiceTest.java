@@ -18,11 +18,17 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -32,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -281,5 +288,62 @@ public class RealGradleServiceTest {
         assertFalse(Files.exists(jobDirectory.resolve("gradle.properties")));
         assertFalse(Files.exists(jobDirectory.resolve("local.properties")));
         assertFalse(Files.exists(buildDirectory.resolve("gradle-artifacts.json")));
+    }
+
+    // Verifies that a missing Gradle home is reported as a failure and not as an empty cache.
+    @Test
+    public void testCacheSizeOfMissingDirectoryFails(@TempDir Path temporaryDirectory) {
+        assertThrows(NoSuchFileException.class,
+                () -> RealGradleService.calculateDirectorySize(temporaryDirectory.resolve("missing")));
+    }
+
+    // Verifies that an unreadable directory fails the measurement instead of making the cache look smaller.
+    @Test
+    public void testCacheSizeWithUnreadableDirectoryFails(@TempDir Path temporaryDirectory) throws Exception {
+        File directory = Files.createDirectory(temporaryDirectory.resolve("unreadable")).toFile();
+        assertTrue(directory.setReadable(false));
+        try {
+            assumeFalse(Files.isReadable(directory.toPath()), "permissions do not apply to this user");
+            assertThrows(AccessDeniedException.class,
+                    () -> RealGradleService.calculateDirectorySize(temporaryDirectory));
+        } finally {
+            directory.setReadable(true);
+        }
+    }
+
+    // Verifies that files and directories deleted by running builds do not fail the measurement.
+    @Test
+    public void testCacheSizeSkipsEntriesDeletedDuringWalk(@TempDir Path temporaryDirectory) throws Exception {
+        for (int i = 0; i < 50; i++) {
+            Path stable = Files.createDirectories(temporaryDirectory.resolve("stable" + i));
+            Files.write(stable.resolve("file"), new byte[10]);
+        }
+        assertEquals(500, RealGradleService.calculateDirectorySize(temporaryDirectory));
+
+        AtomicBoolean stop = new AtomicBoolean();
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<?> churn = executor.submit(() -> {
+                while (!stop.get()) {
+                    for (int i = 0; i < 20; i++) {
+                        Path directory = Files.createDirectory(temporaryDirectory.resolve("volatile" + i));
+                        Files.createFile(directory.resolve("file"));
+                    }
+                    for (int i = 0; i < 20; i++) {
+                        Path directory = temporaryDirectory.resolve("volatile" + i);
+                        Files.delete(directory.resolve("file"));
+                        Files.delete(directory);
+                    }
+                }
+                return null;
+            });
+            try {
+                for (int i = 0; i < 300; i++) {
+                    assertEquals(500, RealGradleService.calculateDirectorySize(temporaryDirectory));
+                }
+            } finally {
+                stop.set(true);
+            }
+            churn.get();
+        }
     }
 }

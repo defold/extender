@@ -132,6 +132,9 @@ class ExtenderProgressConsumer implements Runnable {
         request.setConfig(RequestConfig.custom().setSocketTimeout(0).build());
         currentRequest = request;
         try {
+            if (stopped) {
+                return true; // stop() may have missed the request
+            }
             HttpResponse response = httpClient.execute(request);
             if (response.getStatusLine().getStatusCode() != HttpStatus.SC_OK) {
                 // old server or progress disabled; polling still reports completion

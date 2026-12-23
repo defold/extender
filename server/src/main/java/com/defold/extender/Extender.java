@@ -40,6 +40,7 @@ import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
+import com.defold.extender.process.CommandLineTokenizer;
 import com.defold.extender.process.JobFiles;
 import com.defold.extender.services.GradleArtifact;
 import com.defold.extender.services.GradleService;
@@ -283,12 +284,16 @@ class Extender {
         LOGGER.info("Using context for platform: {}", builder.platform);
 
         processExecutor.setCwd(builder.jobDirectory);
+        processExecutor.enableJobSessions();
 
         {
             HashMap<String, Object> envContext = new HashMap<>();
             envContext.put("build_folder", builder.buildDirectory);
             envContext.put("dynamo_home", builder.sdk);
             envContext.put("env.LD_LIBRARY_PATH", "."); // Easier when running a standalone local without such a variable
+            // Every SDK refers to one of these for all platforms, but only the macOS builders have zig
+            envContext.put("env.ZIG_PATH", "");
+            envContext.put("env.ZIG_PATH_0_11", "");
 
             processExecutor.putEnv("DYNAMO_HOME", builder.sdk.getAbsolutePath());
             String java_home = System.getenv("JAVA_HOME");
@@ -913,6 +918,11 @@ class Extender {
             swiftFlags.add("-Xcc");
             swiftFlags.add("-fmodule-map-file=" + moduleMap);
         }
+        File macroPlugins = swiftMacroPluginDir(context);
+        if (macroPlugins != null) {
+            swiftFlags.add("-plugin-path");
+            swiftFlags.add(CommandLineTokenizer.escapeWhitespace(macroPlugins.getPath()));
+        }
 
         context.put("swiftFlags", swiftFlags);
         context.put("moduleName", moduleName);
@@ -932,6 +942,37 @@ class Extender {
 
         objs.add(ExtenderUtil.getRelativePath(buildState.jobDir, o));
         return objs;
+    }
+
+    // swiftc finds the macro plugins of the SDK frameworks (SwiftUIMacros for @State) only next to an
+    // SDK inside Xcode.app, so the toolchain package carries them in the layout of Xcode:
+    // <Developer>/Platforms/<Platform>.platform beside <Developer>/Toolchains/XcodeDefault.xctoolchain.
+    // Simulators use the plugins of the device platform.
+    private File swiftMacroPluginDir(Map<String, Object> context) {
+        Object toolchain = context.get("swiftToolchain");
+        if (toolchain == null) {
+            return null;
+        }
+        Path realToolchain;
+        try {
+            realToolchain = Path.of(toolchain.toString()).toRealPath();
+        } catch (IOException e) {
+            LOGGER.warn("Cannot resolve the Swift toolchain {}", LogSanitizer.sanitize(toolchain.toString()));
+            return null;
+        }
+        Path toolchainsDir = realToolchain.getParent();
+        if (toolchainsDir == null || !toolchainsDir.endsWith("Developer/Toolchains")) {
+            LOGGER.warn("The Swift toolchain {} is outside of the layout of Xcode, the macros of the SDK frameworks are unavailable", LogSanitizer.sanitize(realToolchain.toString()));
+            return null;
+        }
+        Path developerDir = toolchainsDir.getParent();
+        String platformName = ExtenderUtil.isIOSTarget(buildState.fullPlatform) ? "iPhoneOS" : "MacOSX";
+        File plugins = developerDir.resolve("Platforms/" + platformName + ".platform/Developer/usr/lib/swift/host/plugins").toFile();
+        if (!plugins.isDirectory()) {
+            LOGGER.warn("No Swift macro plugins at {}, the macros of the SDK frameworks are unavailable", LogSanitizer.sanitize(plugins.getPath()));
+            return null;
+        }
+        return plugins;
     }
 
     private List<String> compileExtensionSourceFiles(File extDir, Map<String, Object> manifestContext, List<File> srcFiles) throws IOException, InterruptedException, ExtenderException {
@@ -2713,7 +2754,7 @@ class Extender {
     }
 
 
-    private Set<File> copyMetaInformationFiles(List<String> allJars) {
+    Set<File> copyMetaInformationFiles(List<String> allJars) {
         Set<File> result = new HashSet<>();
         for (String jarPath : allJars) {
             try (ZipFile jarFile = new ZipFile(jarPath)) {
@@ -3215,5 +3256,10 @@ class Extender {
 
     List<File> getOutputFiles() {
         return outputFiles;
+    }
+
+    /** Ends the job's sandbox session; nothing its commands started is left running afterwards. */
+    void close() {
+        processExecutor.close();
     }
 }

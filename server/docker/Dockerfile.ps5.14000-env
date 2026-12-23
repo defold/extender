@@ -1,0 +1,30 @@
+ARG PLATFORMSDK_DIR=/opt/platformsdk
+ARG PS5_SDK_VERSION=14.000
+# SHA-256 of the archive in DM_PACKAGES_URL
+ARG PS5_SDK_SHA256=3f1eadbb815d577ebd7badb08b07c49b26eaa8cdd73bf75341f339caa3441c9a
+ARG PS5_SDK=${PLATFORMSDK_DIR}/ps5-sdk-${PS5_SDK_VERSION}
+
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-build-env:2.0.0 AS build
+
+ARG PS5_SDK_VERSION
+ARG PS5_SDK
+ARG PS5_SDK_SHA256
+ARG PS5_SDK_FILENAME=ps5-sdk-${PS5_SDK_VERSION}.tar.gz
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN --mount=type=secret,id=DM_PACKAGES_URL,required=true \
+  mkdir -p "${PS5_SDK}" && \
+  wget -q -O /tmp/ps5.tar.gz "$(cat /run/secrets/DM_PACKAGES_URL)/${PS5_SDK_FILENAME}" && \
+  echo "${PS5_SDK_SHA256}  /tmp/ps5.tar.gz" | sha256sum -c - && \
+  tar xzf /tmp/ps5.tar.gz -C "${PS5_SDK}" --strip-components=1 && \
+  rm /tmp/ps5.tar.gz
+
+FROM europe-west1-docker.pkg.dev/extender-426409/extender-public-registry/extender-wine-env:2.0.1
+
+ARG PS5_SDK_VERSION
+ARG PS5_SDK
+ENV PS5_SDK_VERSION=${PS5_SDK_VERSION}
+ENV PS5_SDK=${PS5_SDK}
+
+COPY --from=build ${PS5_SDK} ${PS5_SDK}
