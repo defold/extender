@@ -1,5 +1,6 @@
 package com.defold.extender.services;
 
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.TestUtils;
 import com.defold.extender.cache.CacheEntry;
@@ -319,7 +320,7 @@ public class DataCacheServiceTest {
     private void assertRefusedWithoutWriting(DataCacheService dataCacheService, String key, String path) throws IOException {
         List<String> filesBefore = listFiles();
         assertAll(
-                () -> assertThrows(ExtenderException.class, () -> getCachedFile(dataCacheService, key, path)),
+                () -> assertThrows(BuildFailedException.class, () -> getCachedFile(dataCacheService, key, path)),
                 () -> assertEquals(filesBefore, listFiles()));
     }
 
@@ -373,7 +374,7 @@ public class DataCacheServiceTest {
         ByteArrayOutputStream answer = new ByteArrayOutputStream();
 
         assertAll(
-                () -> assertThrows(ExtenderException.class, () -> dataCacheService.queryCache(new ByteArrayInputStream(query), answer)),
+                () -> assertThrows(BuildFailedException.class, () -> dataCacheService.queryCache(new ByteArrayInputStream(query), answer)),
                 () -> assertEquals("", answer.toString()));
     }
 

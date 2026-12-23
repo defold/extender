@@ -1,5 +1,6 @@
 package com.defold.extender.services;
 
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.SandboxedPath;
 import com.defold.extender.cache.CacheEntry;
@@ -168,13 +169,13 @@ public class DataCacheService {
 
     private void verifyCacheEntry(CacheEntry entry) throws ExtenderException {
         if (StringUtils.isBlank(entry.getPath())) {
-            throw new ExtenderException("Corrupt cache info JSON file, missing 'path' field");
+            throw new BuildFailedException("Corrupt cache info JSON file, missing 'path' field");
         }
         if (StringUtils.isBlank(entry.getKey())) {
-            throw new ExtenderException("Corrupt cache info JSON file, missing 'key' field");
+            throw new BuildFailedException("Corrupt cache info JSON file, missing 'key' field");
         }
         if (! CACHE_KEY_RE.matcher(entry.getKey()).matches()) {
-            throw new ExtenderException(String.format("Corrupt cache info JSON file, invalid key '%s'", entry.getKey()));
+            throw new BuildFailedException(String.format("Corrupt cache info JSON file, invalid key '%s'", entry.getKey()));
         }
     }
 

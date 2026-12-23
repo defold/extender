@@ -259,7 +259,7 @@ public class ExtenderController {
                     buildEnvDescription = ExtenderUtil.getSdksForPlatform(platform, mappings);
                 } catch(ExtenderException exc) {
                     if (instanceType.equals(InstanceType.FRONTEND_ONLY)) {
-                        throw new VersionNotSupportedException(sdkVersion);
+                        throw exc instanceof BuildFailedException ? new VersionNotSupportedException(sdkVersion) : exc;
                     }
                 } catch (NullPointerException exc) {
                     throw new PlatformNotSupportedException(platform);

@@ -277,7 +277,7 @@ final class R8RulePolicy {
     }
 
     private static ExtenderException blockedDirective(String source, int line, String directive) {
-        return new ExtenderException(String.format(
+        return new BuildFailedException(String.format(
                 "R8 rule file %s:%d uses forbidden filesystem directive %s",
                 source,
                 line,

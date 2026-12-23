@@ -21,6 +21,7 @@ import com.defold.extender.process.JobFiles;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.ExtenderUtil;
 import com.defold.extender.TemplateExecutor;
+import com.defold.extender.process.CommandFailedException;
 import com.defold.extender.process.ProcessExecutor;
 import com.defold.extender.process.SandboxPolicy;
 import com.defold.extender.services.NuGetCacheService;
@@ -153,6 +154,18 @@ public class CSharpBuilder {
         return String.format("%s%s%s", prefix, name, suffix);
     }
 
+    // dotnet publish exits with 1 both for code that does not compile and for a restore that cannot
+    // reach NuGet. The packages are the server's choice, so a failing restore is not the client's.
+    // _IsPublishing adds the runtime pack that publish restores and a plain restore leaves out
+    private void requireRestore(File project, String csplatform, SandboxPolicy policy) throws IOException, InterruptedException, ExtenderException {
+        try {
+            processExecutor.execute(List.of(DOTNET_ROOT + "/dotnet", "msbuild", project.getAbsolutePath(), "-nologo", "-t:Restore",
+                "-p:_IsPublishing=true", "-p:Configuration=Release", "-p:RuntimeIdentifier=" + csplatform), policy);
+        } catch (CommandFailedException e) {
+            throw new ExtenderException(e, processExecutor.getOutput());
+        }
+    }
+
     private File runDotnet(File project, String platform) throws IOException, InterruptedException, ExtenderException {
 
         if (DOTNET_ROOT == null) {
@@ -181,7 +194,14 @@ public class CSharpBuilder {
             NuGetCacheService.current().awaitWarm(csplatform);
         }
         SandboxPolicy policy = dotnetPolicy(perJobCache, sharedCache, new File(this.outputDir, ".dotnet"));
-        ProcessExecutor.executeCommands(processExecutor, commands, null, policy); // in parallel
+        try {
+            ProcessExecutor.executeCommands(processExecutor, commands, null, policy); // in parallel
+        } catch (CommandFailedException e) {
+            if (e.isToolError()) {
+                requireRestore(project, csplatform, policy);
+            }
+            throw e;
+        }
 
         String name = outputName;
         if (name.startsWith("lib"))

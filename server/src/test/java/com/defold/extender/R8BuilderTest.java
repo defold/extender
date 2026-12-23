@@ -349,6 +349,7 @@ public class R8BuilderTest {
                 ExtenderException.class,
                 () -> builder.build(List.of(), Map.of(), aaptRules, null));
 
+        assertTrue(exception instanceof BuildFailedException);
         assertTrue(exception.getMessage().contains("forbidden filesystem directive"));
         assertFalse(commandExecuted[0]);
     }

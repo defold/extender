@@ -137,6 +137,10 @@ public class DefoldSDKServiceTest {
                 .willReturn(aResponse()
                         .withStatus(503)));
 
+        stubFor(get(urlEqualTo("/mappings_unavailable.json"))
+                .willReturn(aResponse()
+                        .withStatus(503)));
+
         stubFor(get(urlEqualTo("/platform_sdk_mapping.json"))
                 .willReturn(aResponse()
                         .withStatus(200)
@@ -442,6 +446,22 @@ public class DefoldSDKServiceTest {
     public void unreachableSdkServerIsNotABuildFailure() throws IOException {
         ExtenderException exc = getSdkFailure("http://localhost:1/%s.zip", "test_sdk");
         assertFalse(exc instanceof BuildFailedException);
+    }
+
+    private static ExtenderException getMappingsFailure(String hash) throws IOException {
+        DefoldSdkServiceConfiguration conf = DefoldSdkServiceConfiguration.builder()
+            .location(DefoldSDKServiceTest.configuration.getLocation())
+            .cacheSize(0)
+            .mappingsUrls(Map.of(DefoldSdkServiceConfiguration.DEFAULT_URL_KEY, List.of("http://localhost:" + serverPort + "/%s.json")))
+            .build();
+        DefoldSdkService sdkService = new DefoldSdkService(conf, new SimpleMeterRegistry());
+        return assertThrows(ExtenderException.class, () -> sdkService.getPlatformSdkMappings(hash, PLATFORM));
+    }
+
+    @Test
+    public void onlyMissingMappingsAreABuildFailure() throws IOException {
+        assertInstanceOf(BuildFailedException.class, getMappingsFailure("mappings_unknown"));
+        assertFalse(getMappingsFailure("mappings_unavailable") instanceof BuildFailedException);
     }
 
     @Test

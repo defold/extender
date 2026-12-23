@@ -23,11 +23,13 @@ import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import com.defold.extender.log.Markers;
 import com.defold.extender.progress.BuildProgressService;
+import com.defold.extender.progress.ProgressReporter;
 import com.defold.extender.remote.RemoteEngineBuilder;
 import com.defold.extender.remote.RemoteHostConfiguration;
 import com.defold.extender.services.DataCacheService;
@@ -51,6 +53,9 @@ public class ExtenderControllerErrorHandlingTest {
     private final ListAppender<ILoggingEvent> appender = new ListAppender<>();
     private Logger logger;
     private DataCacheService dataCacheService;
+    private DefoldSdkService defoldSdkService;
+    private final BuildProgressService buildProgressService = mock(BuildProgressService.class);
+    private ExtenderController controller;
     private MockMvc mockMvc;
 
     @BeforeEach
@@ -60,8 +65,9 @@ public class ExtenderControllerErrorHandlingTest {
         logger.addAppender(appender);
 
         dataCacheService = mock(DataCacheService.class);
-        ExtenderController controller = new ExtenderController(
-                mock(DefoldSdkService.class),
+        defoldSdkService = mock(DefoldSdkService.class);
+        controller = new ExtenderController(
+                defoldSdkService,
                 dataCacheService,
                 mock(UserUpdateService.class),
                 new SimpleMeterRegistry(),
@@ -69,7 +75,7 @@ public class ExtenderControllerErrorHandlingTest {
                 mock(RemoteEngineBuilder.class),
                 mock(RemoteHostConfiguration.class),
                 mock(HealthReporterService.class),
-                mock(BuildProgressService.class),
+                buildProgressService,
                 false,
                 "1024mb",
                 jobResultLocation.getAbsolutePath());
@@ -131,5 +137,22 @@ public class ExtenderControllerErrorHandlingTest {
         assertEquals(Level.ERROR, event.getLevel());
         assertTrue(event.getMarkerList().contains(Markers.SERVER_ERROR));
         assertNotNull(event.getThrowableProxy());
+    }
+
+    @Test
+    public void onlyAnUnknownVersionIsUnsupportedOnAFrontend() throws Exception {
+        ReflectionTestUtils.setField(controller, "instanceType", ExtenderController.InstanceType.FRONTEND_ONLY);
+        when(dataCacheService.getCachedFiles(any(File.class))).thenReturn(new DataCacheService.DataCacheServiceInfo());
+        when(dataCacheService.cacheFiles(any(File.class))).thenReturn(new DataCacheService.DataCacheServiceInfo());
+        when(buildProgressService.register(any())).thenReturn(ProgressReporter.NOOP);
+        when(defoldSdkService.getPlatformSdkMappings(any(), any()))
+                .thenThrow(new BuildFailedException("no mappings"))
+                .thenThrow(new ExtenderException("storage is down"));
+
+        mockMvc.perform(multipart("/build_async/x86_64-linux/abc").file(someUpload())).andExpect(status().isNotImplemented());
+        assertEquals(Level.WARN, lastEvent().getLevel());
+
+        mockMvc.perform(multipart("/build_async/x86_64-linux/abc").file(someUpload())).andExpect(status().isInternalServerError());
+        assertEquals(Level.ERROR, lastEvent().getLevel());
     }
 }

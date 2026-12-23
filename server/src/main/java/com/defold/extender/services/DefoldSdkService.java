@@ -189,7 +189,7 @@ public class DefoldSdkService {
                         try (ClientHttpResponse response = doRequestWithRedirects(sdkURI, HttpMethod.HEAD, configuration.getMaxRedirectCount())) {
                             HttpStatusCode status = response.getStatusCode();
                             if (status != HttpStatus.OK) {
-                                sdkMissing &= status == HttpStatus.NOT_FOUND || status == HttpStatus.FORBIDDEN;
+                                sdkMissing &= isNotFound(status);
                                 LOGGER.info("The given sdk does not exist: {} {}", url, status.toString());
                                 continue;
                             } else {
@@ -366,6 +366,11 @@ public class DefoldSdkService {
         return (JSONObject)parser.parse(new FileReader(Path.of(getLocalSdk().toFile().getAbsolutePath(), "platform.sdks.json").toFile()));
     }
 
+    // storages that do not list their content answer 403 for a missing object
+    private static boolean isNotFound(HttpStatusCode status) {
+        return status == HttpStatus.NOT_FOUND || status == HttpStatus.FORBIDDEN;
+    }
+
     private CompletableFuture<JSONObject> downloadSdkMappings(String cacheId, String hash, List<String> urlPatterns) {
         return CompletableFuture.supplyAsync(() -> {
             JSONObject result = null;
@@ -375,12 +380,14 @@ public class DefoldSdkService {
                 }
             }
             if (result == null) {
+                boolean mappingsMissing = true;
                 for (String url_pattern : urlPatterns) {
                     try {
                         URI url = URI.create(String.format(url_pattern, hash));
                         try (ClientHttpResponse response = doRequestWithRedirects(url, HttpMethod.GET, configuration.getMaxRedirectCount())) {
                             HttpStatusCode responseCode = response.getStatusCode();
                             if (responseCode != HttpStatus.OK) {
+                                mappingsMissing &= isNotFound(responseCode);
                                 LOGGER.info("The given sdk does not exist: {} {}", url, responseCode.toString());
                                 continue;
                             }
@@ -394,8 +401,12 @@ public class DefoldSdkService {
                             break;
                         }
                     } catch(IOException|ParseException exc) {
+                        mappingsMissing = false;
                         LOGGER.error(String.format("Error during loading sdk mappings for %s", hash), exc);
                     }
+                }
+                if (result == null && !mappingsMissing) {
+                    throw new CompletionException(new IOException("No source of the platform sdks mappings is reachable for " + hash));
                 }
             }
             if (result != null) {
@@ -414,17 +425,15 @@ public class DefoldSdkService {
         try {
             JSONObject result = operation.get();
             if (result == null) {
-                String msg = String.format("Cannot find or parse platform sdks mappings for hash: %s", hash);
-                LOGGER.error(msg);
-                throw new ExtenderException(msg);
+                throw new BuildFailedException(String.format("Cannot find platform sdks mappings for hash: %s", hash));
             }
             return result;
         } catch (InterruptedException|ExecutionException exc) {
-            LOGGER.error(String.format("Mappings downloading %s was interrupted", hash), exc);
+            LOGGER.error(String.format("Mappings downloading %s failed", hash), exc);
+            throw new ExtenderException(exc, String.format("Cannot download platform sdks mappings for hash: %s", hash));
         } finally {
             mappingsDownloadOperationCache.remove(cacheId);
         }
-        throw new ExtenderException(String.format("Cannot find platform sdks mappings for hash: %s", hash));
     }
 
     public JSONObject getPlatformSdkMappings(String hash, String platform) throws IOException, ExtenderException, ParseException {

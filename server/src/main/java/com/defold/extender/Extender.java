@@ -198,7 +198,7 @@ class Extender {
         this.outputFiles = new ArrayList<>();
 
         // Read config from SDK
-        this.config = Extender.loadYaml(builder.jobDirectory, new File(builder.sdk.getPath() + "/extender/build.yml"), Configuration.class);
+        this.config = Extender.loadSdkYaml(builder.jobDirectory, new File(builder.sdk.getPath() + "/extender/build.yml"), Configuration.class);
 
         // Read the app manifest from the upload folder
         Collection<File> allFiles = FileUtils.listFiles(builder.uploadDirectory, null, true);
@@ -238,7 +238,7 @@ class Extender {
                 }
                 LOGGER.info("Using base variant: " + baseVariant);
 
-                baseVariantManifest = Extender.loadYaml(builder.jobDirectory, baseVariantFile, AppManifestConfiguration.class);
+                baseVariantManifest = Extender.loadSdkYaml(builder.jobDirectory, baseVariantFile, AppManifestConfiguration.class);
             }
         }
         if (config.platforms.get(builder.platform) == null) {
@@ -399,6 +399,15 @@ class Extender {
     private static int countLines(String str) {
        String[] lines = str.split("\r\n|\r|\n");
        return lines.length;
+    }
+
+    // The files of the SDK are not the client's, so one that does not parse is a server fault
+    private static <T> T loadSdkYaml(File root, File manifest, Class<T> type) throws IOException, ExtenderException {
+        try {
+            return loadYaml(root, manifest, type);
+        } catch (BuildFailedException e) {
+            throw new ExtenderException(e, e.getOutput());
+        }
     }
 
     static <T> T loadYaml(File root, File manifest, Class<T> type) throws IOException, ExtenderException {
