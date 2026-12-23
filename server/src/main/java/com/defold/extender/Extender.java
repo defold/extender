@@ -409,8 +409,7 @@ class Extender {
         }
 
         // checks the types: these contexts are merged later, together with the client's
-        ExtenderUtil.mergeMaps(Map.of(), config.context);
-        ExtenderUtil.mergeMaps(this.platformConfig.context, this.platformVariantConfig.context);
+        ExtenderUtil.mergeContexts(ExtenderUtil.mergeContexts(Map.of(), this.platformConfig.context), this.platformVariantConfig.context);
     }
 
     // The files of the SDK are not the client's, so one that does not parse is a server fault

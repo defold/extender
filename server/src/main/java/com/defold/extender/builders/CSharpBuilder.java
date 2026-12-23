@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -25,6 +26,7 @@ import tools.jackson.databind.ObjectMapper;
 import com.defold.extender.process.JobFiles;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.ExtenderUtil;
+import com.defold.extender.SandboxedPath;
 import com.defold.extender.TemplateExecutor;
 import com.defold.extender.process.CommandFailedException;
 import com.defold.extender.process.ProcessExecutor;
@@ -39,7 +41,11 @@ public class CSharpBuilder {
 
     // the packages were looked up, but do not exist or do not fit together
     private static final Set<String> PROJECT_RESTORE_ERRORS = Set.of(
+        "NU1008", "NU1009", "NU1010", "NU1011", "NU1013", // central package management
         "NU1101", "NU1102", "NU1103", "NU1107", "NU1108", "NU1202", "NU1605");
+    // the packages the .NET SDK adds to every NativeAOT build, no extension chooses them
+    private static final Pattern SDK_PACKAGES = Pattern.compile(
+        "(?i)(runtime\\..*|Microsoft\\.(DotNet\\.ILCompiler|NET\\.ILLink\\.Tasks|(NETCore|AspNetCore)\\.App\\..*))");
 
     private List<String>        engineLibs;
     private File                sourceDir;
@@ -172,7 +178,8 @@ public class CSharpBuilder {
         JobFiles.requireWithin(jobDir, assetsFile);
         try {
             for (JsonNode log : new ObjectMapper().readTree(Files.readAllBytes(assetsFile.toPath())).path("logs")) {
-                if (log.path("level").asText().equals("Error") && !PROJECT_RESTORE_ERRORS.contains(log.path("code").asText())) {
+                if (log.path("level").asText().equals("Error") && (!PROJECT_RESTORE_ERRORS.contains(log.path("code").asText())
+                        || SDK_PACKAGES.matcher(log.path("libraryId").asText()).matches())) {
                     return true;
                 }
             }
@@ -211,10 +218,14 @@ public class CSharpBuilder {
             NuGetCacheService.current().awaitWarm(csplatform);
         }
         SandboxPolicy policy = dotnetPolicy(perJobCache, sharedCache, new File(this.outputDir, ".dotnet"));
+        // the source directory is the uploaded extension, which may bring the file of a local build
+        File assetsFile = new File(sourceDir, "obj/project.assets.json");
+        SandboxedPath.assertWithin(jobDir(), assetsFile);
+        Files.deleteIfExists(assetsFile.toPath());
         try {
             ProcessExecutor.executeCommands(processExecutor, commands, null, policy); // in parallel
         } catch (CommandFailedException e) {
-            if (e.isToolError() && isServerRestoreFailure(jobDir(), new File(sourceDir, "obj/project.assets.json"))) {
+            if (e.isToolError() && isServerRestoreFailure(jobDir(), assetsFile)) {
                 throw new ExtenderException(e, processExecutor.getOutput());
             }
             throw e;

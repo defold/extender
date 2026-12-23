@@ -644,36 +644,47 @@ public class SwiftPackageManagerService {
      * The archive URL a checked-out manifest declares for a binary target, or null. Manifests
      * are Swift code, but binary targets are spelled with literal name and url (the checksum
      * forces a literal anyway), which is what is looked for. An interpolated url is no literal.
+     * The failure names the checksum of the declaration SwiftPM used, which rules out the ones
+     * in comments and in manifests for other tools versions; null when several still remain.
      */
-    static String findArtifactUrlInCheckouts(File clonedSourcesDir, String targetName) throws IOException {
+    static String findArtifactUrlInCheckouts(File clonedSourcesDir, String targetName, String failure) throws IOException {
         File checkouts = new File(clonedSourcesDir, "checkouts");
         File[] packages = checkouts.listFiles(File::isDirectory);
         if (packages == null) {
             return null;
         }
         Pattern declaration = Pattern.compile(
-            "\\.binaryTarget\\(\\s*name:\\s*\"" + Pattern.quote(targetName) + "\"\\s*,\\s*url:\\s*\"([^\"\\\\]+)\"");
+            "\\.binaryTarget\\(\\s*name:\\s*\"" + Pattern.quote(targetName) + "\"\\s*,\\s*url:\\s*\"([^\"\\\\]+)\"(?:\\s*,\\s*checksum:\\s*\"([^\"]+)\")?");
+        Set<String> urls = new HashSet<>();
         for (File pkg : packages) {
-            File manifest = new File(pkg, "Package.swift");
-            if (!manifest.isFile()) {
+            // SwiftPM may have used a version-specific manifest
+            File[] manifests = pkg.listFiles((dir, name) -> name.equals("Package.swift") || name.matches("Package@swift-.*\\.swift"));
+            if (manifests == null) {
                 continue;
             }
-            // a checked-out package is untrusted code that just ran with RWX on this tree (the
-            // manifest itself, or a plugin it declares); it may have replaced its own manifest
-            // with a link to an arbitrary host path, so this server-side read must not follow it
-            Path real;
-            try {
-                real = JobFiles.requireWithin(checkouts, manifest).toPath();
-            } catch (IOException e) {
-                LOGGER.warn("Refusing to read {}: {}", manifest, e.getMessage());
-                continue;
-            }
-            Matcher matcher = declaration.matcher(Files.readString(real));
-            if (matcher.find()) {
-                return matcher.group(1);
+            for (File manifest : manifests) {
+                // a checked-out package is untrusted code that just ran with RWX on this tree (the
+                // manifest itself, or a plugin it declares); it may have replaced its own manifest
+                // with a link to an arbitrary host path, so this server-side read must not follow it
+                Path real;
+                try {
+                    real = JobFiles.requireWithin(checkouts, manifest).toPath();
+                } catch (IOException e) {
+                    LOGGER.warn("Refusing to read {}: {}", manifest, e.getMessage());
+                    continue;
+                }
+                if (!Files.isRegularFile(real)) {
+                    continue;
+                }
+                Matcher matcher = declaration.matcher(Files.readString(real));
+                while (matcher.find()) {
+                    if (matcher.group(2) == null || failure.contains(matcher.group(2))) {
+                        urls.add(matcher.group(1));
+                    }
+                }
             }
         }
-        return null;
+        return urls.size() == 1 ? urls.iterator().next() : null;
     }
 
     /**
@@ -778,7 +789,7 @@ public class SwiftPackageManagerService {
                         // the cache is shared with every concurrent build of this Xcode
                         // version, so nothing wider than the one archive may be evicted
                         throw new ExtenderException(String.format("The cached archive of Swift binary target %s does not "
-                            + "match the checksum its manifest declares, and the manifest does not spell the archive URL "
+                            + "match the checksum its manifest declares, and the manifests do not spell one archive URL "
                             + "as a literal next to the target name, so it cannot be fetched again:\n%s", targetName, failure));
                     }
                     addArtifact(artifacts, new BinaryArtifact(url, targetName));
@@ -877,7 +888,7 @@ public class SwiftPackageManagerService {
             }
             lastFailure = failure;
             ResolveRounds.Next next = rounds.afterFailure(failure,
-                targetName -> findArtifactUrlInCheckouts(clonedSourcesDir, targetName));
+                targetName -> findArtifactUrlInCheckouts(clonedSourcesDir, targetName, failure));
             LOGGER.info("Swift package round {} named {} new repositories and {} new binary artifacts ({} s elapsed): {}",
                 round, rounds.newRepos, rounds.newArtifacts, (System.currentTimeMillis() - start) / 1000, next);
             if (next == ResolveRounds.Next.FAIL) {

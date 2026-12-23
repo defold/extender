@@ -279,15 +279,25 @@ public class SwiftPackageManagerServiceTest {
             + "    .binaryTarget(name: \"Sentry-Dynamic\", url: \"https://example.com/Dynamic.zip\", checksum: \"cd\"),\n"
             + "    .binaryTarget(name: \"Local\", path: \"Local.xcframework\")])\n");
         assertEquals("https://github.com/getsentry/sentry-cocoa/releases/download/9.18.0/Sentry.xcframework.zip",
-            SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry"));
-        assertEquals("https://example.com/Dynamic.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry-Dynamic"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Local"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Other"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(new File(dir, "nowhere"), "Sentry"));
+            SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"));
+        assertEquals("https://example.com/Dynamic.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry-Dynamic", "manifest (ab) (cd)"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Local", "manifest (ab) (cd)"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Other", "manifest (ab) (cd)"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(new File(dir, "nowhere"), "Sentry", "manifest (ab) (cd)"));
 
         Files.writeString(new File(pkg, "Package.swift").toPath(),
             "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/\\(version)/Sentry.zip\", checksum: \"ab\")\n");
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry"), "interpolated url");
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"), "interpolated url");
+
+        Files.writeString(new File(pkg, "Package.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\")\n");
+        Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\")\n");
+        assertEquals("https://example.com/1.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"));
+        Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/2.zip\")\n");
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"), "two different archives");
+        Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/2.zip\", checksum: \"ab\")\n"
+            + "    // .binaryTarget(name: \"Sentry\", url: \"https://example.com/0.zip\", checksum: \"ef\")\n");
+        Files.writeString(new File(pkg, "Package.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\", checksum: \"ee\")\n");
+        assertEquals("https://example.com/2.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab)"));
     }
 
     @Test
@@ -303,7 +313,7 @@ public class SwiftPackageManagerServiceTest {
         pkg.mkdirs();
         Files.createSymbolicLink(new File(pkg, "Package.swift").toPath(), new File(outside, "secret").toPath());
 
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"));
     }
 
     @Test
