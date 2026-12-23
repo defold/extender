@@ -24,6 +24,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import com.defold.extender.process.JobFiles;
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.ExtenderUtil;
 import com.defold.extender.SandboxedPath;
@@ -46,6 +47,8 @@ public class CSharpBuilder {
     // the packages the .NET SDK adds to every NativeAOT build, no extension chooses them
     private static final Pattern SDK_PACKAGES = Pattern.compile(
         "(?i)(runtime\\..*|Microsoft\\.(DotNet\\.ILCompiler|NET\\.ILLink\\.Tasks|(NETCore|AspNetCore)\\.App\\..*))");
+
+    private static final String UNKNOWN_PLATFORM = "unknown_platform";
 
     private List<String>        engineLibs;
     private File                sourceDir;
@@ -144,7 +147,7 @@ public class CSharpBuilder {
         if (platform.equals("x86_64-ios"))      return "ios-x64";
         if (platform.equals("arm64-ios"))       return "ios-arm64";
         if (platform.equals("arm64_sim-ios"))   return "iossimulator-arm64";
-        return "unknown_platform";
+        return UNKNOWN_PLATFORM;
     }
 
     private static String getLibName(String platform, String name) {
@@ -194,11 +197,15 @@ public class CSharpBuilder {
 
     private File runDotnet(File project, String platform) throws IOException, InterruptedException, ExtenderException {
 
+        String csplatform = convertPlatform(this.platform);
+        if (csplatform.equals(UNKNOWN_PLATFORM)) {
+            throw new BuildFailedException("C# extensions are not supported on " + this.platform);
+        }
+
         if (DOTNET_ROOT == null) {
             throw new ExtenderException("DOTNET_ROOT is not setup correctly! Cannot build C#.");
         }
 
-        String csplatform = convertPlatform(this.platform);
         String cmd = String.format("%s/dotnet publish --nologo -c Release -r %s ", DOTNET_ROOT, csplatform);
         cmd += project.getAbsolutePath();
 

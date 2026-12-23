@@ -846,12 +846,4 @@ public class SwiftPackageManagerServiceTest {
         assertFalse(SwiftPackageManagerService.isOlderXcode("27.1", null));
         assertFalse(SwiftPackageManagerService.buildFailure("error: x", true) instanceof BuildFailedException);
     }
-
-    @Test
-    public void testDamagedMirrorIsTheServersFailure() {
-        String failure = "xcodebuild: error: " + SwiftPackageManagerService.RESOLUTION_FAILED_MARKER + ":\n"
-            + "  Failed to clone repository %s:\n    fatal: early EOF\n";
-        assertFalse(SwiftPackageManagerService.buildFailure(failure.formatted("https://github.com/acme/Pkg.git"), false) instanceof BuildFailedException);
-        assertTrue(SwiftPackageManagerService.buildFailure(failure.formatted("git@github.com:acme/Pkg.git"), false) instanceof BuildFailedException);
-    }
 }

@@ -901,8 +901,6 @@ public class SwiftPackageManagerService {
     }
 
     private static final String HTTPS_REFUSED_MARKER = "transport 'https' not allowed";
-    // every https repository is cloned from its mirror, so this is a damaged mirror
-    private static final String CLONE_FAILED_MARKER = "Failed to clone repository https://";
     // git's own message; submodules are not mirrored, so a package that has them cannot be built here
     private static final String SUBMODULE_CLONE_MARKER = "into submodule path";
     // a plain http archive is the manifest's fault, one that is not a valid archive the publisher's
@@ -912,10 +910,10 @@ public class SwiftPackageManagerService {
     /**
      * Whether a final round still asked for an https repository or archive. Everything the log
      * names is mirrored or cached before the next round, so the discovery missed it (SwiftPM
-     * words its messages differently, say) or the copy is damaged, and the project is not at fault.
+     * words its messages differently, say) and the project is not at fault.
      */
     static boolean discoveryFailed(String output) {
-        return ((output.contains(HTTPS_REFUSED_MARKER) || output.contains(CLONE_FAILED_MARKER)) && !output.contains(SUBMODULE_CLONE_MARKER))
+        return (output.contains(HTTPS_REFUSED_MARKER) && !output.contains(SUBMODULE_CLONE_MARKER))
             || BLOCKED_ARTIFACT_PATTERN.matcher(output).find();
     }
 
