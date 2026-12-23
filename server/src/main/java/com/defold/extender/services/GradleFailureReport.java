@@ -33,6 +33,8 @@ final class GradleFailureReport {
         // the module offers no variant the build can use, or the version constraints conflict
         "org.gradle.internal.component.resolution.failure.exception.AbstractResolutionFailureException",
         "org.gradle.internal.resolve.ArtifactNotFoundException",
+        // a support library era artifact Jetifier cannot rewrite
+        "com.android.tools.build.jetifier.processor.transform.bytecode.AmbiguousStringJetifierException",
         // the build script is a fixed template, so one that does not evaluate fails on the
         // dependencies or repositories an extension put into it
         "org.gradle.api.IllegalDependencyNotation",
