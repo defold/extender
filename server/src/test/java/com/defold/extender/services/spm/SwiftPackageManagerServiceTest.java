@@ -531,6 +531,7 @@ public class SwiftPackageManagerServiceTest {
             + "fatal: clone of 'https://github.com/a/sub' into submodule path '/job/checkouts/b/sub' failed",
         "  failed downloading 'http://example.com/A.zip' which is required by binary target 'A'",
         "  failed extracting 'https://example.com/A.zip' which is required by binary target 'A': invalid archive",
+        "  invalid archive returned from 'https://example.com/A.zip' which is required by binary target 'A'",
         "checksum of downloaded artifact of binary target 'A' (ab) does not match checksum specified by the manifest (cd)"
     })
     public void testGraphOrCodeFailureIsABuildFailure(String output) {

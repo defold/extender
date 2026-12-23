@@ -29,8 +29,12 @@ final class GradleFailureReport {
         "org.gradle.internal.resolve.ModuleVersionNotFoundException",
         // the module offers no variant the build can use, or the version constraints conflict
         "org.gradle.internal.component.resolution.failure.exception.AbstractResolutionFailureException",
+        "org.gradle.internal.resolve.ArtifactNotFoundException",
+        "org.gradle.api.internal.artifacts.repositories.InsecureProtocolException",
         // the build script is a fixed template, so one that does not evaluate fails on the
         // dependencies or repositories an extension put into it
+        "org.gradle.api.IllegalDependencyNotation",
+        "org.gradle.api.UnknownProjectException",
         "groovy.lang.MissingMethodException",
         "groovy.lang.MissingPropertyException",
         "org.codehaus.groovy.control.CompilationFailedException");
@@ -38,6 +42,8 @@ final class GradleFailureReport {
     // a repository that could not be read: Gradle reports a module as missing only when every
     // repository answered, so these never come with a project error that is certain
     private static final Set<String> INFRASTRUCTURE_TYPES = Set.of(
+        // the plugins of the template, the errors of an extension's own lines come without it
+        "org.gradle.api.ProjectConfigurationException",
         "org.gradle.api.resources.ResourceException",
         "java.io.IOException");
 

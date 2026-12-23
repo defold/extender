@@ -459,6 +459,14 @@ public class CocoaPodsService {
         return e;
     }
 
+    private String runPodInstall(File workingDir, Path cacheDir, List<String> options) throws ExtenderException {
+        List<String> args = new ArrayList<>(List.of("pod", "install", "--verbose"));
+        args.addAll(options);
+        return ProcessUtils.execCommand(args, workingDir, Map.of("CP_HOME_DIR", cacheDir.toString(),
+            "COCOAPODS_CDN_MAX_CONCURRENCY", String.valueOf(maxPodCDNConcurrency)),
+            podPolicy(cacheDir));
+    }
+
     // Named for the shared-cache path, where the caller holds podCacheLock's write lock for this whole call.
     // Also used, unlocked, by installPodsIsolated() to run against a private cache clone that
     // only this build can see, in which case no lock is needed here at all.
@@ -474,15 +482,18 @@ public class CocoaPodsService {
         File dir = podFile.getParentFile();
         String log;
         try {
-            log = ProcessUtils.execCommand(List.of(
-                    "pod",
-                    "install",
-                    "--verbose"
-                ), workingDir, Map.of("CP_HOME_DIR", cacheDir.toString(),
-                "COCOAPODS_CDN_MAX_CONCURRENCY", String.valueOf(maxPodCDNConcurrency)),
-                podPolicy(cacheDir));
+            log = runPodInstall(workingDir, cacheDir, List.of());
         } catch (ExtenderException e) {
-            throw podInstallFailure(e);
+            if (!(podInstallFailure(e) instanceof BuildFailedException)) {
+                throw e;
+            }
+            // the cached spec index may be older than the version the project asks for
+            LOGGER.info("No spec satisfies the Podfile, updating the spec repos and retrying");
+            try {
+                log = runPodInstall(workingDir, cacheDir, List.of("--repo-update"));
+            } catch (ExtenderException retryFailure) {
+                throw podInstallFailure(retryFailure);
+            }
         }
         LOGGER.debug("\n" + log);
 

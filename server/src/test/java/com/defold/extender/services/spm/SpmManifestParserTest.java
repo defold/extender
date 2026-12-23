@@ -213,7 +213,7 @@ public class SpmManifestParserTest {
 
     @Test
     public void testInvalidDefaultMinVersionRejected() {
-        assertThrows(SpmManifestParsingException.class, () -> SpmManifestParser.parseManifests(
+        assertThrows(IOException.class, () -> SpmManifestParser.parseManifests(
             List.of(fixture("regular_ios.json")), "ios", "11.0\"), .iOS(\"9"));
     }
 

@@ -57,6 +57,9 @@ public class SpmPrefetchFailureTest {
         assertTrue(SwiftPackageManagerService.archiveIsUnavailable(
             new PrefetchResult(SwiftPackageManagerService.CURL_FILE_TOO_LARGE,
                 curlOutput("curl: (63) Exceeded the maximum allowed file size", "200"))));
+        assertTrue(SwiftPackageManagerService.archiveIsUnavailable(
+            new PrefetchResult(SwiftPackageManagerService.CURL_UNSUPPORTED_PROTOCOL,
+                curlOutput("curl: (1) Protocol \"http\" disabled (in redirect)", "302"))));
     }
 
     @Test

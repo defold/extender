@@ -133,6 +133,8 @@ public class SwiftPackageManagerService {
     static final Set<Integer> XCODEBUILD_PROJECT_FAILURES = Set.of(65, 74);
     // CURLE_FILESIZE_EXCEEDED: the archive is larger than --max-filesize
     static final int CURL_FILE_TOO_LARGE = 63;
+    // CURLE_UNSUPPORTED_PROTOCOL: the archive URL redirects to something other than https
+    static final int CURL_UNSUPPORTED_PROTOCOL = 1;
     private static final Duration PROBE_TIMEOUT = Duration.ofSeconds(30);
     // a redirect from https to http is not followed
     private static final HttpClient PROBE_CLIENT = HttpClient.newBuilder()
@@ -298,12 +300,12 @@ public class SwiftPackageManagerService {
                     mirrorsDir, processEnv);
             } catch (ExtenderException e) {
                 if (isIOS) {
-                    rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir);
+                    rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir, xcodeVersion);
                 }
                 throw e;
             }
             if (isIOS) {
-                rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir);
+                rejectAssetCatalogsBeforeXcode27(spmBuildState, developerDir, xcodeVersion);
             }
         } finally {
             cacheLock.readLock().unlock();
@@ -547,7 +549,7 @@ public class SwiftPackageManagerService {
         boolean added = repo == null;
         if (added) {
             if (repos.size() >= MAX_MIRRORED_PACKAGES) {
-                throw new ExtenderException(String.format(
+                throw new BuildFailedException(String.format(
                     "The Swift package graph pulls in more than %d repositories, which is not supported",
                     MAX_MIRRORED_PACKAGES));
             }
@@ -670,7 +672,7 @@ public class SwiftPackageManagerService {
             return false;
         }
         if (artifacts.size() >= MAX_BINARY_ARTIFACTS) {
-            throw new ExtenderException(String.format(
+            throw new BuildFailedException(String.format(
                 "The Swift package graph declares more than %d binary targets, which is not supported",
                 MAX_BINARY_ARTIFACTS));
         }
@@ -826,10 +828,11 @@ public class SwiftPackageManagerService {
                 if (!forceRefresh) {
                     throw e;
                 }
-                // the refresh was a guess; a mirror that cannot be updated must not replace
-                // the failure that actually stopped the build
+                // the client gets the failure that actually stopped the build. Whether an up to
+                // date mirror would have fixed it is unknown when the forge cannot be reached
                 LOGGER.info("Refreshing the Swift package mirrors failed: {}", e.getMessage());
-                throw buildFailure(lastFailure);
+                ExtenderException failure = buildFailure(lastFailure);
+                throw e instanceof BuildFailedException ? failure : new ExtenderException(failure.getOutput());
             }
             prefetchArtifacts(rounds.artifacts.values(), artifactsDir, buildState, processEnv, rounds.evictArtifacts);
             rounds.evictArtifacts.clear();
@@ -856,9 +859,9 @@ public class SwiftPackageManagerService {
     private static final String HTTPS_REFUSED_MARKER = "transport 'https' not allowed";
     // git's own message; submodules are not mirrored, so a package that has them cannot be built here
     private static final String SUBMODULE_CLONE_MARKER = "into submodule path";
-    // a plain http archive is the manifest's fault, one that does not extract is the publisher's
+    // a plain http archive is the manifest's fault, one that is not a valid archive the publisher's
     private static final Pattern BLOCKED_ARTIFACT_PATTERN = Pattern.compile(
-        "^(?!.*failed extracting)(?!.*'http://).*required by binary target", Pattern.MULTILINE);
+        "^(?!.*(?:failed extracting|invalid archive returned))(?!.*'http://).*required by binary target", Pattern.MULTILINE);
 
     /**
      * Whether a final round still asked for an https repository or archive. Everything the log
@@ -894,8 +897,7 @@ public class SwiftPackageManagerService {
             }
             if (result.failed()) {
                 String message = "Fetching Swift package " + repo.fetchUrl + " failed:\n" + result.output();
-                // a failed refresh is not what the client gets, so it is not worth a probe
-                if (!forceRefresh && repositoryIsMissing(repo.fetchUrl)) {
+                if (repositoryIsMissing(repo.fetchUrl)) {
                     throw new BuildFailedException(message);
                 }
                 throw new ExtenderException(message);
@@ -1004,12 +1006,13 @@ public class SwiftPackageManagerService {
     }
 
     /**
-     * Whether a failed archive download is the manifest's doing: its URL serves nothing, or the
-     * archive is too large. Decided on the HTTP status rather than the exit code, which curl does
+     * Whether a failed archive download is the manifest's doing: its URL serves nothing or
+     * leaves https, or the archive is too large. Decided on the HTTP status rather than the exit code, which curl does
      * not keep at 22 for an HTTP error (an HTTP/2 404 exits with 56).
      */
     static boolean archiveIsUnavailable(PrefetchResult download) {
         return download.exitCode() == CURL_FILE_TOO_LARGE
+            || download.exitCode() == CURL_UNSUPPORTED_PROTOCOL
             || MISSING_RESOURCE_STATUSES.contains(httpStatus(download.output()));
     }
 
@@ -1328,6 +1331,10 @@ public class SwiftPackageManagerService {
             return "\n\nA binary target archive was fetched into the package cache but SwiftPM could not use it; "
                 + "resolution runs without network access here.";
         }
+        if (output.contains("failed retrieving '")) {
+            return "\n\nA binary target points to an artifact bundle index, which is not supported; its URL must be "
+                + "the one of the archive itself.";
+        }
         if (output.contains(CHECKSUM_MISMATCH_MARKER)) {
             return "\n\nThe archive behind a binary target URL does not match the checksum its manifest declares, "
                 + "even after fetching it again; the publisher replaced the archive or the manifest is wrong.";
@@ -1347,7 +1354,7 @@ public class SwiftPackageManagerService {
      * from the package graph could boot a simulator and run commands outside the sandbox. Xcode
      * 27 ships the runtime actool needs inside the platform and keeps it in the sandbox.
      */
-    private void rejectAssetCatalogsBeforeXcode27(SpmServiceBuildState buildState, String developerDir)
+    private void rejectAssetCatalogsBeforeXcode27(SpmServiceBuildState buildState, String developerDir, String requestedXcode)
             throws IOException, ExtenderException {
         File buildLog = buildState.getBuildLogFile();
         if (buildLog == null || !buildLog.isFile()) {
@@ -1356,8 +1363,10 @@ public class SwiftPackageManagerService {
         String failure = assetCatalogXcodeFailure(xcodeVersion(developerDir),
             Files.readString(buildLog.toPath(), StandardCharsets.UTF_8));
         if (failure != null) {
-            // the job picks its Xcode, through the build.yml of the Defold version it builds with
-            throw new BuildFailedException(failure);
+            // the job picks its Xcode, through the build.yml of the Defold version it builds with,
+            // but gets the default one when this server lacks it
+            throw requestedXcode != null && spmConfiguration.getXcodeDeveloperDirs().containsKey(requestedXcode)
+                ? new BuildFailedException(failure) : new ExtenderException(failure);
         }
     }
 

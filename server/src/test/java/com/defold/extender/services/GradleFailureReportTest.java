@@ -11,6 +11,8 @@ import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 // The type sets are what gradle-failure-report.gradle recorded with Gradle 9.9.1, minus java.lang.*
 public class GradleFailureReportTest {
@@ -46,7 +48,6 @@ public class GradleFailureReportTest {
         "groovy.lang.MissingMethodException",
         "org.gradle.api.GradleException",
         "org.gradle.api.GradleScriptException",
-        "org.gradle.api.ProjectConfigurationException",
         "org.gradle.internal.metaobject.AbstractDynamicObject$CustomMessageMissingMethodException");
 
     private static final Set<String> SCRIPT_SYNTAX_ERROR = Set.of(
@@ -54,7 +55,6 @@ public class GradleFailureReportTest {
         "org.codehaus.groovy.control.CompilationFailedException",
         "org.codehaus.groovy.control.MultipleCompilationErrorsException",
         "org.gradle.api.GradleException",
-        "org.gradle.api.ProjectConfigurationException",
         "org.gradle.groovy.scripts.ScriptCompilationException");
 
     // the Android Gradle plugin could not be downloaded for the build script classpath
@@ -66,6 +66,24 @@ public class GradleFailureReportTest {
         "org.gradle.api.internal.artifacts.ivyservice.TypedResolveException",
         "org.gradle.api.resources.ResourceException",
         "org.gradle.internal.resolve.ModuleVersionResolveException");
+
+    @Test
+    public void aMissingPluginOfTheTemplateIsAServerError() {
+        assertFalse(GradleFailureReport.isUserError(List.of(Set.of(
+            "org.gradle.api.ProjectConfigurationException",
+            "org.gradle.internal.resolve.ModuleVersionNotFoundException"))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "org.gradle.internal.resolve.ArtifactNotFoundException",
+        "org.gradle.api.internal.artifacts.repositories.InsecureProtocolException",
+        "org.gradle.api.IllegalDependencyNotation",
+        "org.gradle.api.UnknownProjectException"
+    })
+    public void otherErrorsOfAnExtensionsLinesAreUserErrors(String type) {
+        assertTrue(GradleFailureReport.isUserError(List.of(Set.of("org.gradle.api.GradleException", type))));
+    }
 
     @Test
     public void projectErrorsAreUserErrors() {

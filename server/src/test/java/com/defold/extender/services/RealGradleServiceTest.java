@@ -121,7 +121,7 @@ public class RealGradleServiceTest {
 
         String initScript = readResource("/" + RealGradleService.FAILURE_REPORT_SCRIPT_FILENAME);
         assertTrue(initScript.contains("gradle.ext.extenderReportFailures ="));
-        assertTrue(initScript.contains("gradle.afterProject"));
+        assertTrue(initScript.contains("gradle.buildFinished"));
         assertTrue(initScript.contains("projectProperties['extenderFailureReport']"));
     }
 
