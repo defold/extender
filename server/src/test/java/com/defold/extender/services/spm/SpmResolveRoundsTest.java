@@ -191,4 +191,12 @@ public class SpmResolveRoundsTest {
         assertEquals(Next.REFETCH_ARTIFACTS, rounds.afterFailure(checksumMismatch("Foo"), targetName -> null));
         assertEquals(java.util.Set.of(url), rounds.evictArtifacts);
     }
+
+    @Test
+    public void testCompilerMessageEvictsNothing() throws Exception {
+        ResolveRounds rounds = new ResolveRounds(0);
+        assertEquals(Next.FAIL, rounds.afterFailure("a.c:1:2: error: invalid archive returned from "
+            + "'https://dl.example.com/sdk/Foo.zip' which is required by binary target 'Foo'", NO_LOOKUP));
+        assertTrue(rounds.evictArtifacts.isEmpty());
+    }
 }

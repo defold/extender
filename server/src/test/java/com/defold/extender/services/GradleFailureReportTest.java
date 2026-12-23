@@ -77,7 +77,8 @@ public class GradleFailureReportTest {
     @ParameterizedTest
     @ValueSource(strings = {
         "org.gradle.internal.resolve.ArtifactNotFoundException",
-        "org.gradle.api.internal.artifacts.repositories.InsecureProtocolException",
+        "org.gradle.api.InvalidUserCodeException",
+        "org.gradle.api.internal.provider.MissingValueException",
         "org.gradle.api.IllegalDependencyNotation",
         "org.gradle.api.InvalidUserDataException",
         "org.gradle.api.UnknownDomainObjectException",
@@ -126,6 +127,11 @@ public class GradleFailureReportTest {
             + "\"org.gradle.internal.resolve.ModuleVersionNotFoundException\","
             + "\"org.gradle.api.resources.ResourceException\"]}]");
         assertFalse(GradleFailureReport.isUserError(report.toFile()));
+
+        Files.writeString(report, "[{\"types\":[\"groovy.lang.GroovyRuntimeException\"]}]");
+        Path link = Files.createSymbolicLink(dir.resolve("link.json"), report);
+        assertTrue(GradleFailureReport.isUserError(report.toFile()));
+        assertFalse(GradleFailureReport.isUserError(link.toFile()), "a link the build left");
     }
 
     @Test

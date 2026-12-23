@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -30,11 +31,13 @@ final class GradleFailureReport {
         // the module offers no variant the build can use, or the version constraints conflict
         "org.gradle.internal.component.resolution.failure.exception.AbstractResolutionFailureException",
         "org.gradle.internal.resolve.ArtifactNotFoundException",
-        "org.gradle.api.internal.artifacts.repositories.InsecureProtocolException",
         // the build script is a fixed template, so one that does not evaluate fails on the
         // dependencies or repositories an extension put into it
         "org.gradle.api.IllegalDependencyNotation",
         "org.gradle.api.InvalidUserDataException",
+        "org.gradle.api.InvalidUserCodeException",
+        // a repository whose credentials only the developer's machine has
+        "org.gradle.api.internal.provider.MissingValueException",
         // an unknown project or configuration
         "org.gradle.api.UnknownDomainObjectException",
         "org.gradle.internal.typeconversion.TypeConversionException",
@@ -53,7 +56,8 @@ final class GradleFailureReport {
 
     /** False when the report is missing or unreadable: the build then failed for some other reason. */
     static boolean isUserError(File report) {
-        if (!report.isFile()) {
+        // the build script holds the extension's lines, which could leave a link here
+        if (!Files.isRegularFile(report.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             return false;
         }
         try {

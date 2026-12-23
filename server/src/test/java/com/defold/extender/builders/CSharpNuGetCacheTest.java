@@ -115,6 +115,8 @@ public class CSharpNuGetCacheTest {
         assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "the code does not compile");
         Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\"}, {\"code\": \"NU1903\", \"level\": \"Warning\"}]}");
         assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "unknown package");
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1903\", \"level\": \"Error\", \"libraryId\": \"Microsoft.DotNet.ILCompiler\"}]}");
+        assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "the extension turns warnings into errors");
 
         Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\"}, {\"code\": \"NU1301\", \"level\": \"Error\"}]}");
         assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "NuGet is unreachable");

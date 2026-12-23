@@ -269,6 +269,8 @@ public class SwiftPackageManagerServiceTest {
         assertEquals(List.of("Sentry", "Other"), SwiftPackageManagerService.harvestMismatchedTargets(log));
         assertEquals(List.of(), SwiftPackageManagerService.harvestMismatchedTargets(null));
 
+        // the archive in the cache has the checksum of the declaration for 0.zip below
+        String mismatch = "'Sentry' (ef) " + SwiftPackageManagerService.CHECKSUM_MISMATCH_MARKER + " (ab)";
         File pkg = new File(dir, "checkouts/sentry-cocoa");
         pkg.mkdirs();
         Files.writeString(new File(pkg, "Package.swift").toPath(),
@@ -279,25 +281,26 @@ public class SwiftPackageManagerServiceTest {
             + "    .binaryTarget(name: \"Sentry-Dynamic\", url: \"https://example.com/Dynamic.zip\", checksum: \"cd\"),\n"
             + "    .binaryTarget(name: \"Local\", path: \"Local.xcframework\")])\n");
         assertEquals("https://github.com/getsentry/sentry-cocoa/releases/download/9.18.0/Sentry.xcframework.zip",
-            SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"));
-        assertEquals("https://example.com/Dynamic.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry-Dynamic", "manifest (ab) (cd)"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Local", "manifest (ab) (cd)"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Other", "manifest (ab) (cd)"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(new File(dir, "nowhere"), "Sentry", "manifest (ab) (cd)"));
+            SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch));
+        assertEquals("https://example.com/Dynamic.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry-Dynamic",
+            SwiftPackageManagerService.CHECKSUM_MISMATCH_MARKER + " (cd)"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Local", mismatch));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Other", mismatch));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(new File(dir, "nowhere"), "Sentry", mismatch));
 
         Files.writeString(new File(pkg, "Package.swift").toPath(),
             "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/\\(version)/Sentry.zip\", checksum: \"ab\")\n");
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"), "interpolated url");
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch), "interpolated url");
 
         Files.writeString(new File(pkg, "Package.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\")\n");
         Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\")\n");
-        assertEquals("https://example.com/1.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"));
+        assertEquals("https://example.com/1.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch));
         Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/2.zip\")\n");
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"), "two different archives");
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch), "two different archives");
         Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/2.zip\", checksum: \"ab\")\n"
             + "    // .binaryTarget(name: \"Sentry\", url: \"https://example.com/0.zip\", checksum: \"ef\")\n");
         Files.writeString(new File(pkg, "Package.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\", checksum: \"ee\")\n");
-        assertEquals("https://example.com/2.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab)"));
+        assertEquals("https://example.com/2.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch));
     }
 
     @Test
@@ -313,7 +316,8 @@ public class SwiftPackageManagerServiceTest {
         pkg.mkdirs();
         Files.createSymbolicLink(new File(pkg, "Package.swift").toPath(), new File(outside, "secret").toPath());
 
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", "manifest (ab) (cd)"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry",
+            SwiftPackageManagerService.CHECKSUM_MISMATCH_MARKER + " (ab)"));
     }
 
     @Test
@@ -841,5 +845,13 @@ public class SwiftPackageManagerServiceTest {
         assertFalse(SwiftPackageManagerService.isOlderXcode(null, "27.1"));
         assertFalse(SwiftPackageManagerService.isOlderXcode("27.1", null));
         assertFalse(SwiftPackageManagerService.buildFailure("error: x", true) instanceof BuildFailedException);
+    }
+
+    @Test
+    public void testDamagedMirrorIsTheServersFailure() {
+        String failure = "xcodebuild: error: " + SwiftPackageManagerService.RESOLUTION_FAILED_MARKER + ":\n"
+            + "  Failed to clone repository %s:\n    fatal: early EOF\n";
+        assertFalse(SwiftPackageManagerService.buildFailure(failure.formatted("https://github.com/acme/Pkg.git"), false) instanceof BuildFailedException);
+        assertTrue(SwiftPackageManagerService.buildFailure(failure.formatted("git@github.com:acme/Pkg.git"), false) instanceof BuildFailedException);
     }
 }

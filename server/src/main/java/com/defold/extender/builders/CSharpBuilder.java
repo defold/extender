@@ -39,10 +39,10 @@ public class CSharpBuilder {
     private static final String DOTNET_ROOT = System.getenv("DOTNET_ROOT");
     private static final String DOTNET_VERSION_FILE = System.getenv("DOTNET_VERSION_FILE");
 
-    // the packages were looked up, but do not exist or do not fit together
-    private static final Set<String> PROJECT_RESTORE_ERRORS = Set.of(
-        "NU1008", "NU1009", "NU1010", "NU1011", "NU1013", // central package management
-        "NU1101", "NU1102", "NU1103", "NU1107", "NU1108", "NU1202", "NU1605");
+    // a package source that cannot be used: unexpected failure, no source, unreachable (NU1301, and
+    // NU1801 or NU1900 when the extension turns warnings into errors)
+    private static final Set<String> SOURCE_ERRORS = Set.of("", "NU1000", "NU1100", "NU1301", "NU1801", "NU1900");
+    private static final Set<String> MISSING_PACKAGE_ERRORS = Set.of("NU1101", "NU1102", "NU1103");
     // the packages the .NET SDK adds to every NativeAOT build, no extension chooses them
     private static final Pattern SDK_PACKAGES = Pattern.compile(
         "(?i)(runtime\\..*|Microsoft\\.(DotNet\\.ILCompiler|NET\\.ILLink\\.Tasks|(NETCore|AspNetCore)\\.App\\..*))");
@@ -178,8 +178,9 @@ public class CSharpBuilder {
         JobFiles.requireWithin(jobDir, assetsFile);
         try {
             for (JsonNode log : new ObjectMapper().readTree(Files.readAllBytes(assetsFile.toPath())).path("logs")) {
-                if (log.path("level").asText().equals("Error") && (!PROJECT_RESTORE_ERRORS.contains(log.path("code").asText())
-                        || SDK_PACKAGES.matcher(log.path("libraryId").asText()).matches())) {
+                String code = log.path("code").asText();
+                if (log.path("level").asText().equals("Error") && (SOURCE_ERRORS.contains(code)
+                        || MISSING_PACKAGE_ERRORS.contains(code) && SDK_PACKAGES.matcher(log.path("libraryId").asText()).matches())) {
                     return true;
                 }
             }
@@ -225,7 +226,10 @@ public class CSharpBuilder {
         try {
             ProcessExecutor.executeCommands(processExecutor, commands, null, policy); // in parallel
         } catch (CommandFailedException e) {
-            if (e.isToolError() && isServerRestoreFailure(jobDir(), assetsFile)) {
+            // publish restores the dmsdk project as well, unless the restore of this one fails first
+            File dmsdkAssetsFile = new File(csProject.getParentFile(), "obj/project.assets.json");
+            if (e.isToolError() && (isServerRestoreFailure(jobDir(), assetsFile)
+                    || dmsdkAssetsFile.exists() && isServerRestoreFailure(jobDir(), dmsdkAssetsFile))) {
                 throw new ExtenderException(e, processExecutor.getOutput());
             }
             throw e;

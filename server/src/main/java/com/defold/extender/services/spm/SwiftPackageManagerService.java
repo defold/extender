@@ -678,7 +678,7 @@ public class SwiftPackageManagerService {
                 }
                 Matcher matcher = declaration.matcher(Files.readString(real));
                 while (matcher.find()) {
-                    if (matcher.group(2) == null || failure.contains(matcher.group(2))) {
+                    if (matcher.group(2) == null || failure.contains(CHECKSUM_MISMATCH_MARKER + " (" + matcher.group(2) + ")")) {
                         urls.add(matcher.group(1));
                     }
                 }
@@ -769,8 +769,10 @@ public class SwiftPackageManagerService {
             if (newRepos + newArtifacts > 0) {
                 return Next.DISCOVERED;
             }
+            // only SwiftPM's own report may evict from the shared cache, not a compiler's message
+            boolean resolutionFailed = failure.contains(RESOLUTION_FAILED_MARKER);
             List<BinaryArtifact> invalidArchives = harvestInvalidArchives(failure);
-            if (!artifactsRetried && (!invalidArchives.isEmpty() || failure.contains(CHECKSUM_MISMATCH_MARKER))) {
+            if (!artifactsRetried && resolutionFailed && (!invalidArchives.isEmpty() || failure.contains(CHECKSUM_MISMATCH_MARKER))) {
                 // the archive behind a URL changed since it was cached (or a build tampered
                 // with the cache): fetch the rejected archives again, once. A cached archive
                 // was never named to this job, so its URL comes from the declaring manifest.
@@ -800,7 +802,7 @@ public class SwiftPackageManagerService {
             }
             // only a resolution failure can be about a mirror; a compile error must not cost
             // the job a second full build
-            if (!refreshRetried && failure.contains(RESOLUTION_FAILED_MARKER)) {
+            if (!refreshRetried && resolutionFailed) {
                 // nothing new to mirror, so the graph may want a tag or branch published after
                 // the mirrors were last fetched: refresh every one of them and try once more
                 LOGGER.info("Refreshing every Swift package mirror and retrying");
@@ -899,6 +901,8 @@ public class SwiftPackageManagerService {
     }
 
     private static final String HTTPS_REFUSED_MARKER = "transport 'https' not allowed";
+    // every https repository is cloned from its mirror, so this is a damaged mirror
+    private static final String CLONE_FAILED_MARKER = "Failed to clone repository https://";
     // git's own message; submodules are not mirrored, so a package that has them cannot be built here
     private static final String SUBMODULE_CLONE_MARKER = "into submodule path";
     // a plain http archive is the manifest's fault, one that is not a valid archive the publisher's
@@ -908,10 +912,10 @@ public class SwiftPackageManagerService {
     /**
      * Whether a final round still asked for an https repository or archive. Everything the log
      * names is mirrored or cached before the next round, so the discovery missed it (SwiftPM
-     * words its messages differently, say) and the project is not at fault.
+     * words its messages differently, say) or the copy is damaged, and the project is not at fault.
      */
     static boolean discoveryFailed(String output) {
-        return (output.contains(HTTPS_REFUSED_MARKER) && !output.contains(SUBMODULE_CLONE_MARKER))
+        return ((output.contains(HTTPS_REFUSED_MARKER) || output.contains(CLONE_FAILED_MARKER)) && !output.contains(SUBMODULE_CLONE_MARKER))
             || BLOCKED_ARTIFACT_PATTERN.matcher(output).find();
     }
 
