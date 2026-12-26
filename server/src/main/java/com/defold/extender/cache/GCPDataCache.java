@@ -113,6 +113,16 @@ private static final Logger LOGGER = LoggerFactory.getLogger(GCPDataCache.class)
         }
     }
     
+    @Override
+    public void remove(String key) {
+        String blobKey = getBlobKey(key);
+        try {
+            this.storage.delete(BlobId.of(this.bucketName, blobKey));
+        } catch (StorageException exc) {
+            LOGGER.warn("Exception when remove object '{}' {}", blobKey, exc.getReason());
+        }
+    }
+
     private String getBlobKey(final String key) {
         if (prefix == null || prefix.isEmpty()) {
             return key;

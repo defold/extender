@@ -24,4 +24,9 @@ public class DummyDataCache implements DataCache {
     public void put(final String key, final File file) {
         // Do nothing
     }
+
+    @Override
+    public void remove(final String key) {
+        // Do nothing
+    }
 }

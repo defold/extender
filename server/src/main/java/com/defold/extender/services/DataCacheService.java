@@ -181,6 +181,11 @@ public class DataCacheService {
     private void verifyCacheKey(File file, String originalKey) throws ExtenderException, IOException {
         String newKey = cacheKeyGenerator.generate(file);
         if (! newKey.equals(originalKey)) {
+            try {
+                dataCache.remove(originalKey);
+            } catch (IOException e) {
+                LOGGER.warn("Could not remove corrupt cache object '{}'", originalKey, e);
+            }
             throw new ExtenderException(String.format("The checksum of the file '%s' differs from the one in the cache: %s != %s", file.getAbsolutePath(), originalKey, newKey));
         }
     }

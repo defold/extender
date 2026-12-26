@@ -82,6 +82,18 @@ public class LocalDiskDataCacheTest {
         assertFalse(cache.exists("iAmNotHere"));
     }
 
+    @Test
+    public void shouldRemoveCachedObject() throws Exception {
+        putFilesInCache();
+        String key = TestUtils.CACHE_ENTRIES[0].getKey();
+
+        cache.remove(key);
+
+        assertFalse(cache.exists(key));
+        assertNull(cache.get(key));
+        assertEquals(TestUtils.CACHE_ENTRIES.length - 1, countFilesInCache());
+    }
+
     private long countFilesInCache() throws IOException {
         return Files
                 .walk(baseDirectory)

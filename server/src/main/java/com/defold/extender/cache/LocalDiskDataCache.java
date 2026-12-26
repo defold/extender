@@ -57,6 +57,11 @@ public class LocalDiskDataCache implements DataCache {
                 StandardCopyOption.REPLACE_EXISTING);
     }
 
+    @Override
+    public void remove(final String key) throws IOException {
+        Files.deleteIfExists(Paths.get(getDestinationPath(key)));
+    }
+
     private String pruneLastSlashInDirectory(final String directory) {
         return Strings.CS.removeEnd(directory, "/");
     }
