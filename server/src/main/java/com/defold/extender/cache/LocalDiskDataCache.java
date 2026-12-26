@@ -49,12 +49,16 @@ public class LocalDiskDataCache implements DataCache {
 
     @Override
     public void put(final String key, final File file) throws IOException {
-        final File destination = createDestinationPath(key);
+        final Path destination = createDestinationPath(key).toPath();
 
-        Files.copy(
-                file.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING);
+        // Other builds may be reading the object, so it's never replaced in place
+        final Path temporary = Files.createTempFile(destination.getParent(), key, ".tmp");
+        try {
+            Files.copy(file.toPath(), temporary, StandardCopyOption.REPLACE_EXISTING);
+            Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
     }
 
     private String pruneLastSlashInDirectory(final String directory) {
