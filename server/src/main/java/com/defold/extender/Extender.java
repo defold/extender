@@ -34,6 +34,15 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HashMap;
 import java.util.Arrays;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.SortedMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -54,9 +63,15 @@ import com.defold.extender.services.cocoapods.ResolvedPods;
 import com.defold.extender.utils.PodBuildUtil;
 import com.defold.extender.utils.VersionUtil;
 import com.defold.extender.builders.CSharpBuilder;
+import com.defold.extender.cache.ExtensionCompileCache;
+import com.defold.extender.cache.ExtensionCompileFingerprint;
+import com.defold.extender.cache.NotCacheableException;
+import com.defold.extender.cache.NotCacheableException.Reason;
 import com.defold.extender.log.LogSanitizer;
 import com.defold.extender.log.Markers;
 import com.defold.extender.metrics.MetricsWriter;
+import com.defold.extender.process.CommandLineTokenizer;
+import com.defold.extender.process.CommandTimeoutException;
 import com.defold.extender.process.ProcessExecutor;
 import com.defold.extender.process.ProcessUtils;
 import com.defold.extender.progress.BuildStage;
@@ -74,6 +89,8 @@ class Extender {
     private final ProcessExecutor processExecutor = new ProcessExecutor();
     private final ProgressReporter progressReporter;
     private final R8Configuration r8Configuration;
+    private final ExtensionCompileCache extensionCompileCache;
+    private final ExtensionCompileFingerprint extensionCompileFingerprint;
     private MetricsWriter metricsWriter;
     // context flags
     private Boolean needsCSLibraries = false;
@@ -135,6 +152,8 @@ class Extender {
         MetricsWriter metricsWriter;
         ProgressReporter progressReporter = ProgressReporter.NOOP;
         R8Configuration r8Configuration = new R8Configuration();
+        ExtensionCompileCache extensionCompileCache;
+        String sdkVersion;
 
         public Builder() { }
 
@@ -180,6 +199,12 @@ class Extender {
 
         public Builder setR8Configuration(R8Configuration r8Configuration) {
             this.r8Configuration = r8Configuration;
+            return this;
+        }
+
+        public Builder setExtensionCompileCache(ExtensionCompileCache cache, String sdkVersion) {
+            this.extensionCompileCache = cache;
+            this.sdkVersion = sdkVersion;
             return this;
         }
 
@@ -352,6 +377,21 @@ class Extender {
 
         // Load and merge manifests
         loadManifests(manifestValidator);
+        extensionCompileCache = builder.extensionCompileCache;
+        String debugSourcePath = buildState.getDebugSourcePath();
+        if (extensionCompileCache != null
+                && ("arm64-android".equals(builder.platform) || ExtensionCompileFingerprint.isWebPlatform(builder.platform))
+                && extensionCompileCache.enabledForPlatform(builder.platform)
+                && builder.sdkVersion != null
+                && builder.sdkVersion.matches("[0-9a-fA-F]{40}")
+                && System.getenv("DM_DEBUG_JOB_FOLDER") == null
+                && (debugSourcePath == null || debugSourcePath.isEmpty())) {
+            extensionCompileFingerprint = new ExtensionCompileFingerprint(builder.jobDirectory.toPath(),
+                    builder.uploadDirectory.toPath(), builder.sdk.toPath(), builder.sdkVersion,
+                    extensionCompileCache.toolchainId(), processExecutor.getEnv(), builder.platform);
+        } else {
+            extensionCompileFingerprint = null;
+        }
     }
 
     private int getAndIncreaseNameCount() {
@@ -967,7 +1007,9 @@ class Extender {
         return plugins;
     }
 
-    private List<String> compileExtensionSourceFiles(File extDir, Map<String, Object> manifestContext, List<File> srcFiles) throws IOException, InterruptedException, ExtenderException {
+    private record ExtensionObjectCommands(List<String> objects, List<String> commands) {}
+
+    private ExtensionObjectCommands planExtensionSourceFiles(File extDir, Map<String, Object> manifestContext, List<File> srcFiles) throws IOException, InterruptedException, ExtenderException {
         List<String> objs = new ArrayList<>();
         List<String> commands = new ArrayList<>();
 
@@ -989,10 +1031,12 @@ class Extender {
             }
             objs.add(ExtenderUtil.getRelativePath(buildState.jobDir, o));
         }
-        final String extensionName = (String)manifestContext.get("extension_name");
+        return new ExtensionObjectCommands(objs, commands);
+    }
+
+    private void compileExtensionSourceFiles(String extensionName, List<String> commands) throws IOException, InterruptedException, ExtenderException {
         progressReporter.compileBatchBegin(extensionName, commands.size());
         ProcessExecutor.executeCommands(processExecutor, commands, () -> progressReporter.fileCompiled(extensionName)); // in parallel
-        return objs;
     }
 
     // compile the source files of a pod and return a list of object files
@@ -1344,7 +1388,8 @@ class Extender {
         // Compile extension source files
         List<String> objs = new ArrayList<>();
         objs.addAll(compileExtensionSwiftFiles(extDir, manifestContext, swiftFiles));
-        objs.addAll(compileExtensionSourceFiles(extDir, manifestContext, srcFiles));
+        ExtensionObjectCommands compilePlan = planExtensionSourceFiles(extDir, manifestContext, srcFiles);
+        objs.addAll(compilePlan.objects());
 
         // Create c++ library
         File libCpp = getStaticLibraryFile(manifestContext, libraryOut);
@@ -1352,11 +1397,243 @@ class Extender {
         Map<String, Object> context = createContext(manifestContext);
         context.put("tgt", libCpp);
         context.put("objs", objs);
-        executeCommand(platformConfig.libCmd, context);
+        String extensionName = (String) manifestContext.get("extension_name");
+        boolean cacheable = extensionCompileFingerprint != null && swiftFiles.isEmpty() && !srcFiles.isEmpty();
+        Optional<ExtensionCacheBypass> bypass = cacheable
+                ? buildCachedExtension(extensionName, compilePlan, srcFiles, libCpp, context) : Optional.empty();
+        if (!cacheable || bypass.isPresent()) {
+            compileExtensionSourceFiles(extensionName, compilePlan.commands());
+            executeCommand(platformConfig.libCmd, context);
+        }
+        // Counted only now: an extension that does not compile says nothing about the cache.
+        bypass.ifPresent(reason -> metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, "bypass",
+                reason.reason().label(), reason.millis()));
 
         List<File> out = new ArrayList<>();
         out.add(libCpp);
         return out;
+    }
+
+    private record ExtensionCacheBypass(Reason reason, long millis) {}
+
+    /** Builds or restores the archive, unless it returns why the extension has to take the regular compilation path. */
+    private Optional<ExtensionCacheBypass> buildCachedExtension(String extensionName, ExtensionObjectCommands plan, List<File> sources,
+            File archive, Map<String, Object> archiveContext) throws IOException, InterruptedException, ExtenderException {
+        long start = System.nanoTime();
+        List<String> archiveArgs;
+        try {
+            archiveArgs = CommandLineTokenizer.parse(templateExecutor.execute(platformConfig.libCmd, archiveContext));
+        } catch (IllegalArgumentException e) {
+            return bypassExtensionCache(extensionName, Reason.COMMAND, "unreadable archive command", start);
+        }
+        // Thin archives or custom archive commands can keep references to task-local objects.
+        String archiver = ExtensionCompileFingerprint.isWebPlatform(buildState.fullPlatform)
+                ? "(?:.*/)?emar" : "(?:.*/)?(?:[A-Za-z0-9_]+-)*ar";
+        if (archiveArgs.size() != plan.objects().size() + 3 || !archiveArgs.getFirst().matches(archiver)
+                || !archiveArgs.get(1).equals("rcs") || !archiveArgs.get(2).equals(archive.toString())
+                || !archiveArgs.subList(3, archiveArgs.size()).equals(plan.objects()) || !archive.getName().endsWith(".a")) {
+            return bypassExtensionCache(extensionName, Reason.COMMAND, "archive command", start);
+        }
+        // Route debug and macro paths consistently through the temporary job-directory boundary.
+        String prefix = CommandLineTokenizer.escapeWhitespace(buildState.jobDir.getAbsolutePath());
+        List<String> commands = plan.commands().stream()
+                .map(command -> command + " -ffile-prefix-map=" + prefix + "=. -fdebug-compilation-dir=.")
+                .toList();
+        ExtensionCompileFingerprint.Keys keys;
+        try {
+            keys = extensionCompileFingerprint.keys(extensionName, commands, plan.objects(),
+                    sources.stream().map(File::toPath).toList(), archiveArgs.getFirst() + " rcs");
+        } catch (NotCacheableException e) {
+            return bypassExtensionCache(extensionName, e.reason(), e.getMessage(), start);
+        } catch (IOException e) {
+            LOGGER.debug("Could not fingerprint native extension {}", extensionName, e);
+            return bypassExtensionCache(extensionName, Reason.IO_ERROR, null, start);
+        }
+        JobFiles.requireWithin(buildState.jobDir, archive.getParentFile());
+        OptionalLong compileMillis = extensionCompileCache.restore(keys.family(), keys.direct(), archive.toPath());
+        if (compileMillis.isPresent()) {
+            reportCachedExtension(extensionName, commands.size(), new ExtensionCompileCache.Result(
+                    ExtensionCompileCache.Outcome.DIRECT_HIT, compileMillis.getAsLong(), null), start);
+            return Optional.empty();
+        }
+
+        // Empty when the preprocessor ran out of time. The compilation can still seed a hit for exactly
+        // the same inputs then.
+        Optional<ExtensionProbe> probe;
+        try {
+            probe = preprocessExtension(keys);
+        } catch (NotCacheableException e) {
+            return bypassExtensionCache(extensionName, e.reason(), e.getMessage(), start);
+        }
+
+        int logged = processExecutor.getOutput().length();
+        try {
+            ExtensionCompileCache.Result result = extensionCompileCache.buildOrRestore(keys.family(), keys.direct(),
+                    probe.map(ExtensionProbe::key).orElse(null), archive.toPath(),
+                    () -> compileWithDependencyCheck(extensionName, commands, plan.objects(), keys, probe, archive, archiveContext));
+            reportCachedExtension(extensionName, commands.size(), result, start);
+            return Optional.empty();
+        } catch (IOException e) {
+            if (probe.isEmpty() && mayBeTimeDependent(e)) {
+                // The errors of -Werror=date-time are not errors of the extension.
+                processExecutor.truncateLog(logged);
+                return bypassExtensionCache(extensionName, Reason.TIME_OR_INCLUDE_MARKER, "time-dependent source", start);
+            }
+            throw e;
+        }
+    }
+
+    // Whether -Werror=date-time may have failed the compilation, also when the compiler said so in output that was cut.
+    private static boolean mayBeTimeDependent(IOException e) {
+        return !(e instanceof CommandTimeoutException) && e.getMessage() != null
+                && (e.getMessage().contains("-Wdate-time]") || e.getMessage().contains(ProcessExecutor.OUTPUT_TRUNCATED));
+    }
+
+    private void reportCachedExtension(String extensionName, int sourceCount, ExtensionCompileCache.Result result, long start) {
+        // What the cache cost the job: the compilation it ran would have taken place anyway.
+        long overhead = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) - (result.restored() ? 0 : result.compileMillis());
+        if (result.restored()) {
+            progressReporter.compileBatchBegin(extensionName, sourceCount);
+            for (int i = 0; i < sourceCount; i++) {
+                progressReporter.fileCompiled(extensionName);
+            }
+            metricsWriter.measureExtensionCacheSaved(buildState.fullPlatform, result.compileMillis());
+        }
+        logExtensionCache(extensionName, switch (result.outcome()) {
+            case DIRECT_HIT -> "direct hit";
+            case EFFECTIVE_HIT -> "effective hit";
+            case STORED -> "compiled";
+            case NOT_STORED -> "compiled, not stored, " + result.reason().label();
+        }, start);
+        metricsWriter.measureExtensionCacheRequest(buildState.fullPlatform, result.outcome().name().toLowerCase(Locale.ROOT),
+                result.reason() == null ? "none" : result.reason().label(), overhead);
+    }
+
+    private Optional<ExtensionCacheBypass> bypassExtensionCache(String extensionName, Reason reason, String detail, long start) {
+        logExtensionCache(extensionName, "not cached, " + reason.label()
+                + (detail == null ? "" : ": " + LogSanitizer.sanitize(detail)), start);
+        return Optional.of(new ExtensionCacheBypass(reason, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)));
+    }
+
+    // An entry may depend only on what its key covers, so nothing that an earlier command of the job
+    // left at an output path may reach the compiler or the archiver.
+    private Reason compileAndArchive(String extensionName, List<String> commands, List<String> objects,
+            File archive, Map<String, Object> archiveContext) throws IOException, InterruptedException, ExtenderException {
+        for (String object : objects) {
+            JobFiles.deleteIfExists(buildState.jobDir, new File(buildState.jobDir, object));
+        }
+        compileExtensionSourceFiles(extensionName, commands);
+        JobFiles.deleteIfExists(buildState.jobDir, archive);
+        executeCommand(platformConfig.libCmd, archiveContext);
+        return ExtensionCompileCache.holdsExactly(archive.toPath(), objects) ? null : Reason.UNEXPECTED_MEMBERS;
+    }
+
+    private Reason compileWithDependencyCheck(String extensionName, List<String> commands, List<String> objects,
+            ExtensionCompileFingerprint.Keys keys, Optional<ExtensionProbe> probe, File archive, Map<String, Object> archiveContext)
+            throws IOException, InterruptedException, ExtenderException {
+        List<Path> dependencies = new ArrayList<>();
+        try {
+            List<String> checkedCommands = new ArrayList<>();
+            for (String command : commands) {
+                Path depfile = Files.createTempFile(buildState.buildDir.toPath(), "extension-deps-", ".d");
+                dependencies.add(depfile);
+                checkedCommands.add(command + (probe.isEmpty() ? " -Werror=date-time" : "") + " -MD -MT extender -MF "
+                        + CommandLineTokenizer.escapeWhitespace(depfile.toAbsolutePath().toString()));
+            }
+            Reason reason = compileAndArchive(extensionName, checkedCommands, objects, archive, archiveContext);
+            if (reason != null) {
+                return reason;
+            }
+            // The effective key stands for the files the preprocessor read, and some may have come or gone since,
+            // such as an object of this extension.
+            List<SortedMap<String, String>> compiled = extensionCompileFingerprint.readFiles(keys, dependencies);
+            return probe.isEmpty() || probe.get().files().equals(compiled) ? null : Reason.UNCOVERED_HEADER;
+        } catch (NotCacheableException e) {
+            return e.reason();
+        } finally {
+            dependencies.forEach(this::deleteTemporary);
+        }
+    }
+
+    private void deleteTemporary(Path file) {
+        try {
+            JobFiles.deleteIfExists(buildState.jobDir, file.toFile());
+        } catch (IOException e) {
+            LOGGER.debug("Could not remove {}", file, e);
+        }
+    }
+
+    private void logExtensionCache(String extension, String result, long start) {
+        long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        String message = String.format("Native extension cache: %s %s (%d ms)", extension, result, millis);
+        LOGGER.info(message);
+        processExecutor.putLog(message + "\n");
+    }
+
+    private record ExtensionProbe(String key, List<SortedMap<String, String>> files) {}
+
+    /** Returns nothing when the preprocessor takes longer than the cache allows. */
+    private Optional<ExtensionProbe> preprocessExtension(ExtensionCompileFingerprint.Keys keys)
+            throws InterruptedException, NotCacheableException {
+        long timeout = extensionCompileCache.probeTimeoutMillis();
+        if (timeout <= 0) {
+            return Optional.empty();
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        List<Path> outputs = new ArrayList<>();
+        List<Path> dependencies = new ArrayList<>();
+        try {
+            List<Callable<Void>> probes = new ArrayList<>();
+            for (List<String> probe : keys.probes()) {
+                Path output = Files.createTempFile(buildState.buildDir.toPath(), "extension-preprocess-", ".i");
+                outputs.add(output);
+                Path depfile = Files.createTempFile(buildState.buildDir.toPath(), "extension-deps-", ".d");
+                dependencies.add(depfile);
+                probes.add(() -> {
+                    long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                    if (remaining <= 0) {
+                        throw new TimeoutException("Extension preprocessing budget expired");
+                    }
+                    ProcessExecutor executor = new ProcessExecutor(processExecutor.getSandbox());
+                    executor.setCwd(buildState.jobDir);
+                    executor.putEnv(processExecutor.getEnv());
+                    executor.setPolicy(processExecutor.getPolicy());
+                    executor.setCommandTimeout(remaining);
+                    List<String> args = new ArrayList<>(probe);
+                    args.addAll(List.of("-MD", "-MT", "extender", "-MF", depfile.toAbsolutePath().toString()));
+                    args.add("-Werror=date-time");
+                    args.add("-o");
+                    args.add(output.toAbsolutePath().toString());
+                    executor.execute(args);
+                    return null;
+                });
+            }
+            int parallelism = Math.min(probes.size(), Runtime.getRuntime().availableProcessors());
+            try (var pool = Executors.newFixedThreadPool(parallelism)) {
+                for (var future : pool.invokeAll(probes)) {
+                    future.get();
+                }
+            }
+            if (System.nanoTime() >= deadline) {
+                return Optional.empty();
+            }
+            List<SortedMap<String, String>> files = extensionCompileFingerprint.readFiles(keys, dependencies);
+            return Optional.of(new ExtensionProbe(extensionCompileFingerprint.effective(keys, outputs, files), files));
+        } catch (ExecutionException e) {
+            LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
+            Throwable cause = e.getCause();
+            if (cause instanceof CommandTimeoutException || cause instanceof TimeoutException) {
+                return Optional.empty();
+            }
+            throw new NotCacheableException(cause instanceof IOException failure && mayBeTimeDependent(failure)
+                    ? Reason.TIME_OR_INCLUDE_MARKER : Reason.PROBE_FAILED, null);
+        } catch (IOException e) {
+            LOGGER.debug("Could not preprocess extension for semantic cache lookup", e);
+            throw new NotCacheableException(Reason.IO_ERROR, null);
+        } finally {
+            dependencies.forEach(this::deleteTemporary);
+            outputs.forEach(this::deleteTemporary);
+        }
     }
 
     private List<File> buildExtensionInternal_CSharp(File manifest, Map<String, Object> manifestContext, File libraryOut) throws IOException, InterruptedException, ExtenderException {
