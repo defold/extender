@@ -16,6 +16,7 @@ import java.nio.file.StandardCopyOption;
 public class LocalDiskDataCache implements DataCache {
 
     private final File baseDirectory;
+    private final Object writeLock = new Object();
 
     public LocalDiskDataCache(final Path baseDirectory) {
         this.baseDirectory = baseDirectory.toFile();
@@ -51,15 +52,29 @@ public class LocalDiskDataCache implements DataCache {
     public void put(final String key, final File file) throws IOException {
         final File destination = createDestinationPath(key);
 
-        Files.copy(
-                file.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING);
+        synchronized (writeLock) {
+            Files.copy(
+                    file.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     @Override
-    public void remove(final String key) throws IOException {
-        Files.deleteIfExists(Paths.get(getDestinationPath(key)));
+    public void remove(final String key, final String expectedChecksum) throws IOException {
+        final Path path = Paths.get(getDestinationPath(key));
+        synchronized (writeLock) {
+            if (!Files.isRegularFile(path)) {
+                return;
+            }
+            final String actualChecksum;
+            try (InputStream inputStream = new FileInputStream(path.toFile())) {
+                actualChecksum = new CacheKeyGenerator().generate(inputStream);
+            }
+            if (actualChecksum.equals(expectedChecksum)) {
+                Files.deleteIfExists(path);
+            }
+        }
     }
 
     private String pruneLastSlashInDirectory(final String directory) {

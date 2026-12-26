@@ -26,7 +26,7 @@ public class DummyDataCache implements DataCache {
     }
 
     @Override
-    public void remove(final String key) {
+    public void remove(final String key, final String expectedChecksum) {
         // Do nothing
     }
 }

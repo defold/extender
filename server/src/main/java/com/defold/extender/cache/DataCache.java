@@ -9,5 +9,5 @@ public interface DataCache {
     boolean exists(String key);
     void touch(String key);
     void put(String key, File file) throws IOException;
-    void remove(String key) throws IOException;
+    void remove(String key, String expectedChecksum) throws IOException;
 }

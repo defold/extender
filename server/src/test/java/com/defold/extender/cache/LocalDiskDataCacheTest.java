@@ -87,11 +87,22 @@ public class LocalDiskDataCacheTest {
         putFilesInCache();
         String key = TestUtils.CACHE_ENTRIES[0].getKey();
 
-        cache.remove(key);
+        cache.remove(key, key);
 
         assertFalse(cache.exists(key));
         assertNull(cache.get(key));
         assertEquals(TestUtils.CACHE_ENTRIES.length - 1, countFilesInCache());
+    }
+
+    @Test
+    public void shouldKeepCachedObjectWhenChecksumDoesNotMatch() throws Exception {
+        putFilesInCache();
+        String key = TestUtils.CACHE_ENTRIES[0].getKey();
+
+        cache.remove(key, "another-checksum");
+
+        assertTrue(cache.exists(key));
+        assertEquals(TestUtils.CACHE_ENTRIES.length, countFilesInCache());
     }
 
     private long countFilesInCache() throws IOException {

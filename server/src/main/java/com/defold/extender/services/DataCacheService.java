@@ -182,7 +182,7 @@ public class DataCacheService {
         String newKey = cacheKeyGenerator.generate(file);
         if (! newKey.equals(originalKey)) {
             try {
-                dataCache.remove(originalKey);
+                dataCache.remove(originalKey, newKey);
             } catch (IOException e) {
                 LOGGER.warn("Could not remove corrupt cache object '{}'", originalKey, e);
             }

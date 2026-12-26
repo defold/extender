@@ -6,6 +6,7 @@ import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -16,15 +17,20 @@ public class CacheKeyGenerator {
     private static final String SHA256 = "SHA-256";
 
     public String generate(File file) throws IOException {
+        try (InputStream inputStream = new FileInputStream(file)) {
+            return generate(inputStream);
+        }
+    }
+
+    public String generate(InputStream inputStream) throws IOException {
         int count;
 
         MessageDigest digest = getDigest();
 
-        try(BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file))) {
-            byte[] buffer = new byte[8192];
-            while ((count = bis.read(buffer)) > 0) {
-                digest.update(buffer, 0, count);
-            }
+        BufferedInputStream bis = new BufferedInputStream(inputStream);
+        byte[] buffer = new byte[8192];
+        while ((count = bis.read(buffer)) > 0) {
+            digest.update(buffer, 0, count);
         }
 
         // Note: If you change this, the format of the cache is changed
