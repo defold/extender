@@ -5,9 +5,11 @@ import org.apache.commons.io.FileUtils;
 import org.apache.commons.io.IOUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,19 +17,20 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
 
 public class LocalDiskDataCacheTest {
 
+    @TempDir
     private Path baseDirectory;
     private DataCache cache;
 
     @BeforeEach
     public void setUp() throws Exception {
-        baseDirectory = Files.createTempDirectory("diskCacheTest");
-        baseDirectory.toFile().deleteOnExit();
         cache = new LocalDiskDataCache(baseDirectory);
     }
 
@@ -80,6 +83,30 @@ public class LocalDiskDataCacheTest {
     public void shouldFailToCheckIfExists() throws Exception {
         putFilesInCache();
         assertFalse(cache.exists("iAmNotHere"));
+    }
+
+    @Test
+    public void shouldKeepObjectReadableWhileItIsPutAgain() throws Exception {
+        byte[] content = new byte[1024 * 1024];
+        File source = Files.write(baseDirectory.resolve("source"), content).toFile();
+        cache.put("abcdef", source);
+
+        CompletableFuture<Void> puts = CompletableFuture.runAsync(() -> {
+            try {
+                for (int i = 0; i < 200; i++) {
+                    cache.put("abcdef", source);
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+        do {
+            try (InputStream inputStream = cache.get("abcdef")) {
+                assertNotNull(inputStream);
+                assertEquals(content.length, inputStream.readAllBytes().length);
+            }
+        } while (!puts.isDone());
+        puts.get();
     }
 
     private long countFilesInCache() throws IOException {

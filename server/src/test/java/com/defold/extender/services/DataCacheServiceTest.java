@@ -391,4 +391,13 @@ public class DataCacheServiceTest {
         assertEquals(1, cacheInfo.cachedFileCount.get());
         assertEquals(SHORT_KEY_CONTENT, Files.readString(tempDir.resolve("upload/ext/src/file.cpp")));
     }
+
+    @Test
+    public void testDownloadReportsObjectMissingFromCache() throws IOException {
+        DataCacheService dataCacheService = createLocalCacheService();
+
+        ExtenderException exception = assertThrows(ExtenderException.class,
+                () -> getCachedFile(dataCacheService, SHORT_KEY, "ext/src/file.cpp"));
+        assertEquals(String.format("Cache object ext/src/file.cpp (%s) was not found", SHORT_KEY), exception.getMessage());
+    }
 }

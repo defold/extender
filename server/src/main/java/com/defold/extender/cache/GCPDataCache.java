@@ -39,7 +39,7 @@ private static final Logger LOGGER = LoggerFactory.getLogger(GCPDataCache.class)
     @Override
     public InputStream get(String key) {
         Blob blob = storage.get(this.bucketName, getBlobKey(key));
-        return Channels.newInputStream(blob.reader());
+        return blob != null ? Channels.newInputStream(blob.reader()) : null;
     }
 
     @Override
