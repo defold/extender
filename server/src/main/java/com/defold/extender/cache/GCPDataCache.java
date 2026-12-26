@@ -113,6 +113,28 @@ private static final Logger LOGGER = LoggerFactory.getLogger(GCPDataCache.class)
         }
     }
     
+    @Override
+    public void remove(String key, String expectedChecksum) throws IOException {
+        String blobKey = getBlobKey(key);
+        try {
+            Blob blob = this.storage.get(this.bucketName, blobKey);
+            if (blob == null) {
+                return;
+            }
+            String actualChecksum;
+            try (InputStream inputStream = Channels.newInputStream(blob.reader())) {
+                actualChecksum = new CacheKeyGenerator().generate(inputStream);
+            }
+            if (actualChecksum.equals(expectedChecksum)) {
+                // Only delete the generation that failed verification. A repair
+                // that landed meanwhile has a different generation and stays.
+                this.storage.delete(blob.getBlobId(), Storage.BlobSourceOption.generationMatch(blob.getGeneration()));
+            }
+        } catch (StorageException exc) {
+            LOGGER.info("Cache object '{}' changed or could not be removed: {}", blobKey, exc.getReason());
+        }
+    }
+
     private String getBlobKey(final String key) {
         if (prefix == null || prefix.isEmpty()) {
             return key;

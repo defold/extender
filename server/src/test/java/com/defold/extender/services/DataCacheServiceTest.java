@@ -378,6 +378,22 @@ public class DataCacheServiceTest {
     }
 
     @Test
+    public void testDownloadRemovesCorruptCacheObject() throws IOException, ExtenderException {
+        DataCacheService dataCacheService = createLocalCacheService();
+        cacheShortKeyContent(dataCacheService);
+        Path cachedObject = tempDir.resolve("cache").resolve(SHORT_KEY.substring(0, 2)).resolve(SHORT_KEY);
+        Files.writeString(cachedObject, "damaged");
+
+        assertThrows(ExtenderException.class, () -> getCachedFile(dataCacheService, SHORT_KEY, "ext/src/file.cpp"));
+        assertFalse(Files.exists(cachedObject));
+
+        ByteArrayOutputStream answer = new ByteArrayOutputStream();
+        dataCacheService.queryCache(new ByteArrayInputStream(cacheInfoJson(SHORT_KEY, "ext/src/file.cpp")), answer);
+        CacheInfoWrapper info = new CacheInfoFileParser().parse(new ByteArrayInputStream(answer.toByteArray()));
+        assertFalse(info.getEntries().get(0).isCached());
+    }
+
+    @Test
     public void testQueryAndDownloadNestedPathWithShortKey() throws IOException, ExtenderException {
         DataCacheService dataCacheService = createLocalCacheService();
         cacheShortKeyContent(dataCacheService);
