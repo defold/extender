@@ -1,5 +1,6 @@
 package com.defold.extender.cache;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -31,15 +32,32 @@ private static final Logger LOGGER = LoggerFactory.getLogger(GCPDataCache.class)
     private Set<String> currentUpdates = new HashSet<>();
 
     public GCPDataCache(final String bucketName, final String prefix) {
-        this.storage = StorageOptions.getDefaultInstance().getService();
+        this(StorageOptions.getDefaultInstance().getService(), bucketName, prefix);
+    }
+
+    GCPDataCache(final Storage storage, final String bucketName, final String prefix) {
+        this.storage = storage;
         this.bucketName = bucketName;
         this.prefix = prefix;
     }
 
     @Override
-    public InputStream get(String key) {
-        Blob blob = storage.get(this.bucketName, getBlobKey(key));
-        return Channels.newInputStream(blob.reader());
+    public InputStream get(String key) throws IOException {
+        // Read by name: Blob.reader() is bound to the generation, which touch() replaces
+        InputStream content = new BufferedInputStream(Channels.newInputStream(storage.reader(this.bucketName, getBlobKey(key))));
+        try {
+            // The object is requested on the first read
+            content.mark(1);
+            content.read();
+            content.reset();
+            return content;
+        } catch (IOException e) {
+            content.close();
+            if (e.getCause() instanceof StorageException storageExc && storageExc.getCode() == 404) {
+                return null;
+            }
+            throw e;
+        }
     }
 
     @Override
