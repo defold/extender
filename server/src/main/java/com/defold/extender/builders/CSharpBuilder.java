@@ -181,10 +181,10 @@ public class CSharpBuilder {
         JobFiles.requireWithin(jobDir, assetsFile);
         try {
             for (JsonNode log : new ObjectMapper().readTree(Files.readAllBytes(assetsFile.toPath())).path("logs")) {
-                String code = log.path("code").asText();
+                String code = log.path("code").asString();
                 // a package that could not be downloaded is logged with the code "Undefined"
-                if (log.path("level").asText().equals("Error") && (!code.startsWith("NU") || SOURCE_ERRORS.contains(code)
-                        || MISSING_PACKAGE_ERRORS.contains(code) && SDK_PACKAGES.matcher(log.path("libraryId").asText()).matches())) {
+                if (log.path("level").asString().equals("Error") && (!code.startsWith("NU") || SOURCE_ERRORS.contains(code)
+                        || MISSING_PACKAGE_ERRORS.contains(code) && SDK_PACKAGES.matcher(log.path("libraryId").asString()).matches())) {
                     return true;
                 }
             }
