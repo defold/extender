@@ -1720,7 +1720,7 @@ class Extender {
         }
 
         for (File library : support.select(referenced, minOsVersion)) {
-            LOGGER.info("Adding Swift runtime library {} for the minimum OS version {}", library.getName(), minOsVersion);
+            LOGGER.info("Adding Swift runtime library {} for the minimum OS version {}", library.getName(), LogSanitizer.sanitize(minOsVersion));
             JobFiles.copyFileToDirectory(buildState.jobDir, new File(toolchain), library, buildState.buildDir);
         }
     }
