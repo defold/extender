@@ -1163,4 +1163,28 @@ public class ExtenderTest {
         BuildFailedException e = assertThrows(BuildFailedException.class, extender::resolveLocalAars);
         assertTrue(e.getOutput().contains("Bad.aar"), e.getOutput());
     }
+
+    @Test
+    public void aaptExtraPackagesOfWrongTypeIsTheClientsFailure(@TempDir File job, @TempDir File sdk) throws Exception {
+        FileUtils.copyDirectory(new File("test-data/sdk/a/defoldsdk/extender"), new File(sdk, "extender"));
+        File buildYml = new File(sdk, "extender/build.yml");
+        Files.writeString(buildYml.toPath(), Files.readString(buildYml.toPath())
+                .replaceAll("(?m)^( +)aapt2linkCmd:.*$", "$1aapt2linkCmd: 'true'\n$1rjavaCmd: 'true'"));
+        File upload = new File(job, "upload");
+        upload.mkdirs();
+        Extender extender = new Extender.Builder()
+                .setPlatform("armv7-android").setSdk(sdk).setJobDirectory(job).setUploadDirectory(upload)
+                .setBuildDirectory(new File(job, "build")).setEnv(createAndroidEnv()).build();
+        File compiled = new File(job, "build/compiled");
+        compiled.mkdirs();
+
+        Map<String, Object> wrong = Map.of("aaptExtraPackages", "com.example");
+        BuildFailedException e = assertThrows(BuildFailedException.class, () -> extender.linkAndroidResources(compiled, wrong));
+        assertTrue(e.getOutput().contains("aaptExtraPackages"), e.getOutput());
+        assertThrows(BuildFailedException.class, () -> extender.generateRJava(List.of(), wrong));
+
+        Map<String, Object> right = Map.of("aaptExtraPackages", List.of("com.example"));
+        assertDoesNotThrow(() -> extender.linkAndroidResources(compiled, right));
+        assertDoesNotThrow(() -> extender.generateRJava(List.of(), right));
+    }
 }

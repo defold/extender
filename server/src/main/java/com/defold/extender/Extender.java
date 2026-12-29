@@ -2057,7 +2057,7 @@ class Extender {
         return outputDirectory;
     }
 
-    private Map<String, File> linkAndroidResources(File compiledResourcesDir, Map<String, Object> mergedAppContext) throws ExtenderException {
+    Map<String, File> linkAndroidResources(File compiledResourcesDir, Map<String, Object> mergedAppContext) throws ExtenderException {
         LOGGER.info("Linking Android resources");
 
         Map<String, Object> context = createContext(mergedAppContext);
@@ -2079,9 +2079,7 @@ class Extender {
 
             // extra packages
             List<String> extraPackages = getExtraPackagesFromAndroidPackages();
-            if (mergedAppContext.containsKey("aaptExtraPackages")) {
-                extraPackages.addAll((List<String>)mergedAppContext.get("aaptExtraPackages"));
-            }
+            extraPackages.addAll(ExtenderUtil.getStringList(mergedAppContext, "aaptExtraPackages"));
             if (!extraPackages.isEmpty()) {
                 String extraPackagesString = String.join(":", extraPackages);
                 context.put("extraPackages", extraPackagesString);
@@ -2119,7 +2117,7 @@ class Extender {
     }
 
     // https://manpages.debian.org/jessie/aapt/aapt.1.en.html
-    private File generateRJava(List<String> resourceDirectories, Map<String, Object> mergedAppContext) throws ExtenderException {
+    File generateRJava(List<String> resourceDirectories, Map<String, Object> mergedAppContext) throws ExtenderException {
         File rJavaDir = new File(buildState.uploadDir, "_app/rjava");
         if (rJavaDir.exists()) {
             LOGGER.info("Using pre-existing R.java files");
@@ -2143,7 +2141,7 @@ class Extender {
 
         Map<String, Object> context = createContext(mergedAppContext);
         if (mergedAppContext.containsKey("aaptExtraPackages")) {
-            context.put("extraPackages", String.join(":", (List<String>)mergedAppContext.get("aaptExtraPackages")));
+            context.put("extraPackages", String.join(":", ExtenderUtil.getStringList(mergedAppContext, "aaptExtraPackages")));
         }
 
         // Use the merged manifest

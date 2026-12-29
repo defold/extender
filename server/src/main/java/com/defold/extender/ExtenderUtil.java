@@ -635,7 +635,7 @@ public class ExtenderUtil
         if (v instanceof List && isListOfStrings((List<Object>)v)) {
             return (List<String>)v;
         }
-        throw new BuildFailedException(String.format("The context variables only support strings or lists of strings. Key %s: %s (type %s)", key, v.toString(), v.getClass().getCanonicalName()));
+        throw new BuildFailedException(String.format("The manifest context variable '%s' must be a list of strings.", key));
     }
 
     // Does a regexp match on the filename for each file found in a directory
