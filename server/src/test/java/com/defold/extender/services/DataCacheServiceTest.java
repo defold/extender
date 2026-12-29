@@ -403,4 +403,13 @@ public class DataCacheServiceTest {
             assertThrows(BuildFailedException.class, () -> service.getCachedFiles(upload), path);
         }
     }
+
+    @Test
+    public void testDownloadReportsObjectMissingFromCache() throws IOException {
+        DataCacheService dataCacheService = createLocalCacheService();
+
+        ExtenderException exception = assertThrows(ExtenderException.class,
+                () -> getCachedFile(dataCacheService, SHORT_KEY, "ext/src/file.cpp"));
+        assertEquals(String.format("Cache object ext/src/file.cpp (%s) was not found", SHORT_KEY), exception.getMessage());
+    }
 }

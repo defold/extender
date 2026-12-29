@@ -115,27 +115,33 @@ public class GCPInstanceService implements RemoteInstanceController {
         return instancesClient.get(projectId, computeZone, instanceId).getStatus();
     }
 
+    @Override
     public boolean isInstanceSuspended(final String instanceId) {
         return getInstanceStatus(instanceId).equalsIgnoreCase(Status.SUSPENDED.toString());
     }
 
+    @Override
     public boolean isInstanceRunning(final String instanceId) {
         return getInstanceStatus(instanceId).equalsIgnoreCase(Status.RUNNING.toString());
     }
 
+    @Override
     public boolean isInstanceSuspending(final String instanceId) {
         return getInstanceStatus(instanceId).equalsIgnoreCase(Status.SUSPENDING.toString());
     }
 
+    @Override
     public boolean isInstanceStarting(final String instanceId) {
         return getInstanceStatus(instanceId).equalsIgnoreCase(Status.STAGING.toString());
     }
 
     // check if instance with 'instanceId' is controlled by the service
+    @Override
     public boolean isInstanceControlled(final String instanceId) {
         return instanceState.containsKey(instanceId);
     }
 
+    @Override
     public void touchInstance(String instanceId) throws InterruptedException, ExecutionException, TimeoutException {
         // if we instance was marked as alwaysOn we skip adding it during initialization
         if (!instanceState.containsKey(instanceId)) {

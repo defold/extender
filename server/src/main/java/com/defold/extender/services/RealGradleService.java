@@ -156,6 +156,7 @@ public class RealGradleService implements GradleServiceInterface {
         return new File(this.gradleHome);
     }
 
+    @Override
     public long getCacheSize() throws IOException {
         return calculateDirectorySize(Paths.get(this.gradleHome));
     }
