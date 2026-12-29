@@ -431,7 +431,9 @@ public class ExtenderController {
 
             File file = new File(uploadDirectory, name);
 
-            if (!ExtenderUtil.isChild(uploadDirectory, file)) { // in case the name contains "../"
+            try {
+                SandboxedPath.assertWithin(uploadDirectory, file); // in case the name contains "../"
+            } catch (BuildFailedException e) {
                 throw new BuildFailedException(String.format("Files must be relative to the upload package: '%s'", key));
             }
             if (file.exists()) {

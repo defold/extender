@@ -7,6 +7,7 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
@@ -1381,6 +1382,41 @@ public class R8BuilderTest {
 
         ExtenderException e = buildWithJar(tempDir, List.of(), Map.of(R8Builder.RULES_WITHOUT_JAR, context));
         assertTrue(e.getCause() instanceof EOFException, e.toString());
+        assertTrue(e instanceof BuildFailedException);
+    }
+
+    private static ExtenderException buildWithClass(File tempDir, String path, byte[] classFile) throws Exception {
+        File jar = new File(tempDir, path);
+        Files.createDirectories(jar.getParentFile().toPath());
+        createJarWithBytes(jar, Map.of("a/Test.class", classFile));
+        R8Builder.ExtensionContext context = R8Builder.createExtensionContext(new File(tempDir, "upload/ext"), List.of(), null);
+        return buildWithJar(tempDir, List.of(jar.getAbsolutePath()), Map.of(jar.getAbsolutePath(), context));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"upload/ext/lib/android/lib.jar, true", "build/tmp1javac/output.jar, false"})
+    public void truncatedClassIsTheClientsFailureOnlyInAnExtensionJar(String path, boolean clientsFailure,
+            @TempDir File tempDir) throws Exception {
+        ExtenderException e = buildWithClass(tempDir, path, Arrays.copyOf(createMinimalClassFile("a/Test"), 12));
+        assertTrue(e.getCause() instanceof EOFException, e.toString());
+        assertEquals(clientsFailure, e instanceof BuildFailedException);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"upload/ext/lib/android/lib.jar, true", "build/tmp1javac/output.jar, false"})
+    public void invalidClassNameIsTheClientsFailureOnlyInAnExtensionJar(String path, boolean clientsFailure,
+            @TempDir File tempDir) throws Exception {
+        ExtenderException e = buildWithClass(tempDir, path, createMinimalClassFile("a//Test"));
+        assertTrue(e.getOutput().contains("Invalid class name"), e.getOutput());
+        assertEquals(clientsFailure, e instanceof BuildFailedException);
+    }
+
+    // the class is compiled from the sources of the extension
+    @Test
+    public void oversizedClassInAServerJarIsTheClientsFailure(@TempDir File tempDir) throws Exception {
+        ExtenderException e = buildWithClass(tempDir, "build/tmp1javac/output.jar",
+                createOversizedClassFileHeader(new R8Configuration().getMaxClassfileHeaderBytes()));
+        assertTrue(e.getMessage().contains("Class file header exceeds"), e.toString());
         assertTrue(e instanceof BuildFailedException);
     }
 }

@@ -137,8 +137,9 @@ class ExtensionManifestValidator {
                 String s = String.join("/", subtokens);
                 File f = new File(extensionFolder, s);
 
-                if (!ExtenderUtil.isChild(extensionFolder, f))
-                {
+                try {
+                    SandboxedPath.assertWithin(extensionFolder, f);
+                } catch (BuildFailedException e) {
                     throw new BuildFailedException(String.format("Error in '%s': The include '%s' path must be relative subdirectory to the extension folder '%s'", extensionName, include, extensionFolder));
                 }
 

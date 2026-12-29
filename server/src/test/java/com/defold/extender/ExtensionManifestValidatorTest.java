@@ -615,10 +615,12 @@ public class ExtensionManifestValidatorTest {
         ExtensionManifestValidator validator = swiftValidator(null);
         Files.createSymbolicLink(new File(folder, "lib").toPath(), Path.of("missing"));
 
-        ExtenderException e = assertThrows(ExtenderException.class,
-                () -> validateSwiftContext(validator, folder, "additionalFrameworkSearchPaths", "lib"));
-        assertFalse(e instanceof BuildFailedException, e.getOutput());
-        assertInstanceOf(BuildFailedException.class, assertThrows(ExtenderException.class,
-                () -> validateSwiftContext(validator, folder, "additionalFrameworkSearchPaths", "../other")));
+        for (String key : List.of("additionalFrameworkSearchPaths", "includes")) {
+            ExtenderException e = assertThrows(ExtenderException.class,
+                    () -> validateSwiftContext(validator, folder, key, "lib/include"));
+            assertFalse(e instanceof BuildFailedException, e.getOutput());
+            assertInstanceOf(BuildFailedException.class, assertThrows(ExtenderException.class,
+                    () -> validateSwiftContext(validator, folder, key, "../other/include")));
+        }
     }
 }

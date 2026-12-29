@@ -462,10 +462,7 @@ final class R8Builder {
                     consumerRules.add(extractedRule.getAbsolutePath());
                 }
             } catch (ZipException | EOFException e) {
-                if (isExtensionJar.test(jar)) {
-                    throw new BuildFailedException(e, String.format("Invalid extension jar %s: %s", jar.getName(), e.getMessage()));
-                }
-                throw new ExtenderException(e, "Failed to read R8 consumer rules from " + jarPath);
+                throw invalidJar(isExtensionJar.test(jar), e, String.format("Invalid jar %s: %s", jar.getName(), e.getMessage()));
             } catch (IOException e) {
                 throw new ExtenderException(e, "Failed to read R8 consumer rules from " + jarPath);
             }
@@ -564,6 +561,10 @@ final class R8Builder {
                 || ExtenderUtil.isChild(new File(buildDir, Extender.LOCAL_AARS_DIR), jar);
     }
 
+    private static ExtenderException invalidJar(boolean isExtensionJar, IOException e, String message) {
+        return isExtensionJar ? new BuildFailedException(e, message) : new ExtenderException(e, message);
+    }
+
     private List<String> getProtectedJars(Map<String, ExtensionContext> extensionJarMap) {
         Set<String> protectedJars = new TreeSet<>();
         for (Map.Entry<String, ExtensionContext> extensionEntry : extensionJarMap.entrySet()) {
@@ -591,6 +592,12 @@ final class R8Builder {
         }
     }
 
+    private static final class ClassFileLimitException extends IOException {
+        ClassFileLimitException(String message) {
+            super(message);
+        }
+    }
+
     private static final class BoundedClassFileInputStream extends FilterInputStream {
         private final ClassFileReadBudget budget;
         private final int maxClassfileHeaderBytes;
@@ -613,13 +620,13 @@ final class R8Builder {
             }
             int classRemaining = maxClassfileHeaderBytes - classBytes;
             if (classRemaining <= 0) {
-                throw new MalformedClassException(String.format(
+                throw new ClassFileLimitException(String.format(
                         "Class file header exceeds the %d-byte read limit",
                         maxClassfileHeaderBytes));
             }
             long totalRemaining = maxTotalClassfileHeaderBytes - budget.totalBytes;
             if (totalRemaining <= 0) {
-                throw new MalformedClassException(String.format(
+                throw new ClassFileLimitException(String.format(
                         "Class file headers exceed the %d-byte aggregate read limit",
                         maxTotalClassfileHeaderBytes));
             }
@@ -796,6 +803,14 @@ final class R8Builder {
             List<String> jarPaths,
             File outputFile,
             R8Configuration r8Configuration) throws IOException, ExtenderException {
+        return writeProtectedJarKeepRules(jarPaths, outputFile, r8Configuration, jar -> true);
+    }
+
+    private static File writeProtectedJarKeepRules(
+            List<String> jarPaths,
+            File outputFile,
+            R8Configuration r8Configuration,
+            Predicate<File> isExtensionJar) throws IOException, ExtenderException {
         Set<String> classNames = new TreeSet<>();
         int classEntryCount = 0;
         ClassFileReadBudget classFileReadBudget = new ClassFileReadBudget();
@@ -831,14 +846,16 @@ final class R8Builder {
                                 entry,
                                 classFileReadBudget,
                                 r8Configuration);
-                    } catch (MalformedClassException | EOFException | UTFDataFormatException | ZipException e) {
+                    } catch (ClassFileLimitException e) {
                         throw new BuildFailedException(e, String.format(
                                 "Failed to read class file %s from %s: %s",
                                 entryName,
                                 jar,
                                 e.getMessage()));
                     } catch (IOException e) {
-                        throw new ExtenderException(e, String.format(
+                        boolean malformed = e instanceof MalformedClassException || e instanceof EOFException
+                                || e instanceof UTFDataFormatException || e instanceof ZipException;
+                        throw invalidJar(malformed && isExtensionJar.test(jar), e, String.format(
                                 "Failed to read class file %s from %s: %s",
                                 entryName,
                                 jar,
@@ -852,7 +869,7 @@ final class R8Builder {
                     try {
                         className = toR8ClassPattern(internalName);
                     } catch (IOException e) {
-                        throw new BuildFailedException(e, String.format(
+                        throw invalidJar(isExtensionJar.test(jar), e, String.format(
                                 "Invalid class name in %s from %s: %s",
                                 entryName,
                                 jar,
@@ -868,6 +885,8 @@ final class R8Builder {
                         }
                     }
                 }
+            } catch (ZipException | EOFException e) {
+                throw invalidJar(isExtensionJar.test(jar), e, String.format("Invalid jar %s: %s", jar.getName(), e.getMessage()));
             }
         }
 
@@ -1094,9 +1113,7 @@ final class R8Builder {
         if (!protectedJars.isEmpty()) {
             File generatedRules = new File(buildDir, "generated-extension-rules.keep");
             try {
-                writeProtectedJarKeepRules(protectedJars, generatedRules, r8Configuration);
-            } catch (ZipException | EOFException e) {
-                throw new BuildFailedException(e, "Invalid extension jar: " + e.getMessage());
+                writeProtectedJarKeepRules(protectedJars, generatedRules, r8Configuration, this::isExtensionJar);
             } catch (IOException e) {
                 throw new ExtenderException(e, "Failed to generate R8 rules for unconfigured extension jars");
             }

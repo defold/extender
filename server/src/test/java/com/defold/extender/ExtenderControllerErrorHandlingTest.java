@@ -5,7 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
@@ -27,6 +29,7 @@ import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -191,5 +194,23 @@ public class ExtenderControllerErrorHandlingTest {
                 .andExpect(status().isInternalServerError());
 
         assertEquals(Level.ERROR, lastEvent().getLevel());
+    }
+
+    @Test
+    public void ioErrorWhileCheckingAnUploadPathIsAServerError() throws Exception {
+        try (MockedStatic<SandboxedPath> paths = mockStatic(SandboxedPath.class, CALLS_REAL_METHODS)) {
+            paths.when(() -> SandboxedPath.assertWithin(any(File.class), any(File.class)))
+                    .thenThrow(new ExtenderException(new IOException("Input/output error"), "Failed to resolve real path"));
+            mockMvc.perform(multipart("/build_async/x86_64-linux/abc").file(someUpload())).andExpect(status().isInternalServerError());
+        }
+        assertEquals(Level.ERROR, lastEvent().getLevel());
+    }
+
+    @Test
+    public void uploadPathOutsideThePackageIsAClientError() throws Exception {
+        mockMvc.perform(multipart("/build_async/x86_64-linux/abc")
+                        .file(new MockMultipartFile("a/../../../main.cpp", "main.cpp", "text/plain", new byte[1])))
+                .andExpect(status().isUnprocessableEntity());
+        assertEquals(Level.WARN, lastEvent().getLevel());
     }
 }
