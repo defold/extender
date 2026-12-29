@@ -12,7 +12,11 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +25,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -153,6 +159,37 @@ public class ExtenderControllerErrorHandlingTest {
         assertEquals(Level.WARN, lastEvent().getLevel());
 
         mockMvc.perform(multipart("/build_async/x86_64-linux/abc").file(someUpload())).andExpect(status().isInternalServerError());
+        assertEquals(Level.ERROR, lastEvent().getLevel());
+    }
+
+    private static byte[] zipWithEntry(String name) throws IOException {
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        try (ZipOutputStream out = new ZipOutputStream(archive)) {
+            out.putNextEntry(new ZipEntry(name));
+            out.write(1);
+        }
+        return archive.toByteArray();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/abs/main.cpp", "../../main.cpp"})
+    public void unsafePathInTheSourceArchiveIsAClientError(String name) throws Exception {
+        mockMvc.perform(multipart("/build_async/x86_64-linux/abc").file(new MockMultipartFile(
+                        "__source_code__.zip", "__source_code__.zip", "application/zip", zipWithEntry(name))))
+                .andExpect(status().isUnprocessableEntity());
+
+        ILoggingEvent event = lastEvent();
+        assertEquals(Level.WARN, event.getLevel());
+        assertNull(event.getThrowableProxy());
+    }
+
+    @Test
+    public void ioErrorWhileUnpackingTheSourceArchiveIsAServerError() throws Exception {
+        // main.cpp is uploaded as a file, so the directory of the same name cannot be created
+        mockMvc.perform(multipart("/build_async/x86_64-linux/abc").file(someUpload()).file(new MockMultipartFile(
+                        "__source_code__.zip", "__source_code__.zip", "application/zip", zipWithEntry("main.cpp/a.cpp"))))
+                .andExpect(status().isInternalServerError());
+
         assertEquals(Level.ERROR, lastEvent().getLevel());
     }
 }

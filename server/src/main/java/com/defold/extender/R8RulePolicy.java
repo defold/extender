@@ -121,14 +121,12 @@ final class R8RulePolicy {
     }
 
     static byte[] readAndValidate(ZipFile zipFile, ZipEntry entry, Budget budget)
-            throws ExtenderException {
+            throws IOException, ExtenderException {
         String source = zipFile.getName() + "!/" + entry.getName();
         try (InputStream input = zipFile.getInputStream(entry)) {
             return normalizeAndValidate(
                     readBounded(input, entry.getSize(), source, budget),
                     source);
-        } catch (IOException e) {
-            throw new ExtenderException(e, "Failed to read R8 consumer rules from " + source);
         }
     }
 

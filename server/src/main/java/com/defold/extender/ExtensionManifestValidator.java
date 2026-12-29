@@ -193,7 +193,7 @@ class ExtensionManifestValidator {
             }
             try {
                 SandboxedPath.resolve(extensionFolder, path);
-            } catch (ExtenderException e) {
+            } catch (BuildFailedException e) {
                 throw new BuildFailedException(String.format("Error in '%s': The path '%s' in '%s' must be inside the extension folder: %s",
                         extensionName, path, key, e.getMessage()));
             }

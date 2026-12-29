@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
@@ -405,7 +406,8 @@ final class R8Builder {
                 rulesRoot,
                 r8Configuration,
                 new R8RulePolicy.Budget(r8Configuration),
-                emptyRuleBase);
+                emptyRuleBase,
+                jar -> false);
     }
 
     private static List<String> collectConsumerRules(
@@ -415,7 +417,8 @@ final class R8Builder {
             File rulesRoot,
             R8Configuration r8Configuration,
             R8RulePolicy.Budget ruleBudget,
-            File emptyRuleBase) throws ExtenderException {
+            File emptyRuleBase,
+            Predicate<File> isExtensionJar) throws ExtenderException {
         try {
             Files.createDirectories(rulesRoot.toPath());
         } catch (IOException e) {
@@ -458,6 +461,11 @@ final class R8Builder {
                     R8RulePolicy.writeSanitized(extractedRule, contents, emptyRuleBase);
                     consumerRules.add(extractedRule.getAbsolutePath());
                 }
+            } catch (ZipException | EOFException e) {
+                if (isExtensionJar.test(jar)) {
+                    throw new BuildFailedException(e, String.format("Invalid extension jar %s: %s", jar.getName(), e.getMessage()));
+                }
+                throw new ExtenderException(e, "Failed to read R8 consumer rules from " + jarPath);
             } catch (IOException e) {
                 throw new ExtenderException(e, "Failed to read R8 consumer rules from " + jarPath);
             }
@@ -548,6 +556,12 @@ final class R8Builder {
             programJars.add(stripEmbeddedRuleEntries(originalJar, strippedJar).getPath());
         }
         return programJars;
+    }
+
+    // as opposed to the jars of the SDK, of Gradle and of the build itself
+    private boolean isExtensionJar(File jar) {
+        return ExtenderUtil.isChild(uploadDir, jar)
+                || ExtenderUtil.isChild(new File(buildDir, Extender.LOCAL_AARS_DIR), jar);
     }
 
     private List<String> getProtectedJars(Map<String, ExtensionContext> extensionJarMap) {
@@ -1073,14 +1087,15 @@ final class R8Builder {
                 consumerRulesDir,
                 r8Configuration,
                 ruleBudget,
-                emptyRuleBase));
+                emptyRuleBase,
+                this::isExtensionJar));
 
         List<String> protectedJars = getProtectedJars(extensionJarMap);
         if (!protectedJars.isEmpty()) {
             File generatedRules = new File(buildDir, "generated-extension-rules.keep");
             try {
                 writeProtectedJarKeepRules(protectedJars, generatedRules, r8Configuration);
-            } catch (ZipException e) {
+            } catch (ZipException | EOFException e) {
                 throw new BuildFailedException(e, "Invalid extension jar: " + e.getMessage());
             } catch (IOException e) {
                 throw new ExtenderException(e, "Failed to generate R8 rules for unconfigured extension jars");

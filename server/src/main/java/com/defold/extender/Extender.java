@@ -104,6 +104,7 @@ class Extender {
     static final String FOLDER_COMMON_SRC = "commonsrc";// common source shared between both types
 
     static final String APPMANIFEST_FILENAME = "app.manifest";
+    static final String LOCAL_AARS_DIR = "local_aars";
 
     private static final String MANIFEST_IOS    = "Info.plist";
     private static final String MANIFEST_OSX    = "Info.plist";
@@ -372,6 +373,19 @@ class Extender {
         return processExecutor.getOutput();
     }
 
+    void executeJavac(Map<String, Object> context) throws ExtenderException {
+        try {
+            executeCommand(ExtenderUtil.sanitizeJavacCmd(platformConfig.javacCmd), context);
+        } catch (BuildFailedException e) {
+            // 3 is a system error such as running out of memory, 4 a crash of the compiler
+            if (e.getCause() instanceof CommandFailedException failure
+                    && (failure.getExitCode() == 3 || failure.getExitCode() == 4)) {
+                throw new ExtenderException(failure, e.getOutput());
+            }
+            throw e;
+        }
+    }
+
     private ExtenderException commandFailure(Exception e) {
         if (e instanceof CommandFailedException failure && failure.isToolError()) {
             return new BuildFailedException(e, processExecutor.getOutput());
@@ -521,7 +535,7 @@ class Extender {
 
     List<String> getExtensionLocalAarJars(File extDir) throws ExtenderException {
         Set<String> jars = new TreeSet<>();
-        File localAarsDir = new File(buildState.buildDir, "local_aars");
+        File localAarsDir = new File(buildState.buildDir, LOCAL_AARS_DIR);
         for (String path : getExtensionLibAars(extDir)) {
             File aar = new File(path);
             File unpacked = SandboxedPath.resolve(localAarsDir, extDir.getName() + "-" + aar.getName());
@@ -1587,7 +1601,7 @@ class Extender {
                     context.put("classesDir", classesDir.getAbsolutePath());
                     context.put("classPath", classPath);
                     context.put("sourcesListFile", sourcesListFile.getAbsolutePath());
-                    executeCommand(ExtenderUtil.sanitizeJavacCmd(platformConfig.javacCmd), context);
+                    executeJavac(context);
                 }
 
                 // Collect all classes into a Jar file
@@ -2176,7 +2190,7 @@ class Extender {
                 context.put("classesDir", classesDir.getAbsolutePath());
                 context.put("classPath", classesDir.getAbsolutePath());
                 context.put("sourcesListFile", sourcesListFile.getAbsolutePath());
-                executeCommand(ExtenderUtil.sanitizeJavacCmd(platformConfig.javacCmd), context);
+                executeJavac(context);
 
                 // Collect all classes into a Jar file
                 context = createContext(mergedAppContext);
@@ -2266,7 +2280,7 @@ class Extender {
 
             context.put("classPath", classPath);
             context.put("sourcesListFile", sourcesListFile.getAbsolutePath());
-            executeCommand(ExtenderUtil.sanitizeJavacCmd(platformConfig.javacCmd), context);
+            executeJavac(context);
 
             // Collect all classes into a Jar file
             context = createContext(manifestContext);
@@ -3073,7 +3087,7 @@ class Extender {
     // Gradle service produces, so that their classes.jar, libs/, res/, assets/, jni/ and
     // AndroidManifest.xml are consumed just like AGP's exploded Maven dependencies.
     void resolveLocalAars() throws ExtenderException {
-        File aarsDir = new File(buildState.buildDir, "local_aars");
+        File aarsDir = new File(buildState.buildDir, LOCAL_AARS_DIR);
 
         for (File extDir : this.extDirs) {
             for (String path : getExtensionLibAars(extDir)) {
@@ -3089,6 +3103,9 @@ class Extender {
                 LOGGER.info("Unpacking local Android archive {}", aar.getName());
                 try (InputStream is = new FileInputStream(aar)) {
                     ZipUtils.unzip(is, unpacked.toPath());
+                }
+                catch (ZipUtils.UnsafeEntryException e) {
+                    throw new BuildFailedException(e, "Failed to unpack .aar file: " + aar.getName() + ". " + e.getMessage());
                 }
                 catch (IOException e) {
                     throw new ExtenderException(e, "Failed to unpack .aar file: " + aar.getName());

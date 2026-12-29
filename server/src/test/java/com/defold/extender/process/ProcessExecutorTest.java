@@ -17,6 +17,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class ProcessExecutorTest {
 
@@ -276,5 +278,25 @@ public class ProcessExecutorTest {
         for (int code : new int[] {-1, 126, 127, 128, 134, 137, 139, 143, 152, 153, 159, 254, 255}) {
             assertFalse(new CommandFailedException(code, "").isToolError(), "exit " + code);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void parallelServerFaultWinsOverToolError(boolean toolErrorFirst) {
+        List<String> commands = toolErrorFirst
+                ? List.of("false", "no-such-command-extender")
+                : List.of("no-such-command-extender", "false");
+        IOException e = assertThrows(IOException.class,
+                () -> ProcessExecutor.executeCommands(new ProcessExecutor(), commands));
+        assertFalse(e instanceof CommandFailedException failure && failure.isToolError(), e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void parallelTimeoutWinsOverToolError(boolean toolErrorFirst) {
+        ProcessExecutor pe = new ProcessExecutor();
+        pe.setCommandTimeout(1000);
+        List<String> commands = toolErrorFirst ? List.of("false", "sleep 30") : List.of("sleep 30", "false");
+        assertThrows(CommandTimeoutException.class, () -> ProcessExecutor.executeCommands(pe, commands));
     }
 }

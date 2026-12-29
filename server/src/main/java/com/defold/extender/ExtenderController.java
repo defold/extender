@@ -460,6 +460,8 @@ public class ExtenderController {
             LOGGER.debug("Source code archive found. Unarchiving...");
             try (InputStream fis = new FileInputStream(sourceCodeArchive)) {
                 ZipUtils.unzip(fis, uploadDirectory.toPath());
+            } catch (ZipUtils.UnsafeEntryException e) {
+                throw new BuildFailedException(e, e.getMessage());
             }
         }
     }

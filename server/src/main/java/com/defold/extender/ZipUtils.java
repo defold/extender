@@ -27,20 +27,29 @@ import com.defold.extender.process.JobFiles;
 public class ZipUtils {
     private static int bufferSize = 128 * 1024;
 
+    /** The archive holds an entry that would end up outside the target directory, or a symlink. */
+    public static class UnsafeEntryException extends IOException {
+        UnsafeEntryException(String message, Exception cause) {
+            super(message, cause);
+        }
+    }
+
     public static void unzip(InputStream inputStream, Path targetDirectory) throws IOException {
         try (ZipArchiveInputStream zipInputStream = new ZipArchiveInputStream(inputStream)) {
             ZipArchiveEntry zipEntry = zipInputStream.getNextEntry();
 
             while (zipEntry != null) {
                 if (zipEntry.isUnixSymlink()) {
-                    throw new IOException("Zip entry is a symlink (rejected): " + zipEntry.getName());
+                    throw new UnsafeEntryException("Zip entry is a symlink (rejected): " + zipEntry.getName(), null);
                 }
 
                 File entryTargetFile;
                 try {
                     entryTargetFile = SandboxedPath.resolve(targetDirectory.toFile(), zipEntry.getName());
+                } catch (BuildFailedException e) {
+                    throw new UnsafeEntryException("Unsafe zip entry: " + e.getMessage(), e);
                 } catch (ExtenderException e) {
-                    throw new IOException("Unsafe zip entry: " + e.getMessage(), e);
+                    throw new IOException("Failed to unpack zip entry: " + e.getMessage(), e);
                 }
 
                 if (zipEntry.isDirectory()) {

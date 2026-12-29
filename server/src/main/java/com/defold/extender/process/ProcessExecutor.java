@@ -632,8 +632,19 @@ public class ProcessExecutor implements AutoCloseable {
         }
         List<Future<Void>> futures = executor.invokeAll(callables);
         try {
+            ExecutionException failure = null;
             for (Future<Void> future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (ExecutionException e) {
+                    // a server fault must not hide behind the error of another command's tool
+                    if (failure == null || isToolError(failure) && !isToolError(e)) {
+                        failure = e;
+                    }
+                }
+            }
+            if (failure != null) {
+                throw failure;
             }
         } catch (ExecutionException e) {
             if (e.getCause() instanceof IOException) {
@@ -649,5 +660,9 @@ public class ProcessExecutor implements AutoCloseable {
         } finally {
             executor.shutdown();
         }
+    }
+
+    private static boolean isToolError(ExecutionException e) {
+        return e.getCause() instanceof CommandFailedException failure && failure.isToolError();
     }
 }

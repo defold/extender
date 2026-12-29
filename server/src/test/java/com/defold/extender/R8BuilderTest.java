@@ -11,6 +11,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -1306,5 +1307,80 @@ public class R8BuilderTest {
         }
         assertThrows(BuildFailedException.class, () ->
             R8Builder.writeProtectedJarKeepRules(List.of(jar.getAbsolutePath()), new File(dir, "generated.keep")));
+    }
+
+    private static ExtenderException buildWithJar(File tempDir, File jar) throws IOException {
+        return buildWithJar(tempDir, List.of(jar.getAbsolutePath()), Map.of());
+    }
+
+    private static ExtenderException buildWithJar(File tempDir, List<String> allJars,
+            Map<String, R8Builder.ExtensionContext> extensionJarMap) throws IOException {
+        File uploadDir = new File(tempDir, "upload");
+        File buildDir = new File(tempDir, "build");
+        File appRules = new File(uploadDir, "_app/app.keep");
+        Files.createDirectories(appRules.getParentFile().toPath());
+        Files.createDirectories(buildDir.toPath());
+        Files.writeString(appRules.toPath(), "-keep class App");
+        File aaptRules = new File(buildDir, "aapt-generated.keep");
+        Files.writeString(aaptRules.toPath(), "-keep class B");
+        PlatformConfig config = new PlatformConfig();
+        config.r8Cmd = "r8-command";
+        config.r8Version = "8.13.19";
+        R8Builder builder = new R8Builder(uploadDir, buildDir, config, List.of(), new HashMap<>(), 21,
+                new R8Configuration(), new TemplateExecutor(), (command, context) -> {});
+        return assertThrows(ExtenderException.class,
+                () -> builder.build(allJars, extensionJarMap, aaptRules, null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"upload/ext/lib/android/lib.jar", "build/local_aars/ext-Lib.aar/classes.jar"})
+    public void truncatedExtensionJarIsTheClientsFailure(String path, @TempDir File tempDir) throws Exception {
+        File jar = new File(tempDir, path);
+        Files.createDirectories(jar.getParentFile().toPath());
+        Files.writeString(jar.toPath(), "PK truncated");
+        assertTrue(buildWithJar(tempDir, jar) instanceof BuildFailedException);
+    }
+
+    @Test
+    public void corruptRuleInAnExtensionJarIsTheClientsFailure(@TempDir File tempDir) throws Exception {
+        File jar = new File(tempDir, "upload/ext/lib/android/lib.jar");
+        Files.createDirectories(jar.getParentFile().toPath());
+        String name = "META-INF/proguard/rules.pro";
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(jar.toPath()))) {
+            out.putNextEntry(new ZipEntry(name));
+            out.write("-keep class A".getBytes(StandardCharsets.UTF_8));
+        }
+        byte[] bytes = Files.readAllBytes(jar.toPath());
+        Arrays.fill(bytes, 30 + name.length(), 30 + name.length() + 4, (byte) 0xff);
+        Files.write(jar.toPath(), bytes);
+        assertTrue(buildWithJar(tempDir, jar) instanceof BuildFailedException);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"sdk/engine.jar", "gradle/dependency.jar", "build/tmp1javac/output.jar"})
+    public void truncatedServerJarIsAServerFault(String path, @TempDir File tempDir) throws Exception {
+        File jar = new File(tempDir, path);
+        Files.createDirectories(jar.getParentFile().toPath());
+        Files.writeString(jar.toPath(), "PK truncated");
+        assertFalse(buildWithJar(tempDir, jar) instanceof BuildFailedException);
+    }
+
+    // excludeJars can keep a jar of an extension without rules out of allJars
+    @Test
+    public void corruptExcludedJarIsTheClientsFailure(@TempDir File tempDir) throws Exception {
+        File extDir = new File(tempDir, "upload/ext");
+        File jar = new File(extDir, "lib/android/lib.jar");
+        Files.createDirectories(jar.getParentFile().toPath());
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(jar.toPath()))) {
+            out.putNextEntry(new ZipEntry("a.txt"));
+        }
+        byte[] bytes = Files.readAllBytes(jar.toPath());
+        bytes[bytes.length - 2] = 1; // a comment longer than the file: ZipFile throws an EOFException
+        Files.write(jar.toPath(), bytes);
+        R8Builder.ExtensionContext context = R8Builder.createExtensionContext(extDir, List.of(jar.getAbsolutePath()), null);
+
+        ExtenderException e = buildWithJar(tempDir, List.of(), Map.of(R8Builder.RULES_WITHOUT_JAR, context));
+        assertTrue(e.getCause() instanceof EOFException, e.toString());
+        assertTrue(e instanceof BuildFailedException);
     }
 }
