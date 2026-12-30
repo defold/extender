@@ -31,10 +31,12 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.io.FileSystemResource;
 import org.yaml.snakeyaml.Yaml;
 
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.services.cocoapods.PodUtils;
 
@@ -267,6 +269,8 @@ public class SwiftPackageManagerServiceTest {
         assertEquals(List.of("Sentry", "Other"), SwiftPackageManagerService.harvestMismatchedTargets(log));
         assertEquals(List.of(), SwiftPackageManagerService.harvestMismatchedTargets(null));
 
+        // the archive in the cache has the checksum of the declaration for 0.zip below
+        String mismatch = "'Sentry' (ef) " + SwiftPackageManagerService.CHECKSUM_MISMATCH_MARKER + " (ab)";
         File pkg = new File(dir, "checkouts/sentry-cocoa");
         pkg.mkdirs();
         Files.writeString(new File(pkg, "Package.swift").toPath(),
@@ -277,11 +281,26 @@ public class SwiftPackageManagerServiceTest {
             + "    .binaryTarget(name: \"Sentry-Dynamic\", url: \"https://example.com/Dynamic.zip\", checksum: \"cd\"),\n"
             + "    .binaryTarget(name: \"Local\", path: \"Local.xcframework\")])\n");
         assertEquals("https://github.com/getsentry/sentry-cocoa/releases/download/9.18.0/Sentry.xcframework.zip",
-            SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry"));
-        assertEquals("https://example.com/Dynamic.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry-Dynamic"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Local"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Other"));
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(new File(dir, "nowhere"), "Sentry"));
+            SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch));
+        assertEquals("https://example.com/Dynamic.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry-Dynamic",
+            SwiftPackageManagerService.CHECKSUM_MISMATCH_MARKER + " (cd)"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Local", mismatch));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Other", mismatch));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(new File(dir, "nowhere"), "Sentry", mismatch));
+
+        Files.writeString(new File(pkg, "Package.swift").toPath(),
+            "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/\\(version)/Sentry.zip\", checksum: \"ab\")\n");
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch), "interpolated url");
+
+        Files.writeString(new File(pkg, "Package.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\")\n");
+        Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\")\n");
+        assertEquals("https://example.com/1.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch));
+        Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/2.zip\")\n");
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch), "two different archives");
+        Files.writeString(new File(pkg, "Package@swift-5.9.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/2.zip\", checksum: \"ab\")\n"
+            + "    // .binaryTarget(name: \"Sentry\", url: \"https://example.com/0.zip\", checksum: \"ef\")\n");
+        Files.writeString(new File(pkg, "Package.swift").toPath(), "    .binaryTarget(name: \"Sentry\", url: \"https://example.com/1.zip\", checksum: \"ee\")\n");
+        assertEquals("https://example.com/2.zip", SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry", mismatch));
     }
 
     @Test
@@ -297,7 +316,8 @@ public class SwiftPackageManagerServiceTest {
         pkg.mkdirs();
         Files.createSymbolicLink(new File(pkg, "Package.swift").toPath(), new File(outside, "secret").toPath());
 
-        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry"));
+        assertNull(SwiftPackageManagerService.findArtifactUrlInCheckouts(dir, "Sentry",
+            SwiftPackageManagerService.CHECKSUM_MISMATCH_MARKER + " (ab)"));
     }
 
     @Test
@@ -504,6 +524,38 @@ public class SwiftPackageManagerServiceTest {
             SwiftPackageManagerService.withUserDirSuffix(List.of("xcodebuild", "build"), "extender-spm-x"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "xcodebuild: error: Could not resolve package dependencies:\n  Cloning of repository https://github.com/a/b failed:\n"
+            + "    fatal: transport 'https' not allowed",
+        "  failed downloading 'https://example.com/A.zip' which is required by binary target 'A': downloadError",
+        "  could not fetch \"https://example.com/A.zip\" required by binary target A",
+        "  failed downloading 'http://example.com/A.zip' which is required by binary target 'A'\n"
+            + "  failed downloading 'https://example.com/B.zip' which is required by binary target 'B'"
+    })
+    public void testMissedDiscoveryIsAServerFailure(String output) {
+        ExtenderException failure = SwiftPackageManagerService.buildFailure(output, false);
+        assertFalse(failure instanceof BuildFailedException);
+        assertTrue(failure.getOutput().contains(output));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "/src/a.swift:1:1: error: cannot find 'x' in scope",
+        "Could not resolve package dependencies:\n  no versions of 'b' match the requirement 2.0.0..<3.0.0",
+        "fatal: transport 'ssh' not allowed",
+        "fatal: transport 'http' not allowed",
+        "fatal: transport 'https' not allowed\n"
+            + "fatal: clone of 'https://github.com/a/sub' into submodule path '/job/checkouts/b/sub' failed",
+        "  failed downloading 'http://example.com/A.zip' which is required by binary target 'A'",
+        "  failed extracting 'https://example.com/A.zip' which is required by binary target 'A': invalid archive",
+        "  invalid archive returned from 'https://example.com/A.zip' which is required by binary target 'A'",
+        "checksum of downloaded artifact of binary target 'A' (ab) does not match checksum specified by the manifest (cd)"
+    })
+    public void testGraphOrCodeFailureIsABuildFailure(String output) {
+        assertTrue(SwiftPackageManagerService.buildFailure(output, false) instanceof BuildFailedException);
+    }
+
     @Test
     public void testOfflineBuildHints() {
         assertEquals("", SwiftPackageManagerService.offlineBuildHint(null));
@@ -543,25 +595,11 @@ public class SwiftPackageManagerServiceTest {
         makeLocalPackage(repos, pkgC, null);
         makeLocalPackage(repos, pkgB, pkgC);
         makeLocalPackage(repos, pkgA, pkgB);
-        File mirrorsDir = new File(service.ensureCacheDirInitialized().toFile(), SwiftPackageManagerService.MIRRORS_SUBDIR);
         for (String name : List.of(pkgA, pkgB, pkgC)) {
-            String key = SpmManifestParser.canonicalKey("https://github.com/acme/" + name + ".git");
-            File mirror = new File(mirrorsDir, SwiftPackageManagerService.mirrorDirName(key));
-            mirror.getParentFile().mkdirs();
-            git(rootDir, "git", "clone", "--mirror", "--quiet", new File(repos, name).getAbsolutePath(),
-                mirror.getAbsolutePath());
-            // a fresh fetch marker keeps the service from trying to update the mirror
-            Files.write(new File(mirrorsDir, mirror.getName() + SwiftPackageManagerService.FETCH_MARKER_SUFFIX)
-                .toPath(), new byte[0]);
+            seedMirror(service, rootDir, repos, name);
         }
 
-        File manifestDir = new File(rootDir, "job/upload/spmext/osx");
-        manifestDir.mkdirs();
-        File manifest = new File(manifestDir, "SwiftPackages.json");
-        Files.writeString(manifest.toPath(),
-            "{ \"platform\": \"osx\", \"minVersion\": \"11.0\", \"packages\": [" +
-            "  { \"url\": \"https://github.com/acme/" + pkgA + ".git\", \"from\": \"1.0.0\"," +
-            "    \"products\": [\"" + pkgA + "\"] } ] }");
+        File manifest = writeManifest(rootDir, pkgA, "1.0.0");
 
         SpmServiceBuildState buildState = macOsBuildState(new File(rootDir, "job"));
         ResolvedPackages resolved = service.resolveDependencies(
@@ -572,6 +610,70 @@ public class SwiftPackageManagerServiceTest {
         // the transitive packages were never declared and never pinned by the upload
         assertTrue(lock.contains("https://github.com/acme/" + pkgB + ".git"), lock);
         assertTrue(lock.contains("https://github.com/acme/" + pkgC + ".git"), lock);
+    }
+
+    /**
+     * A graph no version satisfies fails in the offline build, where nothing but the project can
+     * be at fault. Needs a Mac with Xcode and xcodegen; the refresh retry may probe the forge.
+     */
+    @Test
+    @EnabledIfSystemProperty(named = "extender.test.spmE2e", matches = "true")
+    public void testUnsatisfiableGraphIsABuildFailure(@TempDir File rootDir) throws IOException, ExtenderException, InterruptedException {
+        SwiftPackageManagerService service = createService();
+        service.homeDirPrefix = new File(rootDir, "spm-cache").getAbsolutePath();
+        service.runAfterStartup();
+
+        String pkg = "Pkg" + UUID.randomUUID().toString().substring(0, 8);
+        File repos = new File(rootDir, "repos");
+        makeLocalPackage(repos, pkg, null);
+        seedMirror(service, rootDir, repos, pkg);
+        // only 1.0.0 is tagged
+        File manifest = writeManifest(rootDir, pkg, "2.0.0");
+
+        SpmServiceBuildState buildState = macOsBuildState(new File(rootDir, "job"));
+        BuildFailedException e = assertThrows(BuildFailedException.class, () -> service.resolveDependencies(
+            List.of(manifest), buildState, Map.of("env.MACOS_VERSION_MIN", "11.0"), false));
+        assertTrue(e.getOutput().contains(SwiftPackageManagerService.RESOLUTION_FAILED_MARKER), e.getOutput());
+    }
+
+    /** A repository the forge does not know is a build failure. Needs a Mac with Xcode, xcodegen and network. */
+    @Test
+    @EnabledIfSystemProperty(named = "extender.test.spmE2e", matches = "true")
+    public void testMissingRepositoryIsABuildFailure(@TempDir File rootDir) throws IOException {
+        SwiftPackageManagerService service = createService();
+        service.homeDirPrefix = new File(rootDir, "spm-cache").getAbsolutePath();
+        service.runAfterStartup();
+
+        File manifest = writeManifest(rootDir, "no-such-repo-" + UUID.randomUUID().toString().substring(0, 8), "1.0.0");
+        SpmServiceBuildState buildState = macOsBuildState(new File(rootDir, "job"));
+        BuildFailedException e = assertThrows(BuildFailedException.class, () -> service.resolveDependencies(
+            List.of(manifest), buildState, Map.of("env.MACOS_VERSION_MIN", "11.0"), false));
+        assertTrue(e.getOutput().contains("Fetching Swift package https://github.com/acme/no-such-repo-"), e.getOutput());
+    }
+
+    /** A bare mirror of a local package, filed under its https://github.com/acme/ URL and fresh enough to be used as it is. */
+    private static void seedMirror(SwiftPackageManagerService service, File rootDir, File repos, String name)
+            throws IOException, InterruptedException {
+        File mirrorsDir = new File(service.ensureCacheDirInitialized().toFile(), SwiftPackageManagerService.MIRRORS_SUBDIR);
+        String key = SpmManifestParser.canonicalKey("https://github.com/acme/" + name + ".git");
+        File mirror = new File(mirrorsDir, SwiftPackageManagerService.mirrorDirName(key));
+        mirror.getParentFile().mkdirs();
+        git(rootDir, "git", "clone", "--mirror", "--quiet", new File(repos, name).getAbsolutePath(),
+            mirror.getAbsolutePath());
+        // a fresh fetch marker keeps the service from trying to update the mirror
+        Files.write(new File(mirrorsDir, mirror.getName() + SwiftPackageManagerService.FETCH_MARKER_SUFFIX)
+            .toPath(), new byte[0]);
+    }
+
+    private static File writeManifest(File rootDir, String pkg, String from) throws IOException {
+        File manifestDir = new File(rootDir, "job/upload/spmext/osx");
+        manifestDir.mkdirs();
+        File manifest = new File(manifestDir, "SwiftPackages.json");
+        Files.writeString(manifest.toPath(),
+            "{ \"platform\": \"osx\", \"minVersion\": \"11.0\", \"packages\": [" +
+            "  { \"url\": \"https://github.com/acme/" + pkg + ".git\", \"from\": \"" + from + "\"," +
+            "    \"products\": [\"" + pkg + "\"] } ] }");
+        return manifest;
     }
 
     /** A minimal library package, committed and tagged 1.0.0, optionally depending on another one. */
@@ -733,5 +835,15 @@ public class SwiftPackageManagerServiceTest {
 
         assertThrows(IOException.class, () -> service.copyLockFile(userLockFile, buildState));
         assertFalse(new File(outside, "project.xcworkspace").exists());
+    }
+
+    @Test
+    public void testOlderXcodeThanRequestedMakesAFailureTheServers() {
+        assertTrue(SwiftPackageManagerService.isOlderXcode("26.6", "27.1"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode("26.6", "26.6"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode("27.1", "26.6"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode(null, "27.1"));
+        assertFalse(SwiftPackageManagerService.isOlderXcode("27.1", null));
+        assertFalse(SwiftPackageManagerService.buildFailure("error: x", true) instanceof BuildFailedException);
     }
 }

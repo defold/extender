@@ -24,7 +24,7 @@ public class JettyRequestEventsHandler extends Handler.Wrapper {
     // Already logged by ExtenderController's @ExceptionHandler methods, with more context than is
     // available here, and for two of them with a SERVER_ERROR alert attached.
     private static final Set<Integer> STATUSES_LOGGED_BY_CONTROLLER = Set.of(
-            HttpStatus.UNPROCESSABLE_ENTITY_422,   // handleExtenderException
+            HttpStatus.UNPROCESSABLE_ENTITY_422,   // handleBuildFailedException
             HttpStatus.INTERNAL_SERVER_ERROR_500,  // handleException
             HttpStatus.NOT_IMPLEMENTED_501);       // handleUsupportedExceptions
 

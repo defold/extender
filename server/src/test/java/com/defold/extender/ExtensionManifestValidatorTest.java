@@ -1,10 +1,13 @@
 package com.defold.extender;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.yaml.snakeyaml.Yaml;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,6 +16,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -604,5 +608,19 @@ public class ExtensionManifestValidatorTest {
         String exceptionMessage = exc.toString();
         assertTrue(exceptionMessage.contains("Invalid"));
         System.out.println(exceptionMessage);
+    }
+
+    @Test
+    public void unreadablePathIsNotTheClientsFailure(@TempDir File folder) throws Exception {
+        ExtensionManifestValidator validator = swiftValidator(null);
+        Files.createSymbolicLink(new File(folder, "lib").toPath(), Path.of("missing"));
+
+        for (String key : List.of("additionalFrameworkSearchPaths", "includes")) {
+            ExtenderException e = assertThrows(ExtenderException.class,
+                    () -> validateSwiftContext(validator, folder, key, "lib/include"));
+            assertFalse(e instanceof BuildFailedException, e.getOutput());
+            assertInstanceOf(BuildFailedException.class, assertThrows(ExtenderException.class,
+                    () -> validateSwiftContext(validator, folder, key, "../other/include")));
+        }
     }
 }

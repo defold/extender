@@ -5,7 +5,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringWriter;
 import java.io.PrintWriter;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 
 import com.defold.extender.ExtenderException;
 import com.defold.extender.log.LogTruncator;
@@ -13,7 +17,14 @@ import com.defold.extender.log.LogTruncator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.concurrent.*;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -188,7 +199,7 @@ public class ProcessExecutor implements AutoCloseable {
         // note: a negative exit value means the process was terminated by a signal,
         // which is a failure just like a positive exit code
         if (exitValue != 0) {
-            throw new IOException(failureMessage(args, exitValue, commandOutput, discardedOutputLength));
+            throw new CommandFailedException(exitValue, failureMessage(args, exitValue, commandOutput, discardedOutputLength));
         }
 
         return exitValue;
@@ -621,8 +632,19 @@ public class ProcessExecutor implements AutoCloseable {
         }
         List<Future<Void>> futures = executor.invokeAll(callables);
         try {
+            ExecutionException failure = null;
             for (Future<Void> future : futures) {
-                future.get();
+                try {
+                    future.get();
+                } catch (ExecutionException e) {
+                    // a server fault must not hide behind the error of another command's tool
+                    if (failure == null || isToolError(failure) && !isToolError(e)) {
+                        failure = e;
+                    }
+                }
+            }
+            if (failure != null) {
+                throw failure;
             }
         } catch (ExecutionException e) {
             if (e.getCause() instanceof IOException) {
@@ -638,5 +660,9 @@ public class ProcessExecutor implements AutoCloseable {
         } finally {
             executor.shutdown();
         }
+    }
+
+    private static boolean isToolError(ExecutionException e) {
+        return e.getCause() instanceof CommandFailedException failure && failure.isToolError();
     }
 }

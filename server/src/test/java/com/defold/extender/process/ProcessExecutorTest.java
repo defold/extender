@@ -17,6 +17,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class ProcessExecutorTest {
 
@@ -47,6 +49,41 @@ public class ProcessExecutorTest {
         AtomicInteger completed = new AtomicInteger();
         assertThrows(IOException.class,
                 () -> ProcessExecutor.executeCommands(processExecutor, commands, completed::incrementAndGet));
+    }
+
+    @Test
+    public void toolErrorExitIsReportedAsToolError() {
+        ProcessExecutor pe = new ProcessExecutor();
+        CommandFailedException e = assertThrows(CommandFailedException.class,
+                () -> pe.execute(List.of("sh", "-c", "echo broken; exit 1")));
+        assertEquals(1, e.getExitCode());
+        assertTrue(e.isToolError());
+        assertTrue(e.getMessage().contains("broken"));
+    }
+
+    @Test
+    public void killedProcessIsNotAToolError() {
+        ProcessExecutor pe = new ProcessExecutor();
+        CommandFailedException e = assertThrows(CommandFailedException.class,
+                () -> pe.execute(List.of("sh", "-c", "kill -9 $$")));
+        assertFalse(e.isToolError());
+    }
+
+    @Test
+    public void missingCommandIsNotAToolError() {
+        ProcessExecutor pe = new ProcessExecutor();
+        CommandFailedException e = assertThrows(CommandFailedException.class,
+                () -> pe.execute(List.of("sh", "-c", "no-such-command-extender")));
+        assertEquals(127, e.getExitCode());
+        assertFalse(e.isToolError());
+    }
+
+    @Test
+    public void parallelToolErrorKeepsItsExitCode() {
+        ProcessExecutor pe = new ProcessExecutor();
+        CommandFailedException e = assertThrows(CommandFailedException.class,
+                () -> ProcessExecutor.executeCommands(pe, List.of("echo ok", "false")));
+        assertTrue(e.isToolError());
     }
 
     @Test
@@ -231,5 +268,35 @@ public class ProcessExecutorTest {
         String out = ProcessUtils.execCommand(List.of("echo", "utils"), jobDir.toFile(), Map.of(),
                 SandboxPolicy.dependencyResolver(List.of()));
         assertTrue(out.contains("utils"), out);
+    }
+
+    @Test
+    public void exitCodesOfSignalsAreNotToolErrors() {
+        for (int code : new int[] {1, 96, 125, 145, 157}) {
+            assertTrue(new CommandFailedException(code, "").isToolError(), "exit " + code);
+        }
+        for (int code : new int[] {-1, 126, 127, 128, 134, 137, 139, 143, 152, 153, 159, 254, 255}) {
+            assertFalse(new CommandFailedException(code, "").isToolError(), "exit " + code);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void parallelServerFaultWinsOverToolError(boolean toolErrorFirst) {
+        List<String> commands = toolErrorFirst
+                ? List.of("false", "no-such-command-extender")
+                : List.of("no-such-command-extender", "false");
+        IOException e = assertThrows(IOException.class,
+                () -> ProcessExecutor.executeCommands(new ProcessExecutor(), commands));
+        assertFalse(e instanceof CommandFailedException failure && failure.isToolError(), e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void parallelTimeoutWinsOverToolError(boolean toolErrorFirst) {
+        ProcessExecutor pe = new ProcessExecutor();
+        pe.setCommandTimeout(1000);
+        List<String> commands = toolErrorFirst ? List.of("false", "sleep 30") : List.of("sleep 30", "false");
+        assertThrows(CommandTimeoutException.class, () -> ProcessExecutor.executeCommands(pe, commands));
     }
 }

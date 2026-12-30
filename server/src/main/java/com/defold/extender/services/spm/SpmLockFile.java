@@ -2,6 +2,7 @@ package com.defold.extender.services.spm;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,9 +64,11 @@ final class SpmLockFile {
             throw new SpmManifestParsingException(
                 String.format("Package.resolved is too large (%d bytes, max %d)", lockFile.length(), MAX_FILE_SIZE));
         }
+        // read first: Jackson reports an I/O error the way it reports invalid JSON
+        byte[] content = Files.readAllBytes(lockFile.toPath());
         JsonNode root;
         try {
-            root = MAPPER.readTree(lockFile);
+            root = MAPPER.readTree(content);
         } catch (RuntimeException e) {
             throw new SpmManifestParsingException("Package.resolved is not valid JSON: " + e.getMessage(), e);
         }

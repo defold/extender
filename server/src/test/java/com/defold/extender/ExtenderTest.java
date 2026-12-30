@@ -1,10 +1,13 @@
 package com.defold.extender;
 
+import com.defold.extender.process.CommandFailedException;
+
 import org.apache.commons.fileupload2.core.FileUploadException;
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.mock.web.MockServletContext;
@@ -1104,5 +1107,84 @@ public class ExtenderTest {
 
         FileUtils.deleteQuietly(jobDir);
         assertTrue(true);
+    }
+
+    @Test
+    public void wrongTypesInTheSdkAreAServerFault(@TempDir File job, @TempDir File sdk) throws Exception {
+        FileUtils.copyDirectory(new File("test-data/sdk/a/defoldsdk/extender"), new File(sdk, "extender"));
+        File upload = new File(job, "upload");
+        upload.mkdirs();
+        Files.writeString(new File(upload, "app.manifest").toPath(), "context:\n  baseVariant: release\n");
+        for (String key : List.of("flags", "excludeLibs")) {
+            Files.writeString(new File(sdk, "extender/variants/release.appmanifest").toPath(),
+                "platforms:\n  x86_64-linux:\n    context:\n      " + key + ": \"foo\"\n");
+
+            ExtenderException e = assertThrows(ExtenderException.class, () -> new Extender.Builder()
+                .setPlatform("x86_64-linux").setSdk(sdk).setJobDirectory(job).setUploadDirectory(upload)
+                .setBuildDirectory(new File(job, "build")).setEnv(createAndroidEnv()).build());
+            assertFalse(e instanceof BuildFailedException, e.getOutput());
+            assertTrue(e.getOutput().contains(key), e.getOutput());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, true", "2, true", "3, false", "4, false"})
+    public void javacExitCodesTellCompilerFaultsFromSourceErrors(int exitCode, boolean clientsFailure,
+            @TempDir File job, @TempDir File sdk) throws Exception {
+        FileUtils.copyDirectory(new File("test-data/sdk/a/defoldsdk/extender"), new File(sdk, "extender"));
+        File buildYml = new File(sdk, "extender/build.yml");
+        Files.writeString(buildYml.toPath(), Files.readString(buildYml.toPath())
+                .replaceAll("(?m)^( +javacCmd:).*$", "$1 'sh -c \"exit " + exitCode + "\"'"));
+        File upload = new File(job, "upload");
+        upload.mkdirs();
+        Extender extender = new Extender.Builder()
+                .setPlatform("armv7-android").setSdk(sdk).setJobDirectory(job).setUploadDirectory(upload)
+                .setBuildDirectory(new File(job, "build")).setEnv(createAndroidEnv()).build();
+
+        ExtenderException e = assertThrows(ExtenderException.class, () -> extender.executeJavac(new HashMap<>()));
+        assertEquals(exitCode, ((CommandFailedException) e.getCause()).getExitCode());
+        assertEquals(clientsFailure, e instanceof BuildFailedException);
+    }
+
+    @Test
+    public void unsafePathInALocalAarIsTheClientsFailure(@TempDir File job) throws Exception {
+        File buildDir = new File(job, "build");
+        File aar = new File(job, "upload/myext/lib/android/Bad.aar");
+        Files.createDirectories(aar.getParentFile().toPath());
+        FileUtils.copyFile(new File("test-data/ext/ext.manifest"), new File(job, "upload/myext/ext.manifest"));
+        try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(aar.toPath()))) {
+            out.putNextEntry(new ZipEntry("../../../evil.txt"));
+            out.write(1);
+        }
+        Extender extender = new Extender.Builder()
+                .setPlatform("armv7-android").setSdk(new File("test-data/sdk/a/defoldsdk")).setJobDirectory(job)
+                .setUploadDirectory(new File(job, "upload")).setBuildDirectory(buildDir).setEnv(createAndroidEnv()).build();
+
+        BuildFailedException e = assertThrows(BuildFailedException.class, extender::resolveLocalAars);
+        assertTrue(e.getOutput().contains("Bad.aar"), e.getOutput());
+    }
+
+    @Test
+    public void aaptExtraPackagesOfWrongTypeIsTheClientsFailure(@TempDir File job, @TempDir File sdk) throws Exception {
+        FileUtils.copyDirectory(new File("test-data/sdk/a/defoldsdk/extender"), new File(sdk, "extender"));
+        File buildYml = new File(sdk, "extender/build.yml");
+        Files.writeString(buildYml.toPath(), Files.readString(buildYml.toPath())
+                .replaceAll("(?m)^( +)aapt2linkCmd:.*$", "$1aapt2linkCmd: 'true'\n$1rjavaCmd: 'true'"));
+        File upload = new File(job, "upload");
+        upload.mkdirs();
+        Extender extender = new Extender.Builder()
+                .setPlatform("armv7-android").setSdk(sdk).setJobDirectory(job).setUploadDirectory(upload)
+                .setBuildDirectory(new File(job, "build")).setEnv(createAndroidEnv()).build();
+        File compiled = new File(job, "build/compiled");
+        compiled.mkdirs();
+
+        Map<String, Object> wrong = Map.of("aaptExtraPackages", "com.example");
+        BuildFailedException e = assertThrows(BuildFailedException.class, () -> extender.linkAndroidResources(compiled, wrong));
+        assertTrue(e.getOutput().contains("aaptExtraPackages"), e.getOutput());
+        assertThrows(BuildFailedException.class, () -> extender.generateRJava(List.of(), wrong));
+
+        Map<String, Object> right = Map.of("aaptExtraPackages", List.of("com.example"));
+        assertDoesNotThrow(() -> extender.linkAndroidResources(compiled, right));
+        assertDoesNotThrow(() -> extender.generateRJava(List.of(), right));
     }
 }

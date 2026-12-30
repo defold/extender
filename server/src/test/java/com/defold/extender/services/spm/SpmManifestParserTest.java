@@ -3,7 +3,6 @@ package com.defold.extender.services.spm;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
@@ -213,7 +212,7 @@ public class SpmManifestParserTest {
 
     @Test
     public void testInvalidDefaultMinVersionRejected() {
-        assertThrows(SpmManifestParsingException.class, () -> SpmManifestParser.parseManifests(
+        assertThrows(IOException.class, () -> SpmManifestParser.parseManifests(
             List.of(fixture("regular_ios.json")), "ios", "11.0\"), .iOS(\"9"));
     }
 

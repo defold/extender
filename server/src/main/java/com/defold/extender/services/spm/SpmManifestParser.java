@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -188,7 +189,7 @@ public class SpmManifestParser {
         result.platform = platformFamily;
         if (defaultMinVersion != null) {
             if (!MIN_VERSION_PATTERN.matcher(defaultMinVersion).matches()) {
-                throw new SpmManifestParsingException(
+                throw new IOException(
                     String.format("Invalid platform min version in the job environment: '%s'", defaultMinVersion));
             }
             result.minVersion = padVersion(defaultMinVersion, MIN_VERSION_COMPONENTS);
@@ -205,9 +206,11 @@ public class SpmManifestParser {
                 String.format("Swift package manifest %s is larger than %d bytes", manifestFile.getName(), MAX_MANIFEST_FILE_SIZE));
         }
 
+        // read first: Jackson reports an I/O error the way it reports invalid JSON
+        byte[] content = Files.readAllBytes(manifestFile.toPath());
         JsonNode root;
         try {
-            root = new ObjectMapper().readTree(manifestFile);
+            root = new ObjectMapper().readTree(content);
         } catch (RuntimeException e) {
             throw new SpmManifestParsingException(
                 String.format("Swift package manifest %s is not valid JSON", manifestFile.getName()), e);

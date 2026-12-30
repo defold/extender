@@ -1,16 +1,24 @@
 package com.defold.extender.builders;
 
+import java.nio.file.Files;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Path;
+import java.util.HashMap;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.defold.extender.BuildFailedException;
+import com.defold.extender.TemplateExecutor;
+import com.defold.extender.process.ProcessExecutor;
 import com.defold.extender.process.SandboxPolicy;
 
 /**
@@ -103,5 +111,39 @@ public class CSharpNuGetCacheTest {
         java.util.Map<String, Object> context = new java.util.HashMap<>();
         CSharpBuilder.updateContext(platform, buildDir.toFile(), context);
         return String.join(" ", (java.util.List<String>) context.get("linkFlags"));
+    }
+
+    @Test
+    public void onlyPackagesThatDoNotResolveAreTheProjectsRestoreErrors(@TempDir Path job) throws Exception {
+        Path assets = job.resolve("project.assets.json");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "the restore did not run");
+
+        Files.writeString(assets, "{\"version\": 3}");
+        assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "the code does not compile");
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\"}, {\"code\": \"NU1903\", \"level\": \"Warning\"}]}");
+        assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "unknown package");
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1903\", \"level\": \"Error\", \"libraryId\": \"Microsoft.DotNet.ILCompiler\"}]}");
+        assertFalse(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "the extension turns warnings into errors");
+
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\"}, {\"code\": \"NU1301\", \"level\": \"Error\"}]}");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "NuGet is unreachable");
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"NU1101\", \"level\": \"Error\", \"libraryId\": \"Microsoft.DotNet.ILCompiler\"}]}");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "a package of the .NET SDK");
+        Files.writeString(assets, "{\"logs\": [{\"code\": \"Undefined\", \"level\": \"Error\"}]}");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "a failed package download");
+        Files.writeString(assets, "{\"logs\": [");
+        assertTrue(CSharpBuilder.isServerRestoreFailure(job.toFile(), assets.toFile()), "truncated file");
+    }
+
+    @Test
+    public void platformWithoutDotnetSupportIsTheProjectsFailure(@TempDir Path job) throws Exception {
+        CSharpBuilder builder = new CSharpBuilder(new ProcessExecutor(), new TemplateExecutor(), new HashMap<>());
+        builder.setPlatform("wasm-web");
+        InvocationTargetException e = assertThrows(InvocationTargetException.class, () -> {
+            var run = CSharpBuilder.class.getDeclaredMethod("runDotnet", File.class, String.class);
+            run.setAccessible(true);
+            run.invoke(builder, job.resolve("ext.csproj").toFile(), "wasm-web");
+        });
+        assertInstanceOf(BuildFailedException.class, e.getCause());
     }
 }

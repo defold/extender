@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -442,5 +443,51 @@ public class ExtenderUtilTest {
         manifest.context.put("minAndroidSdkVersion", "not-a-number");
         assertThrows(ExtenderException.class,
                 () -> ExtenderUtil.getAppManifestContextInteger(manifest, "minAndroidSdkVersion", 21));
+    }
+
+    @Test
+    public void mergeContextsIgnoresEmptyExcludeList() throws Exception {
+        Map<String, Object> extension = new HashMap<>();
+        extension.put("excludeLibs", null);
+        Map<String, Object> result = ExtenderUtil.mergeContexts(Map.of("libs", List.of("foo")), extension);
+        assertEquals(List.of("foo"), result.get("libs"));
+    }
+
+    @Test
+    public void wrongTypesInTheAppManifestAreTheClientsFailure() throws ExtenderException {
+        AppManifestConfiguration manifest = new AppManifestConfiguration();
+        manifest.context = new HashMap<>();
+        manifest.context.put("empty", null);
+        assertEquals(true, ExtenderUtil.getAppManifestContextBoolean(manifest, "empty", true));
+        assertEquals("x", ExtenderUtil.getAppManifestContextString(manifest, "missing", "x"));
+
+        manifest.context.put("withSymbols", "true");
+        manifest.context.put("baseVariant", 123);
+        manifest.context.put("buildArtifacts", List.of("engine"));
+        AppManifestPlatformConfig platform = new AppManifestPlatformConfig();
+        platform.context = new HashMap<>(Map.of("jetifier", "false"));
+        manifest.platforms = new HashMap<>(Map.of("android", platform));
+
+        BuildFailedException e = assertThrows(BuildFailedException.class,
+                () -> ExtenderUtil.getAppManifestContextBoolean(manifest, "withSymbols", true));
+        assertEquals("Error in app.manifest: 'withSymbols' must be a boolean, got String.", e.getOutput());
+        // a yaml anchor can make a list contain itself
+        List<Object> recursive = new ArrayList<>();
+        recursive.add(List.of(recursive));
+        manifest.context.put("debugSourcePath", recursive);
+        for (String name : List.of("baseVariant", "buildArtifacts", "debugSourcePath")) {
+            e = assertThrows(BuildFailedException.class,
+                    () -> ExtenderUtil.getAppManifestContextString(manifest, name, null));
+            assertTrue(e.getOutput().contains("'" + name + "' must be a string"), e.getOutput());
+        }
+        assertThrows(BuildFailedException.class,
+                () -> ExtenderUtil.getAppManifestBoolean(manifest, "armv7-android", "jetifier", true));
+    }
+
+    @Test
+    public void mergeContextsNamesTheKeyOfAnInvalidList() {
+        BuildFailedException e = assertThrows(BuildFailedException.class,
+                () -> ExtenderUtil.mergeContexts(Map.of(), Map.of("jetifier", List.of(true))));
+        assertTrue(e.getOutput().contains("Key jetifier"), e.getOutput());
     }
 }

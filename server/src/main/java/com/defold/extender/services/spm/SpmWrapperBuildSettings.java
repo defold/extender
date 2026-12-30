@@ -20,6 +20,7 @@ import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.defold.extender.BuildFailedException;
 import com.defold.extender.ExtenderException;
 import com.defold.extender.process.JobFiles;
 
@@ -135,7 +136,7 @@ public class SpmWrapperBuildSettings {
                 }
             }
             if (systemLibs.size() + frameworks.size() + searchPaths.size() > MAX_LINKED_NAMES) {
-                throw new ExtenderException("The Swift packages link more than " + MAX_LINKED_NAMES
+                throw new BuildFailedException("The Swift packages link more than " + MAX_LINKED_NAMES
                     + " libraries, frameworks and library search paths");
             }
         }
