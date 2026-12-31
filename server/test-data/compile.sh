@@ -12,11 +12,9 @@ else
 	HOST='linux'
 fi
 
-ANDROID_NDK=${DYNAMO_HOME}/ext/SDKs/android-ndk-r25b
-ANDROID_GCC=${ANDROID_NDK}/toolchains/llvm/prebuilt/darwin-x86_64/bin/
+ANDROID_NDK=${ANDROID_NDK_PATH:-${DYNAMO_HOME}/ext/SDKs/android-ndk-r30}
+ANDROID_GCC=${ANDROID_NDK}/toolchains/llvm/prebuilt/${HOST}-x86_64/bin/
 ANDROID_AR=${ANDROID_GCC}/llvm-ar
-ANDROID_NDK_API_VERSION='19'
-ANDROID_64_NDK_API_VERSION='21'
 ANDROID_SYS_ROOT=${ANDROID_NDK}/toolchains/llvm/prebuilt/${HOST}-x86_64/sysroot
 ANDROID_INCLUDE_ARCH=${ANDROID_NDK}/sources/android/cpufeatures
 
@@ -50,6 +48,13 @@ function CompileAndroid {
 	local targetdir=$3
 	local lib_type=$4
 
+	local api_version=${ANDROID_NDK_API_VERSION:-}
+	if [[ -z "$api_version" ]]; then
+		api_version=$(PYTHONPATH="$DYNAMO_HOME/ext/lib/python${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+			'import sys, yaml; print(yaml.safe_load(sys.stdin)["platforms"]["android"]["env"]["ANDROID_NDK_API_VERSION"])' \
+			< "$DYNAMO_HOME/extender/build.yml") || return 1
+	fi
+
 	archs=("armv7" "arm64" "x86_64")
 	for arch in "${archs[@]}"
 	do
@@ -70,15 +75,15 @@ function CompileAndroid {
 		if [ "armv7" == "$arch" ]; then
 			CFLAGS="${CFLAGS} -D__ARM_ARCH_5__ -D__ARM_ARCH_5T__ -D__ARM_ARCH_5E__ -D__ARM_ARCH_5TE__ -march=armv7-a -mfloat-abi=softfp -mfpu=vfp"
 			LDFLAGS="-Wl,--fix-cortex-a8 -Wl,--no-undefined -Wl,-z,noexecstack -landroid -fpic -z text"
-			GCC=${ANDROID_GCC}armv7a-linux-androideabi${ANDROID_NDK_API_VERSION}-clang++
+			GCC=${ANDROID_GCC}armv7a-linux-androideabi${api_version}-clang++
 		elif [ "x86_64" == "$arch" ]; then
 			# No -march, the NDK x86_64 clang wrapper already targets the mandated ABI baseline
 			LDFLAGS="-Wl,--no-undefined -Wl,-z,noexecstack -landroid -fpic -z text"
-			GCC=${ANDROID_GCC}x86_64-linux-android${ANDROID_64_NDK_API_VERSION}-clang++
+			GCC=${ANDROID_GCC}x86_64-linux-android${api_version}-clang++
 		else
 			CFLAGS="${CFLAGS} -D__aarch64__ -march=armv8-a"
 			LDFLAGS="-Wl,--no-undefined -Wl,-z,noexecstack -landroid -fpic -z text"
-			GCC=${ANDROID_GCC}aarch64-linux-android${ANDROID_64_NDK_API_VERSION}-clang++
+			GCC=${ANDROID_GCC}aarch64-linux-android${api_version}-clang++
 		fi
 
 
