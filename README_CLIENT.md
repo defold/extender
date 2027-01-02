@@ -19,7 +19,10 @@ see [README_BUILD_PROGRESS.md](/README_BUILD_PROGRESS.md).
 
 Extender resolves feature selections for the engine using the requested
 SDK. Bob uses the same Java 25 library for local previews and SDK generation.
-Build it from the Extender repository root and copy it into Bob.
+See [App manifest features](manifest/FEATURES.md) for the upload format,
+feature definitions and resolution rules.
+
+Build the resolver from the Extender repository root and copy it into Bob.
 
 ```sh
 ./gradlew :manifest:test :manifest:jar
@@ -34,13 +37,3 @@ releases include the versioned JAR and the rolling snapshot includes
 When updating the version, remove the previous resolver JAR from Bob
 and update the file name in Defold's `share/extender/CMakeLists.txt` and
 `scripts/test_build_app_manifest.py`. Rebuild Bob and Bob Light.
-
-A feature request in `_app/app.manifest` carries `context.baseVariant`,
-project choices (`featuresAdd`, `featuresRemove`, `featureOverrides`),
-optional per-build IDs (`buildFeatures`) and manual platform settings.
-The server loads `extender/build.yml`, the feature files listed by
-`context.featureFiles` in `extender/features/`, and
-`extender/features/variants/<variant>.yml` from the SDK. It resolves
-the SDK variant and project layers separately so native extension settings
-merge in their usual position. Plain manifests still use the prebuilt
-`extender/variants/<variant>.appmanifest`.
