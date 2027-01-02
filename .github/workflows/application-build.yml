@@ -168,7 +168,7 @@ jobs:
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
     - name: Build extender
-      run: ./gradlew -PextenderVersion=${{ steps.version.outputs.tag_version }} server:bootJar
+      run: ./gradlew -PextenderVersion=${{ steps.version.outputs.tag_version }} :manifest:jar server:bootJar
     # wine fails on the Docker 29.4.2 of the runner, its seccomp profile refuses socketcall:
     # https://github.com/actions/runner-images/issues/14790
     - name: Set up Docker
@@ -187,7 +187,7 @@ jobs:
         # if you need some new container under other profiles - need to add new statement with different profile
         docker compose --file ./server/docker/docker-compose.yml --profile test pull
     - name: Run extender tests
-      run: ./gradlew -PextenderVersion=${{ steps.version.outputs.tag_version }} server:test -i
+      run: ./gradlew -PextenderVersion=${{ steps.version.outputs.tag_version }} :manifest:test server:test -i
     - name: Login to Google Artifact registry (Maven)
       uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
       with:
@@ -202,6 +202,7 @@ jobs:
         mkdir -p ${{ github.workspace }}/gh_release
         cp ${{ github.workspace }}/server/build/libs/extender-${{ steps.version.outputs.tag_version }}.jar \
           ${{ github.workspace }}/gh_release/extender-${{ steps.version.outputs.tag_version }}.jar
+        cp manifest/build/libs/extender-manifest-*.jar gh_release/
         ./server/scripts/standalone/sandbox/package.sh \
           ${{ github.workspace }}/gh_release/extender-sandbox-darwin-${{ steps.version.outputs.tag_version }}.tar.gz
     - name: Publish to Github release

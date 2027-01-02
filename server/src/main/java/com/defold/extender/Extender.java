@@ -227,8 +227,12 @@ class Extender {
             }
 
             baseVariant = ExtenderUtil.getAppManifestContextString(appManifest, ExtenderBuildState.APPMANIFEST_BASE_VARIANT_KEYWORD, null);
-            if (baseVariant != null)
-            {
+            if (appManifest.hasFeatures()) {
+                if (baseVariant == null) {
+                    throw new ExtenderException("app.manifest:1: error: Feature selections require context.baseVariant.");
+                }
+                baseVariantManifest = AppManifestResolver.resolve(builder.sdk, config, appManifest, baseVariant, builder.platform);
+            } else if (baseVariant != null) {
                 SandboxedPath.validateName(baseVariant);
                 File baseVariantFile = new File(builder.sdk.getPath() + "/extender/variants/" + baseVariant + ".appmanifest");
 
