@@ -11,6 +11,7 @@ plugins {
 }
 
 include ":server"
+include ":manifest"
 
 include 'client'
 project(':client').projectDir = file('client')

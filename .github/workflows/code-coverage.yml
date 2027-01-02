@@ -6,11 +6,13 @@ on:
       - 'dev'
     paths:
       - '**/*.java'
+      - 'manifest/build.gradle'
   pull_request:
     branches:
       - 'dev'
     paths:
       - '**/*.java'
+      - 'manifest/build.gradle'
 
 jobs:
   extender:
@@ -26,7 +28,14 @@ jobs:
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
     - name: Run extender tests
-      run: ./gradlew server:clean server:test server:jacocoTestReport -PexcludeTags="integration" -i
+      run: ./gradlew server:clean :manifest:test :manifest:jar server:test server:jacocoTestReport -PexcludeTags="integration" -i
+    - name: Upload app manifest resolver for Bob
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: extender-manifest
+        path: manifest/build/libs/extender-manifest-*.jar
+        if-no-files-found: error
+        retention-days: 10
     - name: Setup .NET Core # Required to execute ReportGenerator
       uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
